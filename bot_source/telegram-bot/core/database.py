@@ -1,0 +1,1431 @@
+"""Persistencia ligera en SQLite asíncrono (aiosqlite) con migración automática segura.
+
+Almacena lista blanca, miniaturas personalizadas, Modo Lotes (/auto), preset
+favorito, marca de agua por usuario, ajustes del panel /admin y estadísticas.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import aiosqlite
+
+
+_TRACKING_QUERY_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "gclid",
+    "igshid",
+    "si",
+    "feature",
+    "pp",
+    "ref",
+    "ref_src",
+    "s",
+    "t",
+}
+
+
+def make_canonical_item_key(
+    url: str,
+    media_id: str | None = None,
+    extractor: str | None = None,
+) -> str:
+    """Genera una clave canónica persistente para evitar descargas o grabaciones duplicadas."""
+    clean_id = (media_id or "").strip()
+    clean_ext = (extractor or "").strip().lower().split(":", 1)[0]
+    if clean_id and clean_ext and clean_ext not in {"generic", "http"}:
+        return f"media:{clean_ext}:{clean_id}"
+
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = parsed.netloc.lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = (parsed.path or "/").rstrip("/") or "/"
+    kept_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    kept_params.sort()
+    query = urlencode(kept_params)
+    normalized = urlunparse((scheme, netloc, path, "", query, ""))
+    return f"url:{normalized}"
+
+
+@dataclass(slots=True)
+class UserRecord:
+    user_id: int
+    username: str
+    added_by: int
+    added_at: int
+    custom_thumb_file_id: str | None
+    send_as_document: bool
+    auto_mode: bool = False
+    default_options_json: str | None = None
+    watermark_text: str = ""
+    watermark_pos: str = "br"
+    output_channel_id: int | None = None
+    output_channel_title: str = ""
+
+
+@dataclass(slots=True)
+class StatsRecord:
+    total_jobs: int
+    total_link_deliveries: int
+    total_input_bytes: int
+    total_output_bytes: int
+    total_saved_bytes: int
+
+
+@dataclass(slots=True)
+class JobMetricRecord:
+    job_id: str
+    filename: str
+    codec: str
+    resolution: str
+    input_bytes: int
+    output_bytes: int
+    duration_sec: float
+    elapsed_sec: float
+    peak_ram_bytes: int
+    avg_ram_bytes: int
+    peak_cpu_pct: float
+    avg_cpu_pct: float
+    peak_disk_bytes: int
+    created_at: int
+
+
+@dataclass(slots=True)
+class ResourceReport:
+    total_measured: int
+    max_ram_bytes: int
+    avg_ram_bytes: int
+    max_cpu_pct: float
+    avg_cpu_pct: float
+    max_disk_bytes: int
+    avg_disk_bytes: int
+    recent: list[JobMetricRecord]
+
+
+@dataclass(slots=True)
+class WatchedChannelRecord:
+    id: int
+    user_id: int
+    chat_id: int
+    channel_url: str
+    channel_name: str
+    post_action: str
+    max_height: int | None
+    enabled: bool
+    last_live_id: str
+    last_checked_at: int
+    created_at: int
+    watch_kind: str = "live"  # "live" | "series"
+    last_episode_num: int = 0
+    audio_lang: str = ""
+
+
+@dataclass(slots=True)
+class ProcessedHistoryRecord:
+    item_key: str
+    title: str
+    source_url: str
+    file_size: int
+    action_kind: str
+    created_at: int
+    category: str = ""
+    dest_kind: str = ""
+    source_site: str = ""
+    delivery_url: str = ""
+
+
+@dataclass(slots=True)
+class AgentIncidentRecord:
+    incident_id: str
+    fingerprint: str
+    severity: str
+    source: str
+    module: str
+    exception_type: str
+    exit_code: int | None
+    summary: str
+    traceback_text: str
+    context_json: str
+    sent_status: str
+    repeat_count: int
+    created_at: int
+
+
+@dataclass(slots=True)
+class AgentDiagnosticRecord:
+    diagnostic_id: str
+    incident_id: str
+    agent_name: str
+    severity: str
+    affected_module: str
+    summary: str
+    root_cause: str
+    recommended_fix: str
+    verification_steps: str
+    confidence: float
+    created_at: int
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def init(
+        self,
+        owner_id: int,
+        default_access_mode: str,
+        default_concurrent_jobs: int,
+        default_max_threads: int,
+        default_uploader: str,
+    ) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self.db_path))
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA temp_store=MEMORY;")
+        await self._conn.execute("PRAGMA busy_timeout=5000;")
+        await self._conn.execute("PRAGMA cache_size=-4000;")
+        await self._conn.execute("PRAGMA mmap_size=67108864;")
+
+        await self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT '',
+                added_by INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL,
+                custom_thumb_file_id TEXT,
+                send_as_document INTEGER NOT NULL DEFAULT 0,
+                auto_mode INTEGER NOT NULL DEFAULT 0,
+                default_options_json TEXT,
+                watermark_text TEXT NOT NULL DEFAULT '',
+                watermark_pos TEXT NOT NULL DEFAULT 'br',
+                output_channel_id INTEGER,
+                output_channel_title TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS stats (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                total_jobs INTEGER NOT NULL DEFAULT 0,
+                total_link_deliveries INTEGER NOT NULL DEFAULT 0,
+                total_input_bytes INTEGER NOT NULL DEFAULT 0,
+                total_output_bytes INTEGER NOT NULL DEFAULT 0,
+                total_saved_bytes INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS job_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                codec TEXT NOT NULL,
+                resolution TEXT NOT NULL,
+                input_bytes INTEGER NOT NULL,
+                output_bytes INTEGER NOT NULL,
+                duration_sec REAL NOT NULL,
+                elapsed_sec REAL NOT NULL,
+                peak_ram_bytes INTEGER NOT NULL,
+                avg_ram_bytes INTEGER NOT NULL,
+                peak_cpu_pct REAL NOT NULL,
+                avg_cpu_pct REAL NOT NULL,
+                peak_disk_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_job_metrics_created
+                ON job_metrics(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS watched_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                channel_url TEXT NOT NULL,
+                channel_name TEXT NOT NULL DEFAULT '',
+                post_action TEXT NOT NULL DEFAULT 'raw',
+                max_height INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_live_id TEXT NOT NULL DEFAULT '',
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                watch_kind TEXT NOT NULL DEFAULT 'live',
+                last_episode_num INTEGER NOT NULL DEFAULT 0,
+                audio_lang TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_watched_channels_user_url
+                ON watched_channels(user_id, channel_url);
+
+            CREATE TABLE IF NOT EXISTS processed_history (
+                item_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                action_kind TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_processed_history_created
+                ON processed_history(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS queue_jobs (
+                job_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_queue_jobs_status
+                ON queue_jobs(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS agent_incidents (
+                incident_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'error',
+                source TEXT NOT NULL DEFAULT 'bot',
+                module TEXT NOT NULL DEFAULT '',
+                exception_type TEXT NOT NULL DEFAULT '',
+                exit_code INTEGER,
+                summary TEXT NOT NULL DEFAULT '',
+                traceback_text TEXT NOT NULL DEFAULT '',
+                context_json TEXT NOT NULL DEFAULT '{}',
+                sent_status TEXT NOT NULL DEFAULT 'local_only',
+                repeat_count INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_incidents_created
+                ON agent_incidents(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_diagnostics (
+                diagnostic_id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT 'external-agent',
+                severity TEXT NOT NULL DEFAULT 'medium',
+                affected_module TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                root_cause TEXT NOT NULL DEFAULT '',
+                recommended_fix TEXT NOT NULL DEFAULT '',
+                verification_steps TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_diagnostics_created
+                ON agent_diagnostics(created_at DESC);
+            """
+        )
+
+        await self._migrate_users_table()
+        await self._migrate_watched_channels_table()
+        await self._migrate_processed_history_table()
+
+        await self._conn.execute(
+            """
+            UPDATE job_metrics
+            SET peak_cpu_pct = ROUND(MIN(MAX(avg_cpu_pct, 100.0), 1600.0), 1)
+            WHERE peak_cpu_pct > 1600.0;
+            """
+        )
+        await self._conn.execute(
+            """
+            UPDATE job_metrics
+            SET avg_cpu_pct = 1600.0
+            WHERE avg_cpu_pct > 1600.0;
+            """
+        )
+
+        await self._conn.execute("INSERT OR IGNORE INTO stats (id) VALUES (1);")
+        await self._conn.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, username, added_by, added_at)
+            VALUES (?, 'owner', ?, ?);
+            """,
+            (owner_id, owner_id, int(time.time())),
+        )
+
+        defaults = {
+            "access_mode": default_access_mode,
+            "max_concurrent_jobs": str(default_concurrent_jobs),
+            "max_threads": str(default_max_threads),
+            "large_file_uploader": default_uploader,
+            "error_alerts": "1",
+        }
+        for key, value in defaults.items():
+            await self._conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);",
+                (key, value),
+            )
+        await self._conn.commit()
+
+    async def _migrate_users_table(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(users);") as cursor:
+            existing = {str(r["name"]) for r in await cursor.fetchall()}
+
+        migrations = {
+            "auto_mode": "ALTER TABLE users ADD COLUMN auto_mode INTEGER NOT NULL DEFAULT 0;",
+            "default_options_json": "ALTER TABLE users ADD COLUMN default_options_json TEXT;",
+            "watermark_text": "ALTER TABLE users ADD COLUMN watermark_text TEXT NOT NULL DEFAULT '';",
+            "watermark_pos": "ALTER TABLE users ADD COLUMN watermark_pos TEXT NOT NULL DEFAULT 'br';",
+            "output_channel_id": "ALTER TABLE users ADD COLUMN output_channel_id INTEGER;",
+            "output_channel_title": "ALTER TABLE users ADD COLUMN output_channel_title TEXT NOT NULL DEFAULT '';",
+        }
+        for col, sql in migrations.items():
+            if col not in existing:
+                await self._conn.execute(sql)
+
+    async def _migrate_watched_channels_table(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(watched_channels);") as cursor:
+            existing = {str(r["name"]) for r in await cursor.fetchall()}
+
+        migrations = {
+            "watch_kind": "ALTER TABLE watched_channels ADD COLUMN watch_kind TEXT NOT NULL DEFAULT 'live';",
+            "last_episode_num": "ALTER TABLE watched_channels ADD COLUMN last_episode_num INTEGER NOT NULL DEFAULT 0;",
+            "audio_lang": "ALTER TABLE watched_channels ADD COLUMN audio_lang TEXT NOT NULL DEFAULT '';",
+        }
+        for col, sql in migrations.items():
+            if col not in existing:
+                await self._conn.execute(sql)
+
+    async def _migrate_processed_history_table(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(processed_history);") as cursor:
+            existing = {str(r["name"]) for r in await cursor.fetchall()}
+
+        migrations = {
+            "category": "ALTER TABLE processed_history ADD COLUMN category TEXT NOT NULL DEFAULT '';",
+            "dest_kind": "ALTER TABLE processed_history ADD COLUMN dest_kind TEXT NOT NULL DEFAULT '';",
+            "source_site": "ALTER TABLE processed_history ADD COLUMN source_site TEXT NOT NULL DEFAULT '';",
+            "delivery_url": "ALTER TABLE processed_history ADD COLUMN delivery_url TEXT NOT NULL DEFAULT '';",
+        }
+        for col, sql in migrations.items():
+            if col not in existing:
+                await self._conn.execute(sql)
+        await self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processed_history_category
+                ON processed_history(category, created_at DESC);
+            """
+        )
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("La base de datos SQLite no está inicializada.")
+        return self._conn
+
+    async def get_setting(self, key: str, default: str = "") -> str:
+        async with self.conn.execute(
+            "SELECT value FROM settings WHERE key = ?;", (key,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return str(row["value"]) if row else default
+
+    async def set_setting(self, key: str, value: Any) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """,
+            (key, str(value)),
+        )
+        await self._conn.commit()
+
+    async def get_all_settings(self) -> dict[str, str]:
+        async with self.conn.execute("SELECT key, value FROM settings;") as cursor:
+            rows = await cursor.fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
+    async def is_authorized(self, user_id: int, owner_id: int) -> bool:
+        if user_id == owner_id:
+            return True
+        access_mode = await self.get_setting("access_mode", "private")
+        if access_mode == "public":
+            return True
+        async with self.conn.execute(
+            "SELECT 1 FROM users WHERE user_id = ?;", (user_id,)
+        ) as cursor:
+            return (await cursor.fetchone()) is not None
+
+    async def add_user(
+        self, user_id: int, added_by: int, username: str = ""
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO users (user_id, username, added_by, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE users.username END;
+            """,
+            (user_id, username.lstrip("@"), added_by, int(time.time())),
+        )
+        await self._conn.commit()
+
+    async def remove_user(self, user_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM users WHERE user_id = ?;", (user_id,)
+        )
+        await self._conn.commit()
+        return cursor.rowcount > 0
+
+    async def list_users(self) -> list[UserRecord]:
+        async with self.conn.execute(
+            """
+            SELECT user_id, username, added_by, added_at,
+                   custom_thumb_file_id, send_as_document,
+                   auto_mode, default_options_json, watermark_text, watermark_pos,
+                   output_channel_id, output_channel_title
+            FROM users
+            ORDER BY added_at ASC;
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [
+                UserRecord(
+                    user_id=int(r["user_id"]),
+                    username=str(r["username"] or ""),
+                    added_by=int(r["added_by"]),
+                    added_at=int(r["added_at"]),
+                    custom_thumb_file_id=r["custom_thumb_file_id"],
+                    send_as_document=bool(r["send_as_document"]),
+                    auto_mode=bool(r["auto_mode"]),
+                    default_options_json=r["default_options_json"],
+                    watermark_text=str(r["watermark_text"] or ""),
+                    watermark_pos=str(r["watermark_pos"] or "br"),
+                    output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
+                    output_channel_title=str(r["output_channel_title"] or ""),
+                )
+                for r in rows
+            ]
+
+    async def get_user(self, user_id: int) -> UserRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT user_id, username, added_by, added_at,
+                   custom_thumb_file_id, send_as_document,
+                   auto_mode, default_options_json, watermark_text, watermark_pos,
+                   output_channel_id, output_channel_title
+            FROM users WHERE user_id = ?;
+            """,
+            (user_id,),
+        ) as cursor:
+            r = await cursor.fetchone()
+            if not r:
+                return None
+            return UserRecord(
+                user_id=int(r["user_id"]),
+                username=str(r["username"] or ""),
+                added_by=int(r["added_by"]),
+                added_at=int(r["added_at"]),
+                custom_thumb_file_id=r["custom_thumb_file_id"],
+                send_as_document=bool(r["send_as_document"]),
+                auto_mode=bool(r["auto_mode"]),
+                default_options_json=r["default_options_json"],
+                watermark_text=str(r["watermark_text"] or ""),
+                watermark_pos=str(r["watermark_pos"] or "br"),
+                output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
+                output_channel_title=str(r["output_channel_title"] or ""),
+            )
+
+    async def ensure_user_profile(self, user_id: int, username: str = "") -> None:
+        await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, username, added_by, added_at)
+            VALUES (?, ?, 0, ?);
+            """,
+            (user_id, username.lstrip("@"), int(time.time())),
+        )
+        if username:
+            await self.conn.execute(
+                "UPDATE users SET username = ? WHERE user_id = ?;",
+                (username.lstrip("@"), user_id),
+            )
+        await self._conn.commit()
+
+    async def set_custom_thumb(self, user_id: int, file_id: str | None) -> None:
+        await self.ensure_user_profile(user_id)
+        await self.conn.execute(
+            "UPDATE users SET custom_thumb_file_id = ? WHERE user_id = ?;",
+            (file_id, user_id),
+        )
+        await self._conn.commit()
+
+    async def get_custom_thumb(self, user_id: int) -> str | None:
+        async with self.conn.execute(
+            "SELECT custom_thumb_file_id FROM users WHERE user_id = ?;", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return str(row["custom_thumb_file_id"]) if row and row["custom_thumb_file_id"] else None
+
+    async def set_send_as_document(self, user_id: int, send_as_doc: bool) -> None:
+        await self.ensure_user_profile(user_id)
+        await self.conn.execute(
+            "UPDATE users SET send_as_document = ? WHERE user_id = ?;",
+            (1 if send_as_doc else 0, user_id),
+        )
+        await self._conn.commit()
+
+    async def get_send_as_document(self, user_id: int) -> bool:
+        async with self.conn.execute(
+            "SELECT send_as_document FROM users WHERE user_id = ?;", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return bool(row["send_as_document"]) if row else False
+
+    async def set_auto_mode(self, user_id: int, enabled: bool) -> None:
+        await self.ensure_user_profile(user_id)
+        await self.conn.execute(
+            "UPDATE users SET auto_mode = ? WHERE user_id = ?;",
+            (1 if enabled else 0, user_id),
+        )
+        await self._conn.commit()
+
+    async def save_default_options(self, user_id: int, options_dict: dict[str, Any]) -> None:
+        await self.ensure_user_profile(user_id)
+        payload = json.dumps(options_dict, ensure_ascii=False)
+        await self.conn.execute(
+            "UPDATE users SET default_options_json = ? WHERE user_id = ?;",
+            (payload, user_id),
+        )
+        await self._conn.commit()
+
+    async def get_default_options(self, user_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT default_options_json FROM users WHERE user_id = ?;", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row or not row["default_options_json"]:
+                return None
+            try:
+                data = json.loads(str(row["default_options_json"]))
+                return data if isinstance(data, dict) else None
+            except json.JSONDecodeError:
+                return None
+
+    async def set_watermark(
+        self, user_id: int, text: str, pos: str | None = None
+    ) -> None:
+        await self.ensure_user_profile(user_id)
+        if pos is not None and pos in {"tl", "tr", "bl", "br"}:
+            await self.conn.execute(
+                "UPDATE users SET watermark_text = ?, watermark_pos = ? WHERE user_id = ?;",
+                (text.strip()[:48], pos, user_id),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE users SET watermark_text = ? WHERE user_id = ?;",
+                (text.strip()[:48], user_id),
+            )
+        await self._conn.commit()
+
+    async def set_output_channel(
+        self,
+        user_id: int,
+        channel_id: int | None,
+        channel_title: str = "",
+    ) -> None:
+        await self.ensure_user_profile(user_id)
+        if channel_id is None or channel_id == 0:
+            # 0 indica desactivación explícita (/canal off) para no volver al grupo predeterminado
+            await self.conn.execute(
+                "UPDATE users SET output_channel_id = 0, output_channel_title = '' WHERE user_id = ?;",
+                (user_id,),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE users SET output_channel_id = ?, output_channel_title = ? WHERE user_id = ?;",
+                (int(channel_id), channel_title.strip()[:80], user_id),
+            )
+        await self._conn.commit()
+
+    async def get_output_channel(self, user_id: int) -> tuple[int | None, str]:
+        async with self.conn.execute(
+            "SELECT output_channel_id, output_channel_title FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row or row["output_channel_id"] is None or int(row["output_channel_id"]) == 0:
+                return None, ""
+            return int(row["output_channel_id"]), str(row["output_channel_title"] or "")
+
+    async def get_effective_output_channel(
+        self,
+        user_id: int,
+        default_channel_id: int = 0,
+    ) -> tuple[int | None, str]:
+        """Devuelve el canal del usuario, o el destino global si nunca ejecutó /canal."""
+        async with self.conn.execute(
+            "SELECT output_channel_id, output_channel_title FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row and row["output_channel_id"] is not None:
+                cid = int(row["output_channel_id"])
+                if cid == 0:
+                    return None, ""
+                return cid, str(row["output_channel_title"] or "")
+        if default_channel_id and int(default_channel_id) != 0:
+            def_cid = int(default_channel_id)
+            return def_cid, f"Grupo {def_cid}"
+        return None, ""
+
+    async def record_job_completion(
+        self,
+        input_bytes: int,
+        output_bytes: int,
+        delivered_via_link: bool = False,
+    ) -> None:
+        saved = max(0, input_bytes - output_bytes)
+        await self.conn.execute(
+            """
+            UPDATE stats
+            SET total_jobs = total_jobs + 1,
+                total_link_deliveries = total_link_deliveries + ?,
+                total_input_bytes = total_input_bytes + ?,
+                total_output_bytes = total_output_bytes + ?,
+                total_saved_bytes = total_saved_bytes + ?
+            WHERE id = 1;
+            """,
+            (1 if delivered_via_link else 0, input_bytes, output_bytes, saved),
+        )
+        await self._conn.commit()
+
+    async def get_stats(self) -> StatsRecord:
+        async with self.conn.execute(
+            """
+            SELECT total_jobs, total_link_deliveries,
+                   total_input_bytes, total_output_bytes, total_saved_bytes
+            FROM stats WHERE id = 1;
+            """
+        ) as cursor:
+            r = await cursor.fetchone()
+            if not r:
+                return StatsRecord(0, 0, 0, 0, 0)
+            return StatsRecord(
+                total_jobs=int(r["total_jobs"]),
+                total_link_deliveries=int(r["total_link_deliveries"]),
+                total_input_bytes=int(r["total_input_bytes"]),
+                total_output_bytes=int(r["total_output_bytes"]),
+                total_saved_bytes=int(r["total_saved_bytes"]),
+            )
+
+    async def record_job_metrics(
+        self,
+        job_id: str,
+        filename: str,
+        codec: str,
+        resolution: str,
+        input_bytes: int,
+        output_bytes: int,
+        duration_sec: float,
+        elapsed_sec: float,
+        peak_ram_bytes: int,
+        avg_ram_bytes: int,
+        peak_cpu_pct: float,
+        avg_cpu_pct: float,
+        peak_disk_bytes: int,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO job_metrics (
+                job_id, filename, codec, resolution,
+                input_bytes, output_bytes, duration_sec, elapsed_sec,
+                peak_ram_bytes, avg_ram_bytes, peak_cpu_pct, avg_cpu_pct,
+                peak_disk_bytes, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                job_id,
+                filename[:120],
+                codec[:32],
+                resolution[:24],
+                int(input_bytes),
+                int(output_bytes),
+                float(duration_sec),
+                float(elapsed_sec),
+                int(peak_ram_bytes),
+                int(avg_ram_bytes),
+                float(peak_cpu_pct),
+                float(avg_cpu_pct),
+                int(peak_disk_bytes),
+                int(time.time()),
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM job_metrics
+            WHERE id NOT IN (SELECT id FROM job_metrics ORDER BY id DESC LIMIT 200);
+            """
+        )
+        await self._conn.commit()
+
+    async def get_resource_report(self, limit: int = 6) -> ResourceReport:
+        async with self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(MAX(peak_ram_bytes), 0) AS max_ram,
+                COALESCE(AVG(peak_ram_bytes), 0) AS avg_ram,
+                COALESCE(MAX(peak_cpu_pct), 0) AS max_cpu,
+                COALESCE(AVG(avg_cpu_pct), 0) AS avg_cpu,
+                COALESCE(MAX(peak_disk_bytes), 0) AS max_disk,
+                COALESCE(AVG(peak_disk_bytes), 0) AS avg_disk
+            FROM job_metrics;
+            """
+        ) as cursor:
+            agg = await cursor.fetchone()
+
+        total_measured = int(agg["cnt"]) if agg else 0
+        recent: list[JobMetricRecord] = []
+        if total_measured > 0:
+            async with self.conn.execute(
+                """
+                SELECT job_id, filename, codec, resolution,
+                       input_bytes, output_bytes, duration_sec, elapsed_sec,
+                       peak_ram_bytes, avg_ram_bytes, peak_cpu_pct, avg_cpu_pct,
+                       peak_disk_bytes, created_at
+                FROM job_metrics
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (max(1, min(20, limit)),),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                recent = [
+                    JobMetricRecord(
+                        job_id=str(r["job_id"]),
+                        filename=str(r["filename"]),
+                        codec=str(r["codec"]),
+                        resolution=str(r["resolution"]),
+                        input_bytes=int(r["input_bytes"]),
+                        output_bytes=int(r["output_bytes"]),
+                        duration_sec=float(r["duration_sec"]),
+                        elapsed_sec=float(r["elapsed_sec"]),
+                        peak_ram_bytes=int(r["peak_ram_bytes"]),
+                        avg_ram_bytes=int(r["avg_ram_bytes"]),
+                        peak_cpu_pct=float(r["peak_cpu_pct"]),
+                        avg_cpu_pct=float(r["avg_cpu_pct"]),
+                        peak_disk_bytes=int(r["peak_disk_bytes"]),
+                        created_at=int(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+
+        return ResourceReport(
+            total_measured=total_measured,
+            max_ram_bytes=int(agg["max_ram"]) if agg else 0,
+            avg_ram_bytes=int(agg["avg_ram"]) if agg else 0,
+            max_cpu_pct=float(agg["max_cpu"]) if agg else 0.0,
+            avg_cpu_pct=float(agg["avg_cpu"]) if agg else 0.0,
+            max_disk_bytes=int(agg["max_disk"]) if agg else 0,
+            avg_disk_bytes=int(agg["avg_disk"]) if agg else 0,
+            recent=recent,
+        )
+
+    async def clear_job_metrics(self) -> int:
+        cursor = await self.conn.execute("DELETE FROM job_metrics;")
+        await self.conn.commit()
+        return cursor.rowcount
+
+    @staticmethod
+    def _row_to_channel(r: aiosqlite.Row) -> WatchedChannelRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        return WatchedChannelRecord(
+            id=int(r["id"]),
+            user_id=int(r["user_id"]),
+            chat_id=int(r["chat_id"]),
+            channel_url=str(r["channel_url"]),
+            channel_name=str(r["channel_name"] or ""),
+            post_action=str(r["post_action"] or "raw"),
+            max_height=int(r["max_height"]) if r["max_height"] is not None else None,
+            enabled=bool(r["enabled"]),
+            last_live_id=str(r["last_live_id"] or ""),
+            last_checked_at=int(r["last_checked_at"] or 0),
+            created_at=int(r["created_at"]),
+            watch_kind=str(r["watch_kind"] or "live") if "watch_kind" in keys else "live",
+            last_episode_num=int(r["last_episode_num"] or 0) if "last_episode_num" in keys else 0,
+            audio_lang=str(r["audio_lang"] or "") if "audio_lang" in keys else "",
+        )
+
+    async def add_watched_channel(
+        self,
+        user_id: int,
+        chat_id: int,
+        channel_url: str,
+        channel_name: str = "",
+        post_action: str = "raw",
+        max_height: int | None = None,
+        *,
+        watch_kind: str = "live",
+        last_episode_num: int = 0,
+        last_live_id: str = "",
+        audio_lang: str = "",
+    ) -> WatchedChannelRecord:
+        clean_url = channel_url.strip()
+        clean_action = "compress" if post_action == "compress" else "raw"
+        clean_kind = "series" if watch_kind == "series" else "live"
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO watched_channels (
+                user_id, chat_id, channel_url, channel_name,
+                post_action, max_height, enabled, last_live_id, created_at,
+                watch_kind, last_episode_num, audio_lang
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, channel_url) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                channel_name = CASE WHEN excluded.channel_name != '' THEN excluded.channel_name ELSE watched_channels.channel_name END,
+                post_action = excluded.post_action,
+                max_height = excluded.max_height,
+                watch_kind = excluded.watch_kind,
+                last_live_id = CASE WHEN excluded.last_live_id != '' THEN excluded.last_live_id ELSE watched_channels.last_live_id END,
+                last_episode_num = CASE WHEN excluded.last_episode_num > watched_channels.last_episode_num THEN excluded.last_episode_num ELSE watched_channels.last_episode_num END,
+                audio_lang = CASE WHEN excluded.audio_lang != '' THEN excluded.audio_lang ELSE watched_channels.audio_lang END,
+                enabled = 1;
+            """,
+            (
+                user_id,
+                chat_id,
+                clean_url,
+                channel_name.strip()[:80],
+                clean_action,
+                max_height,
+                last_live_id.strip()[:120],
+                now,
+                clean_kind,
+                max(0, int(last_episode_num)),
+                audio_lang.strip()[:16],
+            ),
+        )
+        await self._conn.commit()
+        async with self.conn.execute(
+            "SELECT * FROM watched_channels WHERE user_id = ? AND channel_url = ?;",
+            (user_id, clean_url),
+        ) as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            return self._row_to_channel(row)
+
+    async def list_watched_channels(
+        self,
+        user_id: int | None = None,
+        only_enabled: bool = False,
+        watch_kind: str | None = None,
+    ) -> list[WatchedChannelRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if only_enabled:
+            clauses.append("enabled = 1")
+        if watch_kind in {"live", "series"}:
+            clauses.append("watch_kind = ?")
+            params.append(watch_kind)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.conn.execute(
+            f"SELECT * FROM watched_channels {where} ORDER BY id ASC;",
+            params,
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [self._row_to_channel(r) for r in rows]
+
+    async def get_watched_channel(self, channel_id: int) -> WatchedChannelRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM watched_channels WHERE id = ?;", (channel_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return self._row_to_channel(row) if row else None
+
+    async def toggle_watched_channel(self, channel_id: int) -> bool | None:
+        rec = await self.get_watched_channel(channel_id)
+        if rec is None:
+            return None
+        new_val = not rec.enabled
+        await self.conn.execute(
+            "UPDATE watched_channels SET enabled = ? WHERE id = ?;",
+            (1 if new_val else 0, channel_id),
+        )
+        await self._conn.commit()
+        return new_val
+
+    async def toggle_watched_channel_action(self, channel_id: int) -> str | None:
+        rec = await self.get_watched_channel(channel_id)
+        if rec is None:
+            return None
+        new_action = "compress" if rec.post_action != "compress" else "raw"
+        await self.conn.execute(
+            "UPDATE watched_channels SET post_action = ? WHERE id = ?;",
+            (new_action, channel_id),
+        )
+        await self._conn.commit()
+        return new_action
+
+    async def set_watched_channel_height(self, channel_id: int, max_height: int | None) -> None:
+        await self.conn.execute(
+            "UPDATE watched_channels SET max_height = ? WHERE id = ?;",
+            (max_height, channel_id),
+        )
+        await self._conn.commit()
+
+    async def update_channel_check_state(
+        self,
+        channel_id: int,
+        last_live_id: str | None = None,
+        channel_name: str | None = None,
+        last_episode_num: int | None = None,
+    ) -> None:
+        now = int(time.time())
+        sets = ["last_checked_at = ?"]
+        params: list[Any] = [now]
+        if last_live_id is not None:
+            sets.append("last_live_id = ?")
+            params.append(last_live_id.strip()[:120])
+        if channel_name:
+            sets.append("channel_name = ?")
+            params.append(channel_name.strip()[:80])
+        if last_episode_num is not None:
+            sets.append("last_episode_num = ?")
+            params.append(max(0, int(last_episode_num)))
+        params.append(channel_id)
+        await self.conn.execute(
+            f"UPDATE watched_channels SET {', '.join(sets)} WHERE id = ?;",
+            params,
+        )
+        await self._conn.commit()
+
+    async def delete_watched_channel(self, channel_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM watched_channels WHERE id = ?;", (channel_id,)
+        )
+        await self._conn.commit()
+        return cursor.rowcount > 0
+
+    @staticmethod
+    def _row_to_processed(r: aiosqlite.Row) -> ProcessedHistoryRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        return ProcessedHistoryRecord(
+            item_key=str(r["item_key"]),
+            title=str(r["title"] or ""),
+            source_url=str(r["source_url"] or ""),
+            file_size=int(r["file_size"] or 0),
+            action_kind=str(r["action_kind"] or ""),
+            created_at=int(r["created_at"] or 0),
+            category=str(r["category"] or "") if "category" in keys else "",
+            dest_kind=str(r["dest_kind"] or "") if "dest_kind" in keys else "",
+            source_site=str(r["source_site"] or "") if "source_site" in keys else "",
+            delivery_url=str(r["delivery_url"] or "") if "delivery_url" in keys else "",
+        )
+
+    async def is_item_processed(self, item_key: str) -> ProcessedHistoryRecord | None:
+        clean = (item_key or "").strip()
+        if not clean:
+            return None
+        async with self.conn.execute(
+            "SELECT * FROM processed_history WHERE item_key = ?;",
+            (clean,),
+        ) as cursor:
+            r = await cursor.fetchone()
+            return self._row_to_processed(r) if r else None
+
+    async def record_processed_item(
+        self,
+        item_key: str,
+        title: str = "",
+        source_url: str = "",
+        file_size: int = 0,
+        action_kind: str = "",
+        *,
+        category: str = "",
+        dest_kind: str = "",
+        source_site: str = "",
+        delivery_url: str = "",
+    ) -> None:
+        clean = (item_key or "").strip()
+        if not clean:
+            return
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO processed_history (
+                item_key, title, source_url, file_size, action_kind, created_at,
+                category, dest_kind, source_site, delivery_url
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(item_key) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE processed_history.title END,
+                source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE processed_history.source_url END,
+                file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE processed_history.file_size END,
+                action_kind = CASE WHEN excluded.action_kind != '' THEN excluded.action_kind ELSE processed_history.action_kind END,
+                category = CASE WHEN excluded.category != '' THEN excluded.category ELSE processed_history.category END,
+                dest_kind = CASE WHEN excluded.dest_kind != '' THEN excluded.dest_kind ELSE processed_history.dest_kind END,
+                source_site = CASE WHEN excluded.source_site != '' THEN excluded.source_site ELSE processed_history.source_site END,
+                delivery_url = CASE WHEN excluded.delivery_url != '' THEN excluded.delivery_url ELSE processed_history.delivery_url END,
+                created_at = excluded.created_at;
+            """,
+            (
+                clean[:320],
+                title.strip()[:140],
+                source_url.strip()[:512],
+                int(file_size),
+                action_kind[:40],
+                now,
+                category.strip().lower()[:24],
+                dest_kind.strip().lower()[:24],
+                source_site.strip().lower()[:32],
+                delivery_url.strip()[:512],
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM processed_history
+            WHERE item_key NOT IN (
+                SELECT item_key FROM processed_history ORDER BY created_at DESC LIMIT 2000
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def get_catalog_items(
+        self,
+        *,
+        category: str = "all",
+        query: str = "",
+        limit: int = 8,
+        offset: int = 0,
+    ) -> tuple[list[ProcessedHistoryRecord], int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        cat_clean = (category or "all").strip().lower()
+        if cat_clean == "video":
+            clauses.append("category IN ('movie', 'series')")
+        elif cat_clean and cat_clean != "all":
+            clauses.append("category = ?")
+            params.append(cat_clean)
+        q_clean = " ".join((query or "").split()).strip()
+        if q_clean:
+            clauses.append("(title LIKE ? OR source_site LIKE ? OR source_url LIKE ?)")
+            like_q = f"%{q_clean}%"
+            params.extend([like_q, like_q, like_q])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        async with self.conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM processed_history {where};",
+            params,
+        ) as c_cur:
+            c_row = await c_cur.fetchone()
+        total = int(c_row["cnt"]) if c_row else 0
+
+        cap = max(1, min(50, int(limit)))
+        off = max(0, int(offset))
+        async with self.conn.execute(
+            f"SELECT * FROM processed_history {where} ORDER BY created_at DESC LIMIT ? OFFSET ?;",
+            [*params, cap, off],
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_processed(r) for r in rows], total
+
+    async def get_category_stats(self) -> dict[str, tuple[int, int]]:
+        async with self.conn.execute(
+            """
+            SELECT COALESCE(NULLIF(category, ''), 'file') AS cat,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(file_size), 0) AS total_bytes
+            FROM processed_history
+            GROUP BY cat;
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return {str(r["cat"]): (int(r["cnt"]), int(r["total_bytes"])) for r in rows}
+
+    async def get_recent_history(self, limit: int = 8) -> list[ProcessedHistoryRecord]:
+        cap = max(1, min(30, int(limit)))
+        async with self.conn.execute(
+            "SELECT * FROM processed_history ORDER BY created_at DESC LIMIT ?;",
+            (cap,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_processed(r) for r in rows]
+
+    async def clear_processed_history(self) -> int:
+        cursor = await self.conn.execute("DELETE FROM processed_history;")
+        await self._conn.commit()
+        return cursor.rowcount
+
+    async def upsert_queued_job(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        status: str = "pending",
+    ) -> None:
+        now = int(time.time())
+        raw_json = json.dumps(payload, ensure_ascii=False)
+        await self.conn.execute(
+            """
+            INSERT INTO queue_jobs (job_id, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                status = excluded.status,
+                updated_at = excluded.updated_at;
+            """,
+            (job_id, raw_json, status, now, now),
+        )
+        await self._conn.commit()
+
+    async def mark_queued_job_status(self, job_id: str, status: str) -> None:
+        await self.conn.execute(
+            "UPDATE queue_jobs SET status = ?, updated_at = ? WHERE job_id = ?;",
+            (status, int(time.time()), job_id),
+        )
+        await self._conn.commit()
+
+    async def delete_queued_job(self, job_id: str) -> None:
+        await self.conn.execute("DELETE FROM queue_jobs WHERE job_id = ?;", (job_id,))
+        await self._conn.commit()
+
+    async def list_queued_jobs(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT job_id, payload_json, status, created_at FROM queue_jobs ORDER BY created_at ASC;"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                data = json.loads(str(r["payload_json"]))
+                if isinstance(data, dict):
+                    data.setdefault("job_id", str(r["job_id"]))
+                    data["_db_status"] = str(r["status"] or "pending")
+                    out.append(data)
+            except json.JSONDecodeError:
+                continue
+        return out
+
+    async def clear_queued_jobs(self) -> int:
+        cursor = await self.conn.execute("DELETE FROM queue_jobs;")
+        await self._conn.commit()
+        return cursor.rowcount
+
+    async def record_agent_incident(self, incident: dict[str, Any]) -> None:
+        inc_id = str(incident.get("incident_id") or "").strip()[:64]
+        if not inc_id:
+            return
+        ctx = incident.get("context")
+        ctx_json = ctx if isinstance(ctx, str) else json.dumps(ctx or {}, ensure_ascii=False)
+        exit_raw = incident.get("exit_code")
+        exit_val = int(exit_raw) if isinstance(exit_raw, int) else None
+        created_at = int(incident.get("timestamp") or time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO agent_incidents (
+                incident_id, fingerprint, severity, source, module,
+                exception_type, exit_code, summary, traceback_text,
+                context_json, sent_status, repeat_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(incident_id) DO UPDATE SET
+                sent_status = excluded.sent_status,
+                repeat_count = MAX(agent_incidents.repeat_count, excluded.repeat_count);
+            """,
+            (
+                inc_id,
+                str(incident.get("fingerprint") or "")[:32],
+                str(incident.get("severity") or "error")[:20],
+                str(incident.get("source") or "bot")[:40],
+                str(incident.get("module") or "")[:120],
+                str(incident.get("exception_type") or "")[:80],
+                exit_val,
+                str(incident.get("summary") or "")[:800],
+                str(incident.get("traceback") or incident.get("traceback_text") or "")[:4000],
+                ctx_json[:4000],
+                str(incident.get("sent_status") or "local_only")[:32],
+                max(1, int(incident.get("repeat_count") or 1)),
+                created_at,
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM agent_incidents
+            WHERE incident_id NOT IN (
+                SELECT incident_id FROM agent_incidents ORDER BY created_at DESC LIMIT 200
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def list_agent_incidents(self, limit: int = 20) -> list[AgentIncidentRecord]:
+        cap = max(1, min(100, int(limit)))
+        async with self.conn.execute(
+            """
+            SELECT incident_id, fingerprint, severity, source, module,
+                   exception_type, exit_code, summary, traceback_text,
+                   context_json, sent_status, repeat_count, created_at
+            FROM agent_incidents
+            ORDER BY created_at DESC
+            LIMIT ?;
+            """,
+            (cap,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            AgentIncidentRecord(
+                incident_id=str(r["incident_id"]),
+                fingerprint=str(r["fingerprint"] or ""),
+                severity=str(r["severity"] or "error"),
+                source=str(r["source"] or "bot"),
+                module=str(r["module"] or ""),
+                exception_type=str(r["exception_type"] or ""),
+                exit_code=int(r["exit_code"]) if r["exit_code"] is not None else None,
+                summary=str(r["summary"] or ""),
+                traceback_text=str(r["traceback_text"] or ""),
+                context_json=str(r["context_json"] or "{}"),
+                sent_status=str(r["sent_status"] or "local_only"),
+                repeat_count=int(r["repeat_count"] or 1),
+                created_at=int(r["created_at"] or 0),
+            )
+            for r in rows
+        ]
+
+    async def get_agent_incident(self, incident_id: str) -> AgentIncidentRecord | None:
+        clean = (incident_id or "").strip()[:64]
+        if not clean:
+            return None
+        async with self.conn.execute(
+            """
+            SELECT incident_id, fingerprint, severity, source, module,
+                   exception_type, exit_code, summary, traceback_text,
+                   context_json, sent_status, repeat_count, created_at
+            FROM agent_incidents
+            WHERE incident_id = ?;
+            """,
+            (clean,),
+        ) as cursor:
+            r = await cursor.fetchone()
+        if not r:
+            return None
+        return AgentIncidentRecord(
+            incident_id=str(r["incident_id"]),
+            fingerprint=str(r["fingerprint"] or ""),
+            severity=str(r["severity"] or "error"),
+            source=str(r["source"] or "bot"),
+            module=str(r["module"] or ""),
+            exception_type=str(r["exception_type"] or ""),
+            exit_code=int(r["exit_code"]) if r["exit_code"] is not None else None,
+            summary=str(r["summary"] or ""),
+            traceback_text=str(r["traceback_text"] or ""),
+            context_json=str(r["context_json"] or "{}"),
+            sent_status=str(r["sent_status"] or "local_only"),
+            repeat_count=int(r["repeat_count"] or 1),
+            created_at=int(r["created_at"] or 0),
+        )
+
+    async def record_agent_diagnostic(self, diag: dict[str, Any]) -> None:
+        diag_id = str(diag.get("diagnostic_id") or "").strip()[:64]
+        if not diag_id:
+            return
+        created_at = int(diag.get("received_at") or diag.get("created_at") or time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO agent_diagnostics (
+                diagnostic_id, incident_id, agent_name, severity,
+                affected_module, summary, root_cause, recommended_fix,
+                verification_steps, confidence, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(diagnostic_id) DO UPDATE SET
+                root_cause = excluded.root_cause,
+                recommended_fix = excluded.recommended_fix,
+                verification_steps = excluded.verification_steps;
+            """,
+            (
+                diag_id,
+                str(diag.get("incident_id") or "")[:64],
+                str(diag.get("agent_name") or "external-agent")[:64],
+                str(diag.get("severity") or "medium")[:20],
+                str(diag.get("affected_module") or "")[:128],
+                str(diag.get("summary") or "")[:600],
+                str(diag.get("root_cause") or "")[:1500],
+                str(diag.get("recommended_fix") or "")[:2000],
+                str(diag.get("verification_steps") or "")[:1200],
+                float(diag.get("confidence") or 0.0),
+                created_at,
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM agent_diagnostics
+            WHERE diagnostic_id NOT IN (
+                SELECT diagnostic_id FROM agent_diagnostics ORDER BY created_at DESC LIMIT 200
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def list_agent_diagnostics(
+        self,
+        limit: int = 20,
+        incident_id: str = "",
+    ) -> list[AgentDiagnosticRecord]:
+        cap = max(1, min(100, int(limit)))
+        clean_inc = (incident_id or "").strip()[:64]
+        if clean_inc:
+            query = (
+                "SELECT diagnostic_id, incident_id, agent_name, severity, affected_module, "
+                "summary, root_cause, recommended_fix, verification_steps, confidence, created_at "
+                "FROM agent_diagnostics WHERE incident_id = ? ORDER BY created_at DESC LIMIT ?;"
+            )
+            params: tuple[Any, ...] = (clean_inc, cap)
+        else:
+            query = (
+                "SELECT diagnostic_id, incident_id, agent_name, severity, affected_module, "
+                "summary, root_cause, recommended_fix, verification_steps, confidence, created_at "
+                "FROM agent_diagnostics ORDER BY created_at DESC LIMIT ?;"
+            )
+            params = (cap,)
+        async with self.conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            AgentDiagnosticRecord(
+                diagnostic_id=str(r["diagnostic_id"]),
+                incident_id=str(r["incident_id"] or ""),
+                agent_name=str(r["agent_name"] or "external-agent"),
+                severity=str(r["severity"] or "medium"),
+                affected_module=str(r["affected_module"] or ""),
+                summary=str(r["summary"] or ""),
+                root_cause=str(r["root_cause"] or ""),
+                recommended_fix=str(r["recommended_fix"] or ""),
+                verification_steps=str(r["verification_steps"] or ""),
+                confidence=float(r["confidence"] or 0.0),
+                created_at=int(r["created_at"] or 0),
+            )
+            for r in rows
+        ]
+

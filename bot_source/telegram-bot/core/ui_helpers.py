@@ -1,0 +1,1899 @@
+"""Utilidades de interfaz Telegram: barras de progreso, formateadores y teclados inline."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import contextlib
+import time
+from typing import TYPE_CHECKING, Any
+
+from hydrogram.enums import ParseMode
+from hydrogram.errors import BadRequest, FloodWait, MessageNotModified
+from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+if TYPE_CHECKING:
+    from core.animeyt import AnimeYTSearchResult
+    from core.apk_stores import ApkAppDetails, ApkSearchResult, ApkVersionOption
+    from core.archive_tools import WorkspaceEntry
+    from core.compucalitv import CompucaliSearchResult, CompucaliServerCandidate
+    from core.database import WatchedChannelRecord
+    from core.ffmpeg_engine import CompressionOptions
+    from core.host_extractors import HostFolder
+    from core.resource_monitor import OwnerTelemetry
+    from core.series_extractor import SeasonInfo, SeriesCatalog
+    from core.unified_search import UnifiedSearchItem
+    from core.uploader import AudioTrackOption, UrlQualityOption
+    from core.web_sniffer import DetectedChapter
+
+DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def safe_code(value: object, max_len: int = 80, fallback: str = "N/D") -> str:
+    """Sanitiza texto dinámico antes de insertarlo dentro de spans Markdown (`...`)."""
+    raw = str(value if value is not None else "")
+    raw = raw.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    cleaned = "".join(ch if (ch >= " " and ch != "`") else ("'" if ch == "`" else " ") for ch in raw)
+    collapsed = " ".join(cleaned.split()).strip()
+    if not collapsed:
+        return fallback
+    return collapsed[:max(1, max_len)]
+
+
+def safe_code_words(value: object, max_len: int = 80, fallback: str = "N/D") -> str:
+    """Sanitiza texto y corta sin romper a mitad de palabra si excede max_len."""
+    raw = str(value if value is not None else "")
+    raw = raw.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    cleaned = "".join(ch if (ch >= " " and ch != "`") else ("'" if ch == "`" else " ") for ch in raw)
+    collapsed = " ".join(cleaned.split()).strip()
+    if not collapsed:
+        return fallback
+    if len(collapsed) <= max_len:
+        return collapsed
+    cut_idx = max_len - 3
+    space_idx = collapsed.rfind(" ", 0, cut_idx)
+    if space_idx > max_len // 3:
+        return collapsed[:space_idx].strip() + "..."
+    return collapsed[:cut_idx].strip() + "..."
+
+
+
+def strip_markdown(text: str) -> str:
+    """Convierte un mensaje Markdown simple en texto plano seguro ante errores de entidad."""
+    return (
+        (text or "")
+        .replace("**", "")
+        .replace("__", "")
+        .replace("```", "")
+        .replace("`", "")
+    )
+
+
+async def safe_send_message(client: Any, chat_id: int, text: str, **kwargs: Any) -> Any:
+    """Envía mensaje con respaldo automático en texto plano ante EntityBoundsInvalid."""
+    try:
+        return await client.send_message(chat_id, text[:4090], **kwargs)
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await client.send_message(chat_id, strip_markdown(text)[:4000], **retry_kwargs)
+        raise
+
+
+async def safe_reply_text(message: Any, text: str, **kwargs: Any) -> Any:
+    """Responde a un mensaje con respaldo automático en texto plano ante EntityBoundsInvalid."""
+    try:
+        return await message.reply_text(text[:4090], **kwargs)
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await message.reply_text(strip_markdown(text)[:4000], **retry_kwargs)
+        raise
+
+
+async def safe_edit_text(message: Any, text: str, **kwargs: Any) -> Any:
+    """Edita un mensaje ignorando MessageNotModified y cayendo a texto plano ante EntityBoundsInvalid."""
+    try:
+        return await message.edit_text(text[:4090], **kwargs)
+    except MessageNotModified:
+        return None
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await message.edit_text(strip_markdown(text)[:4000], **retry_kwargs)
+        raise
+
+
+def human_size(num_bytes: float | int) -> str:
+    val = max(0.0, float(num_bytes or 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def human_duration(seconds: float | int) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}h {m:02d}m {s:02d}s"
+    if m > 0:
+        return f"{m:d}m {s:02d}s"
+    return f"{s:d}s"
+
+
+def render_progress_bar(percent: float, width: int = 12) -> str:
+    pct = max(0.0, min(100.0, float(percent)))
+    filled = int(round((pct / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class ProgressUpdater:
+    """Actualiza un mensaje de estado en Telegram respetando FloodWait e intervalo mínimo."""
+
+    def __init__(self, message: Any, min_interval_sec: float = 3.5) -> None:
+        self.message = message
+        self.min_interval_sec = max(2.0, float(min_interval_sec))
+        self._last_edit_at = 0.0
+        self._last_text = ""
+        self._lock = asyncio.Lock()
+
+    async def update(
+        self,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        force: bool = False,
+    ) -> None:
+        if self.message is None:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            if not force and (now - self._last_edit_at) < self.min_interval_sec:
+                return
+            if text == self._last_text and not force:
+                return
+            try:
+                await safe_edit_text(
+                    self.message,
+                    text,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                self._last_edit_at = time.monotonic()
+                self._last_text = text
+            except FloodWait as fw:
+                wait_s = min(float(getattr(fw, "value", 5) or 5) + 0.5, 25.0)
+                self._last_edit_at = time.monotonic() + wait_s
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._last_edit_at = time.monotonic()
+
+
+class TransferProgressTracker:
+    """Calcula velocidad sostenida sobre ventana deslizante y tiempo restante estimado (ETA)."""
+
+    def __init__(self, window_sec: float = 6.0) -> None:
+        now = time.monotonic()
+        self._start_ts = now
+        self._window_sec = max(2.0, float(window_sec))
+        self._samples: deque[tuple[float, int]] = deque([(now, 0)])
+        self._ema_bps = 0.0
+
+    def update(
+        self,
+        done: int,
+        total: int,
+        reported_speed: float = 0.0,
+    ) -> tuple[float, float]:
+        now = time.monotonic()
+        done_i = max(0, int(done))
+
+        if self._samples and (now - self._samples[-1][0]) < 0.25:
+            self._samples[-1] = (now, done_i)
+        else:
+            self._samples.append((now, done_i))
+
+        cutoff = now - self._window_sec
+        while len(self._samples) > 2 and self._samples[1][0] <= cutoff:
+            self._samples.popleft()
+
+        anchor_ts, anchor_bytes = self._samples[0]
+        elapsed = now - self._start_ts
+
+        if reported_speed > 0:
+            inst_bps = float(reported_speed)
+            self._ema_bps = inst_bps if self._ema_bps <= 0 else (0.35 * inst_bps + 0.65 * self._ema_bps)
+        elif total > 0 and done_i >= total and elapsed > 0.05:
+            avg_bps = done_i / max(0.2, elapsed)
+            self._ema_bps = avg_bps if self._ema_bps <= 0 else (0.5 * avg_bps + 0.5 * self._ema_bps)
+        elif elapsed < 1.2:
+            # Evita inflar la velocidad con ráfagas iniciales del buffer TCP en el primer segundo.
+            if elapsed >= 0.8 and done_i > 0:
+                self._ema_bps = done_i / max(1.0, elapsed)
+        else:
+            span = max(0.5, now - anchor_ts)
+            win_bps = max(0.0, (done_i - anchor_bytes) / span)
+            self._ema_bps = win_bps if self._ema_bps <= 0 else (0.45 * win_bps + 0.55 * self._ema_bps)
+
+        speed = self._ema_bps
+        eta = 0.0
+        if speed > 64.0 and total > done_i:
+            eta = (total - done_i) / speed
+        return speed, eta
+
+
+def format_progress_card(
+    *,
+    title: str,
+    filename: str = "",
+    percent: float | None = None,
+    done_bytes: int = 0,
+    total_bytes: int = 0,
+    speed_text: str = "",
+    eta_sec: float = 0.0,
+    resolution: str = "",
+    extra_line: str = "",
+    job_id: str = "",
+    owner_telemetry: OwnerTelemetry | None = None,
+) -> str:
+    """Formatea una tarjeta de progreso clara para todos los usuarios + telemetría extra para el dueño."""
+    lines: list[str] = [title, f"`{DIVIDER}`"]
+    if filename:
+        lines.append(f"├ **Archivo:** `{safe_code(filename, 46)}`")
+    if percent is not None:
+        pct = max(0.0, min(100.0, float(percent)))
+        lines.append(f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`")
+    if total_bytes > 0 or done_bytes > 0:
+        if total_bytes > 0:
+            lines.append(f"├ **Datos:** `{human_size(done_bytes)} / {human_size(total_bytes)}`")
+        else:
+            lines.append(f"├ **Datos:** `{human_size(done_bytes)}`")
+
+    spd_lbl = speed_text.strip() or "Calculando..."
+    eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
+    res_lbl = resolution.strip() or "Auto"
+    lines.append(f"├ **Vel:** `{spd_lbl}` · **ETA:** `{eta_lbl}`")
+    lines.append(f"├ **Resolución:** `{safe_code(res_lbl, 28)}`")
+    if extra_line:
+        lines.append(f"├ {extra_line}")
+
+    if owner_telemetry is not None:
+        ram_used = human_size(owner_telemetry.ram_used_bytes)
+        ram_tot = human_size(owner_telemetry.ram_total_bytes)
+        disk_free = human_size(owner_telemetry.disk_free_bytes)
+        lines.append(
+            f"├ **Sistema:** CPU `{owner_telemetry.cpu_pct:.1f}%` · RAM `{ram_used}/{ram_tot}`"
+        )
+        lines.append(
+            f"├ **Disco Libre:** `{disk_free}` · **Hilos:** `{owner_telemetry.active_threads}`"
+        )
+
+    if job_id:
+        lines.append(f"└ **Trabajo:** `{safe_code(job_id, 24)}`")
+    elif len(lines) > 2 and lines[-1].startswith("├ "):
+        lines[-1] = "└ " + lines[-1][2:]
+    return "\n".join(lines)
+
+
+def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineKeyboardMarkup:
+    auto_lbl = "⚡ Modo Lotes: ON" if auto_mode else "⚡ Modo Lotes: OFF"
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🔎 Buscador (Cine y Anime)", callback_data="menu:buscar"),
+            InlineKeyboardButton("🌸 Buscar Anime", callback_data="menu:animet"),
+        ],
+        [
+            InlineKeyboardButton("📱 Buscar APKs (Uptodown / APKPure)", callback_data="menu:apk"),
+        ],
+        [
+            InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
+            InlineKeyboardButton("📋 Cola Activa", callback_data="menu:queue"),
+        ],
+        [
+            InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto"),
+            InlineKeyboardButton("📁 Explorador /ls", callback_data="ls:open:"),
+        ],
+        [
+            InlineKeyboardButton("📡 Canales en Vivo", callback_data="ch:list"),
+            InlineKeyboardButton("❓ Guía y Comandos", callback_data="menu:help"),
+        ],
+    ]
+    if is_owner:
+        rows.append(
+            [
+                InlineKeyboardButton("🛠️ Panel Admin", callback_data="adm:refresh"),
+                InlineKeyboardButton("📈 Monitor /live", callback_data="adm:live"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton("🧪 Auditoría /audit", callback_data="adm:audit"),
+                InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_job_cancel_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Cancelar trabajo", callback_data=f"job:cancel:{job_id}")]]
+    )
+
+
+def build_archive_password_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⏭️ Omitir / Probar otro servidor", callback_data=f"pw:skip:{job_id}")],
+            [InlineKeyboardButton("❌ Cancelar trabajo", callback_data=f"pw:cancel:{job_id}")],
+        ]
+    )
+
+
+def build_live_recording_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏹️ Finalizar y Procesar", callback_data=f"job:stop_dvr:{job_id}"),
+                InlineKeyboardButton("🛑 Cancelar DVR", callback_data=f"job:cancel:{job_id}"),
+            ]
+        ]
+    )
+
+
+PART_SIZE_CYCLE: tuple[int, ...] = (0, -1, 250, 500, 950, 1500)
+
+
+def format_parts_mode_label(split_parts_mb: int, *, short: bool = False) -> str:
+    if split_parts_mb < 0:
+        return "Auto" if short else "Auto (TG/Disco)"
+    if split_parts_mb > 0:
+        return f"{split_parts_mb} MB"
+    return "OFF" if short else "OFF (Solo falta disco)"
+
+
+def build_compress_options_keyboard(
+    job_id: str,
+    opts: CompressionOptions,
+    save_to_server: bool = False,
+) -> InlineKeyboardMarkup:
+    codec_lbl = {"x265": "H.265", "x264": "H.264", "av1": "AV1 10-bit"}.get(opts.codec, opts.codec)
+    res_lbl = "Original" if opts.resolution == "original" else f"{opts.resolution}p"
+    rate_lbl = f"{opts.target_mb} MB (2-Pass)" if opts.target_mb > 0 else f"CRF {opts.crf}"
+    audio_lbl = {
+        "aac_128": "AAC 128k",
+        "aac_96": "AAC 96k",
+        "opus_96": "Opus 96k",
+        "copy": "Copiar",
+        "mute": "Sin audio",
+    }.get(opts.audio_mode, opts.audio_mode)
+    fps_lbl = "Orig FPS" if opts.fps_limit == 0 else f"{opts.fps_limit} FPS"
+    send_lbl = "📄 Documento" if opts.send_as_document else "🎬 Video"
+    parts_lbl = format_parts_mode_label(getattr(opts, "split_parts_mb", 0))
+    dest_lbl = "💾 Servidor (/ls · 48h)" if save_to_server else "📦 Enviar a Telegram"
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("▶️ COMPRIMIR AHORA", callback_data=f"opt:go:{job_id}"),
+                InlineKeyboardButton("🎞️ Muestra 15s", callback_data=f"opt:sample:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Códec: {codec_lbl}", callback_data=f"opt:codec:{job_id}"),
+                InlineKeyboardButton(f"Calidad: {rate_lbl}", callback_data=f"opt:crf:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Resolución: {res_lbl}", callback_data=f"opt:res:{job_id}"),
+                InlineKeyboardButton(f"Preset: {opts.preset}", callback_data=f"opt:preset:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Audio: {audio_lbl}", callback_data=f"opt:audio:{job_id}"),
+                InlineKeyboardButton(f"Contenedor: {opts.container.upper()}", callback_data=f"opt:cont:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"FPS: {fps_lbl}", callback_data=f"opt:fps:{job_id}"),
+                InlineKeyboardButton(f"Envío: {send_lbl}", callback_data=f"opt:doc:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"{'✅' if opts.hdr_to_sdr else '⬜'} HDR→SDR",
+                    callback_data=f"opt:hdr:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.auto_crop else '⬜'} AutoCrop",
+                    callback_data=f"opt:crop:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.burn_subtitles else '⬜'} Subs",
+                    callback_data=f"opt:subs:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"{'✅' if opts.loudnorm else '⬜'} Loudnorm",
+                    callback_data=f"opt:loud:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.deband else '⬜'} Deband",
+                    callback_data=f"opt:deband:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.anti_bloat else '⬜'} Anti-Engorde",
+                    callback_data=f"opt:bloat:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(f"🧩 Partes al vuelo: {parts_lbl}", callback_data=f"opt:parts:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"opt:dest:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
+                InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("💾 Guardar como Preset", callback_data=f"opt:save:{job_id}"),
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"opt:cancel:{job_id}"),
+            ],
+        ]
+    )
+
+
+def build_url_quality_keyboard(
+    job_id: str,
+    qualities: list[UrlQualityOption],
+    has_chapters: bool = False,
+    audio_tracks: list[AudioTrackOption] | None = None,
+    selected_audio_lang: str = "",
+    is_non_video: bool = False,
+    split_parts_mb: int = 0,
+    save_to_server: bool = False,
+    show_save_option: bool = False,
+    has_parent_series: bool = False,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_non_video:
+        rows.append([InlineKeyboardButton("📥 Descargar (Leech · Documento)", callback_data=f"urlq:raw:{job_id}:0")])
+        if show_save_option:
+            rows.append([InlineKeyboardButton("💾 Guardar en Servidor (/ls · 48h)", callback_data=f"urlq:save:{job_id}:0")])
+        rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
+        return InlineKeyboardMarkup(rows)
+
+    if audio_tracks and len(audio_tracks) > 1:
+        audio_row: list[InlineKeyboardButton] = []
+        for tr in audio_tracks[:6]:
+            is_sel = (selected_audio_lang == tr.lang_code) or (not selected_audio_lang and tr == audio_tracks[0])
+            prefix = "✅" if is_sel else "🔊"
+            audio_row.append(
+                InlineKeyboardButton(
+                    f"{prefix} {tr.label[:14]}",
+                    callback_data=f"urlq:alang:{job_id}:{tr.lang_code[:12]}",
+                )
+            )
+            if len(audio_row) == 3:
+                rows.append(audio_row)
+                audio_row = []
+        if audio_row:
+            rows.append(audio_row)
+
+    for q in qualities[:6]:
+        size_txt = f" (~{human_size(q.estimated_bytes)})" if q.estimated_bytes > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🎬 {q.label}{size_txt} → Comprimir",
+                    callback_data=f"urlq:comp:{job_id}:{q.height}",
+                ),
+                InlineKeyboardButton(
+                    f"📥 {q.label} Leech",
+                    callback_data=f"urlq:raw:{job_id}:{q.height}",
+                ),
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton("🎬 Mejor → Comprimir", callback_data=f"urlq:comp:{job_id}:0"),
+            InlineKeyboardButton("📥 Mejor → Leech", callback_data=f"urlq:raw:{job_id}:0"),
+        ]
+    )
+    parts_lbl = format_parts_mode_label(split_parts_mb)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"🧩 Comprimir en partes: {parts_lbl}",
+                callback_data=f"urlq:parts:{job_id}",
+            )
+        ]
+    )
+    if show_save_option:
+        dest_lbl = "💾 Destino: Servidor (/ls · 48h)" if save_to_server else "📦 Destino: Enviar a Telegram"
+        rows.append([InlineKeyboardButton(dest_lbl, callback_data=f"urlq:dest:{job_id}")])
+    if has_chapters:
+        rows.append([InlineKeyboardButton("📚 Ver Capítulos Detectados", callback_data=f"chap:list:{job_id}")])
+    if has_parent_series:
+        rows.append([InlineKeyboardButton("📺 Ver serie completa", callback_data=f"urlq:series:{job_id}")])
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+_SERVER_PROVIDER_NAMES: dict[str, str] = {
+    "": "Auto",
+    "auto": "Auto",
+    "pixeldrain": "Pixeldrain",
+    "gofile": "GoFile",
+    "mediafire": "MediaFire",
+    "mega": "Mega",
+    "buzzheavier": "Buzzheavier",
+    "1fichier": "1Fichier",
+    "krakenfiles": "KrakenFiles",
+    "transfer": "Transfer.it",
+    "transferit": "Transfer.it",
+    "megaup": "MegaUp",
+    "embed": "Embeds",
+    "magnet": "Magnet",
+}
+
+
+def format_server_provider_label(provider: str) -> str:
+    p = (provider or "").strip().lower()
+    return _SERVER_PROVIDER_NAMES.get(p, p.capitalize() if p else "Auto")
+
+
+def build_server_select_keyboard(
+    job_id: str,
+    candidates: list[CompucaliServerCandidate],
+    *,
+    selected_height: int | None = None,
+    max_buttons: int = 12,
+) -> InlineKeyboardMarkup:
+    """Construye el teclado de selección de servidor (Paso 2 tras elegir calidad)."""
+    res_tag = f" ({selected_height}p)" if selected_height and selected_height > 0 else ""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"⚡ Auto · Mejor servidor{res_tag}", callback_data=f"srv:auto:{job_id}")]
+    ]
+    shown = 0
+    for idx, cand in enumerate(candidates):
+        if shown >= max_buttons:
+            break
+        lbl = str(getattr(cand, "button_label", "") or getattr(cand, "label", "") or f"Servidor {idx + 1}")[:48]
+        rows.append([InlineKeyboardButton(lbl, callback_data=f"srv:pick:{job_id}:{idx}")])
+        shown += 1
+
+    rows.append(
+        [
+            InlineKeyboardButton("⬅️ Cambiar calidad", callback_data=f"srv:back:{job_id}"),
+            InlineKeyboardButton("❌ Cancelar", callback_data=f"srv:cancel:{job_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_secondary_server_retry_keyboard(
+    retry_token: str,
+    candidates: list[CompucaliServerCandidate],
+    *,
+    selected_height: int | None = None,
+    max_buttons: int = 10,
+) -> InlineKeyboardMarkup:
+    """Teclado de respaldo tras fallo para reintentar al instante en otro servidor."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(candidates) > 1:
+        res_tag = f" ({selected_height}p)" if selected_height and selected_height > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"⚡ Probar auto restantes{res_tag}",
+                    callback_data=f"srvr:auto:{retry_token}",
+                )
+            ]
+        )
+    for idx, cand in enumerate(candidates[:max_buttons]):
+        lbl = str(getattr(cand, "button_label", "") or getattr(cand, "label", "") or f"Servidor {idx + 1}")[:48]
+        rows.append([InlineKeyboardButton(f"🔁 {lbl}", callback_data=f"srvr:pick:{retry_token}:{idx}")])
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"srvr:cancel:{retry_token}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_sniffer_chapters_keyboard(
+    job_id: str,
+    chapters: list[DetectedChapter],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    chunk: list[InlineKeyboardButton] = []
+    for ch in chapters[:16]:
+        chunk.append(
+            InlineKeyboardButton(
+                f"Cap {ch.number}",
+                callback_data=f"chap:one:{job_id}:{ch.index}",
+            )
+        )
+        if len(chunk) == 4:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    rows.append(
+        [
+            InlineKeyboardButton("📥 Todos (Leech)", callback_data=f"chap:all_raw:{job_id}"),
+            InlineKeyboardButton("🎬 Todos (Comprimir)", callback_data=f"chap:all_comp:{job_id}"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"chap:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+SERIES_RESOLUTION_CYCLE: tuple[int, ...] = (0, 1080, 720, 480, 360)
+
+
+def format_series_res_label(max_height: int, short: bool = False) -> str:
+    if max_height and max_height > 0:
+        return f"{max_height}p"
+    return "Máx" if short else "Máxima"
+
+
+def build_series_seasons_keyboard(
+    job_id: str,
+    catalog: SeriesCatalog,
+    max_height: int = 0,
+    action_kind: str = "leech",
+    *,
+    defer_upload: bool = False,
+    can_watch: bool = True,
+    save_to_server: bool = False,
+    preferred_provider: str = "",
+    show_provider_toggle: bool = False,
+) -> InlineKeyboardMarkup:
+    res_lbl = format_series_res_label(max_height, short=False)
+    res_short = format_series_res_label(max_height, short=True)
+    mode_lbl = "🎬 Comprimir" if action_kind == "compress" else "⚡ Leech"
+    batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
+    rows: list[list[InlineKeyboardButton]] = []
+    if catalog.current_episode is not None:
+        cur = catalog.current_episode
+        cur_tag = f"T{cur.season:02d}{cur.episode_label}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📥 Cap {cur_tag} ({res_short} · Leech)",
+                    callback_data=f"ser:cur_raw:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"🎬 Comprimir {cur_tag} ({res_short})",
+                    callback_data=f"ser:cur_comp:{job_id}",
+                ),
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(f"🎞️ Res: {res_lbl}", callback_data=f"ser:res:{job_id}"),
+            InlineKeyboardButton(f"⚙️ Modo: {mode_lbl}", callback_data=f"ser:act:{job_id}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(f"📦 Entrega: {batch_lbl}", callback_data=f"ser:batch:{job_id}"),
+            InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"ser:dest:{job_id}"),
+        ]
+    )
+    if show_provider_toggle:
+        prov_lbl = format_server_provider_label(preferred_provider)
+        rows.append([InlineKeyboardButton(f"🔌 Servidor: {prov_lbl}", callback_data=f"ser:srv:{job_id}")])
+
+    chunk: list[InlineKeyboardButton] = []
+    for sea in catalog.seasons[:20]:
+        cnt = len(sea.episodes)
+        chunk.append(
+            InlineKeyboardButton(
+                f"📂 T{sea.season_number} ({cnt} caps)",
+                callback_data=f"ser:s:{job_id}:{sea.season_number}",
+            )
+        )
+        if len(chunk) == 2:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    if can_watch and (catalog.series_url or "").startswith(("http://", "https://")):
+        rows.append(
+            [
+                InlineKeyboardButton("🔔 Seguir estrenos", callback_data=f"ser:watch:{job_id}"),
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Re-escanear (Playwright)", callback_data=f"ser:rescan:{job_id}"),
+            InlineKeyboardButton("❌ Cancelar", callback_data=f"ser:cancel:{job_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_series_episodes_keyboard(
+    job_id: str,
+    season: SeasonInfo,
+    page: int = 0,
+    per_page: int = 16,
+    max_height: int = 0,
+    action_kind: str = "leech",
+    *,
+    select_mode: bool = False,
+    selected_indices: set[int] | None = None,
+    defer_upload: bool = False,
+    save_to_server: bool = False,
+    preferred_provider: str = "",
+    show_provider_toggle: bool = False,
+) -> InlineKeyboardMarkup:
+    eps = season.episodes
+    total = len(eps)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_eps = eps[start : start + per_page]
+
+    res_lbl = format_series_res_label(max_height, short=False)
+    res_short = format_series_res_label(max_height, short=True)
+    is_comp = action_kind == "compress"
+    mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
+    act_emoji = "🎬" if is_comp else "📥"
+    act_word = "Comprimir" if is_comp else "Leech"
+    sel_verb = "Comprimir" if is_comp else "Descargar"
+    batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
+
+    sel_set = {i for i in (selected_indices or set()) if 0 <= i < total}
+    sel_count = len(sel_set)
+    show_checks = bool(select_mode or sel_count > 0)
+    msel_lbl = "☑️ Selección: ON" if select_mode else "☑️ Modo Selección"
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"🎞️ Res: {res_lbl}",
+                callback_data=f"ser:res:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                f"⚙️ Modo: {mode_lbl}",
+                callback_data=f"ser:act:{job_id}:{season.season_number}:{page}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"📦 Entrega: {batch_lbl}",
+                callback_data=f"ser:batch:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                f"Destino: {dest_lbl}",
+                callback_data=f"ser:dest:{job_id}:{season.season_number}:{page}",
+            ),
+        ],
+    ]
+    if show_provider_toggle:
+        prov_lbl = format_server_provider_label(preferred_provider)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🔌 Servidor: {prov_lbl}",
+                    callback_data=f"ser:srv:{job_id}:{season.season_number}:{page}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                msel_lbl,
+                callback_data=f"ser:msel:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                "⌨️ Escribir ej. 1,3,7,9",
+                callback_data=f"ser:txt:{job_id}:{season.season_number}:{page}",
+            ),
+        ]
+    )
+
+    chunk: list[InlineKeyboardButton] = []
+    for offset, ep in enumerate(slice_eps):
+        abs_idx = start + offset
+        if show_checks:
+            mark = "✅" if abs_idx in sel_set else "▫️"
+            btn_lbl = f"{mark} E{ep.episode:02d}"
+        else:
+            btn_lbl = f"T{ep.season:02d}{ep.episode_label}"
+        chunk.append(
+            InlineKeyboardButton(
+                btn_lbl,
+                callback_data=f"ser:ep:{job_id}:{season.season_number}:{abs_idx}:{page}",
+            )
+        )
+        if len(chunk) == 4:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ser:p:{job_id}:{season.season_number}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ser:noop:{job_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ser:p:{job_id}:{season.season_number}:{page + 1}"))
+        rows.append(nav)
+
+    if sel_count > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{act_emoji} {sel_verb} elegidos ({sel_count})",
+                    callback_data=f"ser:selgo:{job_id}:{season.season_number}",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "☑️ Marcar todos",
+                    callback_data=f"ser:selall:{job_id}:{season.season_number}:{page}",
+                ),
+                InlineKeyboardButton(
+                    "🧹 Limpiar",
+                    callback_data=f"ser:clear:{job_id}:{season.season_number}:{page}",
+                ),
+            ]
+        )
+    elif select_mode:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"☑️ Marcar todos ({total})",
+                    callback_data=f"ser:selall:{job_id}:{season.season_number}:{page}",
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"{act_emoji} Toda la T{season.season_number} ({total} caps · {act_word} · {res_short})",
+                callback_data=f"ser:all:{job_id}:{season.season_number}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 Temporadas", callback_data=f"ser:back:{job_id}"),
+            InlineKeyboardButton("🔄 Re-escanear", callback_data=f"ser:rescan:{job_id}:{season.season_number}:{page}"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"ser:cancel:{job_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_keyboard(
+    access_mode: str,
+    max_jobs: int,
+    threads: int,
+    uploader: str,
+    error_alerts: bool,
+) -> InlineKeyboardMarkup:
+    mode_lbl = "🔓 Público" if access_mode == "public" else "🔒 Privado"
+    alert_lbl = "🔔 Alertas: ON" if error_alerts else "🔕 Alertas: OFF"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"Acceso: {mode_lbl}", callback_data="adm:access"),
+                InlineKeyboardButton(f"Concurrencia: {max_jobs}", callback_data="adm:jobs"),
+            ],
+            [
+                InlineKeyboardButton(f"Hilos FFmpeg: {threads}", callback_data="adm:threads"),
+                InlineKeyboardButton(f"Subida >2GB: {uploader}", callback_data="adm:uploader"),
+            ],
+            [
+                InlineKeyboardButton(alert_lbl, callback_data="adm:alerts"),
+                InlineKeyboardButton("🧪 Auditar Módulos", callback_data="adm:audit"),
+            ],
+            [
+                InlineKeyboardButton("🌐 Instalar Playwright", callback_data="adm:pw_install"),
+                InlineKeyboardButton("🧹 Purgar Temps", callback_data="adm:purge"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
+                InlineKeyboardButton("♻️ Reiniciar Bot", callback_data="adm:restart"),
+            ],
+            [
+                InlineKeyboardButton("🔁 Refrescar", callback_data="adm:refresh"),
+            ],
+        ]
+    )
+
+
+def build_restart_confirm_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("♻️ Confirmar y forzar reinicio", callback_data=f"adm:restart_confirm:{token}"),
+            ],
+            [
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"adm:restart_cancel:{token}"),
+            ],
+        ]
+    )
+
+
+def build_channels_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels[:12]:
+        state_icon = "🟢" if ch.enabled else "⏸️"
+        kind_icon = "📺" if getattr(ch, "watch_kind", "live") == "series" else "🔴"
+        act_icon = "🎬" if ch.post_action == "compress" else "📤"
+        ep_hint = f" ({ch.last_live_id})" if getattr(ch, "watch_kind", "live") == "series" and ch.last_live_id else ""
+        name = f"{(ch.channel_name or ch.channel_url)[:18]}{ep_hint}"[:24]
+        rows.append(
+            [
+                InlineKeyboardButton(f"{state_icon}{kind_icon} {name}", callback_data=f"ch:tog:{ch.id}"),
+                InlineKeyboardButton(f"{act_icon} Acción", callback_data=f"ch:act:{ch.id}"),
+                InlineKeyboardButton("🔎 Probar", callback_data=f"ch:chk:{ch.id}"),
+                InlineKeyboardButton("🗑️", callback_data=f"ch:del:{ch.id}"),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Comprobar Todos Ahora", callback_data="ch:check_all"),
+            InlineKeyboardButton("🧹 Limpiar Historial", callback_data="ch:clear_hist"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _is_telegram_button_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    low = u.lower()
+    if "://localhost" in low or "://127.0.0.1" in low or "://0.0.0.0" in low:
+        return False
+    return True
+
+
+def build_workspace_saved_keyboard(
+    token: str,
+    stream_url: str = "",
+    download_url: str = "",
+    is_video: bool = True,
+    include_ls_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    url_row: list[InlineKeyboardButton] = []
+    if _is_telegram_button_url(stream_url):
+        url_row.append(
+            InlineKeyboardButton(
+                "🌐 Ver / Abrir" if is_video else "📥 Descargar",
+                url=stream_url,
+            )
+        )
+    if is_video and _is_telegram_button_url(download_url) and download_url != stream_url:
+        url_row.append(InlineKeyboardButton("📥 Descargar", url=download_url))
+    if url_row:
+        rows.append(url_row)
+
+    act_row: list[InlineKeyboardButton] = []
+    if token:
+        act_row.append(InlineKeyboardButton("🗑️ Borrar ahora", callback_data=f"ls:tokdel:{token}"))
+    if include_ls_btn:
+        act_row.append(InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:"))
+    if act_row:
+        rows.append(act_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def build_channel_download_keyboard(
+    *,
+    download_url: str = "",
+    stream_url: str = "",
+    package_type: str = "",
+    size_bytes: int = 0,
+    is_video: bool = False,
+) -> InlineKeyboardMarkup | None:
+    """Teclado limpio para canales públicos (solo botones públicos de descarga/reproducción, sin /ls ni borrado)."""
+    row: list[InlineKeyboardButton] = []
+    sz_tag = f" · {human_size(size_bytes)}" if size_bytes > 0 else ""
+    fmt_tag = (package_type or "").strip().upper()
+    if is_video and _is_telegram_button_url(stream_url):
+        row.append(InlineKeyboardButton("🌐 Ver Online", url=stream_url))
+    dl_target = download_url or (stream_url if not is_video else "")
+    if _is_telegram_button_url(dl_target):
+        dl_lbl = f"📥 Descargar {fmt_tag}{sz_tag}".strip() if fmt_tag else f"📥 Descargar{sz_tag}"
+        row.append(InlineKeyboardButton(dl_lbl[:52], url=dl_target))
+    if not row:
+        return None
+    return InlineKeyboardMarkup([row])
+
+
+def format_channel_release_card(
+    *,
+    caption: str = "",
+    filename: str = "",
+    size_bytes: int = 0,
+    download_url: str = "",
+    stream_url: str = "",
+    package_type: str = "",
+    is_video: bool = False,
+    has_button: bool = False,
+) -> str:
+    """Tarjeta limpia de lanzamiento para /canal (sin texto interno de /ls ni retención)."""
+    lines: list[str] = []
+    clean_cap = (caption or "").strip()
+    if clean_cap:
+        lines.append(clean_cap)
+    elif filename:
+        lines.append(f"📦 **{safe_code_words(filename, 110)}**")
+        if size_bytes > 0:
+            lines.append(f"• **Peso:** `{human_size(size_bytes)}`")
+
+    dl_target = download_url or stream_url
+    if not has_button and dl_target:
+        fmt_lbl = (package_type or "archivo").strip().upper() if package_type else "archivo"
+        if is_video and stream_url and download_url and download_url != stream_url:
+            lines.append(f"🌐 [Ver Online]({stream_url}) · 📥 [Descargar ({human_size(size_bytes)})]({download_url})")
+        else:
+            sz_txt = f" ({human_size(size_bytes)})" if size_bytes > 0 else ""
+            lines.append(f"📥 [Descargar {fmt_lbl}{sz_txt}]({dl_target})")
+    return "\n".join(lines)[:4000]
+
+
+def format_workspace_saved_card(
+    filename: str,
+    size_bytes: int,
+    stream_url: str = "",
+    download_url: str = "",
+    ttl_hours: float = 48.0,
+    port: int = 8080,
+    is_video: bool = True,
+    title_prefix: str = "💾 **Guardado en Servidor (`/ls`)**",
+) -> str:
+    hrs = max(1, int(round(ttl_hours)))
+    lines = [
+        title_prefix,
+        f"`{DIVIDER}`",
+        f"├ **Archivo:** `{safe_code_words(filename, 110)}`",
+        f"├ **Tamaño:** `{human_size(size_bytes)}`",
+        f"├ **Retención:** `{hrs} horas` *(o borra al instante con 🗑️)*",
+    ]
+    if stream_url:
+        if is_video:
+            lines.append(f"├ 🌐 **Ver / Stream:** {stream_url}")
+            if download_url and download_url != stream_url:
+                lines.append(f"├ 📥 **Descarga directa:** {download_url}")
+        else:
+            dl_target = download_url or stream_url
+            lines.append(f"├ 📥 **Enlace directo:** {dl_target}")
+        lines.append("└ Abre el enlace al instante o gestionalo desde `/ls`.")
+    else:
+        lines.append(
+            f"├ ⚠️ **Enlace HTTP sin URL pública:** el servidor escucha en puerto `{port}`, "
+            "pero aún falta fijar su dirección pública."
+        )
+        lines.append("└ El dueño puede activar enlaces al vuelo con `/seturl https://IP_O_DOMINIO:PUERTO`.")
+    return "\n".join(lines)
+
+
+def build_ls_keyboard(
+    entries: list[WorkspaceEntry],
+    rel_path: str,
+    *,
+    show_link_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if rel_path:
+        parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
+        rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
+
+    for idx, entry in enumerate(entries[:16]):
+        rem_sec = int(getattr(entry, "ttl_remaining_sec", 0) or 0)
+        ttl_tag = f"·⏳{max(1, (rem_sec + 3599) // 3600)}h" if rem_sec > 0 else ""
+        if entry.is_dir:
+            rows.append(
+                [
+                    InlineKeyboardButton(f"📁 {entry.name[:32]}", callback_data=f"ls:open:{entry.rel_path}"),
+                ]
+            )
+        elif entry.is_archive:
+            row = [
+                InlineKeyboardButton(
+                    f"🗜️ {entry.name[:20]} ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:extract:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
+        elif entry.is_video:
+            row = [
+                InlineKeyboardButton(
+                    f"🎬 {entry.name[:14]}",
+                    callback_data=f"ls:comp:{idx}",
+                ),
+                InlineKeyboardButton(
+                    f"📤 Enviar ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:send:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
+        else:
+            row = [
+                InlineKeyboardButton(
+                    f"📄 {entry.name[:18]} ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:send:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
+
+    rows.append([InlineKeyboardButton("🔄 Refrescar /ls", callback_data=f"ls:open:{rel_path}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_compucali_search_keyboard(
+    search_id: str,
+    results: list[CompucaliSearchResult],
+    active_filter: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para resultados de búsqueda en CompucaliTV."""
+    filtered = (
+        results
+        if active_filter == "all"
+        else [r for r in results if r.post_type == active_filter]
+    )
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _flt_lbl(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_filter == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_flt_lbl("all", "Todo"), callback_data=f"ccv:flt:{search_id}:all"),
+            InlineKeyboardButton(_flt_lbl("movies", "Pelis"), callback_data=f"ccv:flt:{search_id}:movies"),
+            InlineKeyboardButton(_flt_lbl("tvshows", "Series"), callback_data=f"ccv:flt:{search_id}:tvshows"),
+            InlineKeyboardButton(_flt_lbl("animes", "Animes"), callback_data=f"ccv:flt:{search_id}:animes"),
+        ]
+    ]
+
+    icon_map = {"movies": "🎬", "tvshows": "📺", "animes": "🌸"}
+    for item in slice_items:
+        icon = icon_map.get(item.post_type, "🎬")
+        lbl = f"{icon} {item.title}"
+        if item.year and item.year not in item.title:
+            lbl = f"{lbl} ({item.year})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"ccv:pick:{search_id}:{item.post_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ccv:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ccv:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ccv:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ccv:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_animeyt_search_keyboard(
+    search_id: str,
+    results: list[Any],
+    page: int = 0,
+    per_page: int = 6,
+    active_source: str = "all",
+    show_source_filters: bool = False,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para resultados de búsqueda de anime (AnimeYT + AnimeFLV)."""
+    if active_source in {"animeyt", "animeflv"}:
+        filtered = [r for r in results if getattr(r, "source_site", "animeyt") == active_source]
+    else:
+        filtered = list(results)
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _flt(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_source == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if show_source_filters or any(getattr(r, "source_site", "animeyt") == "animeflv" for r in results):
+        rows.append(
+            [
+                InlineKeyboardButton(_flt("all", "Todo"), callback_data=f"ayt:flt:{search_id}:all"),
+                InlineKeyboardButton(_flt("animeyt", "🌸 AnimeYT"), callback_data=f"ayt:flt:{search_id}:animeyt"),
+                InlineKeyboardButton(_flt("animeflv", "🍥 AnimeFLV"), callback_data=f"ayt:flt:{search_id}:animeflv"),
+            ]
+        )
+
+    for item in slice_items:
+        src = getattr(item, "source_site", "animeyt")
+        badge = getattr(item, "site_badge", "") or ("🍥" if src == "animeflv" else "🌸")
+        pick_id = getattr(item, "item_id", "") or getattr(item, "post_id", "")
+        lbl = f"{badge} {item.title}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"ayt:pick:{search_id}:{pick_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ayt:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ayt:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ayt:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ayt:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_unified_search_keyboard(
+    search_id: str,
+    items: list[UnifiedSearchItem],
+    active_source: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para el buscador unificado multi-sitio."""
+    donghua_sites = {"seriesdonghua", "donghualife", "xiansear"}
+    if active_source == "all":
+        filtered = items
+    elif active_source == "donghuas":
+        filtered = [it for it in items if it.source_site in donghua_sites]
+    else:
+        filtered = [it for it in items if it.source_site == active_source]
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _src_lbl(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_source == code else lbl
+
+    donghua_active = active_source == "donghuas" or active_source in donghua_sites
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
+            InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
+            InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
+        ],
+        [
+            InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
+            InlineKeyboardButton(
+                f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
+                callback_data=f"uni:flt:{search_id}:donghuas",
+            ),
+        ],
+    ]
+    if donghua_active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    _src_lbl("seriesdonghua", "SeriesDH"),
+                    callback_data=f"uni:flt:{search_id}:seriesdonghua",
+                ),
+                InlineKeyboardButton(
+                    _src_lbl("donghualife", "DonghuaLife"),
+                    callback_data=f"uni:flt:{search_id}:donghualife",
+                ),
+                InlineKeyboardButton(
+                    _src_lbl("xiansear", "Xiansear"),
+                    callback_data=f"uni:flt:{search_id}:xiansear",
+                ),
+            ]
+        )
+
+    for item in slice_items:
+        lbl = f"{item.site_badge} {item.title}"
+        if item.year and item.year not in item.title:
+            lbl = f"{lbl} ({item.year})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"uni:pick:{search_id}:{item.item_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"uni:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"uni:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"uni:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"uni:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_host_folder_keyboard(
+    job_id: str,
+    folder: HostFolder,
+    *,
+    page: int = 0,
+    per_page: int = 8,
+    selected_indices: set[int] | None = None,
+    action_kind: str = "leech",
+    split_parts_mb: int = 0,
+    defer_upload: bool = False,
+    has_videos: bool = False,
+    save_to_server: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado paginado con selección múltiple para carpetas de Mega y GoFile."""
+    items = folder.items
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = items[start : start + per_page]
+
+    sel_set = {i for i in (selected_indices or set()) if 0 <= i < total}
+    sel_count = len(sel_set)
+    sel_bytes = sum(items[i].size for i in sel_set)
+    is_comp = has_videos and action_kind == "compress"
+    mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
+    batch_lbl = "📦 Esperar lote" if defer_upload else "⚡ Al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_videos:
+        rows.append(
+            [
+                InlineKeyboardButton(f"⚙️ Modo: {mode_lbl}", callback_data=f"fld:act:{job_id}"),
+                InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
+            ]
+        )
+        ctrl_row = [InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"fld:dest:{job_id}")]
+        if is_comp:
+            parts_lbl = format_parts_mode_label(split_parts_mb)
+            ctrl_row.insert(0, InlineKeyboardButton(f"🧩 Partes: {parts_lbl}", callback_data=f"fld:parts:{job_id}"))
+        rows.append(ctrl_row)
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
+                InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"fld:dest:{job_id}"),
+            ]
+        )
+
+    for offset, item in enumerate(slice_items):
+        abs_idx = start + offset
+        mark = "✅" if abs_idx in sel_set else "⬜"
+        sz_txt = f" ({human_size(item.size)})" if item.size > 0 else ""
+        disp = (item.rel_path or item.name or f"archivo_{abs_idx + 1}").strip()
+        if len(disp) > 34:
+            disp = f"…{disp[-33:]}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{mark} {disp}{sz_txt}",
+                    callback_data=f"fld:tog:{job_id}:{abs_idx}:{page}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"fld:pg:{job_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"fld:noop:{job_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"fld:pg:{job_id}:{page + 1}"))
+        rows.append(nav)
+
+    sel_controls = [
+        InlineKeyboardButton(
+            f"☑️ Marcar todos ({total})",
+            callback_data=f"fld:selall:{job_id}:{page}",
+        )
+    ]
+    if sel_count > 0:
+        sel_controls.append(
+            InlineKeyboardButton("🧹 Limpiar", callback_data=f"fld:clear:{job_id}:{page}")
+        )
+    rows.append(sel_controls)
+
+    if sel_count > 0:
+        sel_sz = f" · {human_size(sel_bytes)}" if sel_bytes > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🚀 Encolar elegidos ({sel_count}{sel_sz})",
+                    callback_data=f"fld:selgo:{job_id}",
+                )
+            ]
+        )
+
+    tot_sz = f" · {human_size(folder.total_size)}" if folder.total_size > 0 else ""
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"📥 Encolar TODOS ({total}{tot_sz})",
+                callback_data=f"fld:all:{job_id}",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"fld:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_compucali_ficha_caption(post: Any, extra_lines: list[str] | None = None) -> str:
+    """Construye la ficha completa con foto, título, original, idioma, géneros y servidores."""
+    title = safe_code(getattr(post, "title", "") or "Película / Serie", 90, "Película / Serie")
+    orig_raw = str(getattr(post, "original_title", "") or "").strip()
+    orig = safe_code(orig_raw, 80, "") if orig_raw else ""
+    ptype = str(getattr(post, "post_type", "movies") or "movies")
+    if ptype == "tvshows":
+        type_badge = "📺 Serie"
+    elif ptype == "animes":
+        type_badge = "🌸 Anime"
+    else:
+        type_badge = "🎬 Película"
+    year = safe_code(getattr(post, "year", "") or "", 12, "") if getattr(post, "year", "") else ""
+    rating = safe_code(getattr(post, "rating", "") or "", 12, "") if getattr(post, "rating", "") else ""
+    runtime = int(getattr(post, "runtime_min", 0) or getattr(post, "duration", 0) or 0)
+    if runtime > 300 and getattr(post, "duration", 0) and not getattr(post, "runtime_min", 0):
+        runtime = int(round(runtime / 60))
+    genres = [safe_code(g, 24, "") for g in (getattr(post, "genres", []) or []) if str(g).strip()]
+    langs = [safe_code(l, 24, "") for l in (getattr(post, "languages", []) or []) if str(l).strip()]
+    servers = [safe_code(s, 24, "") for s in (getattr(post, "servers", []) or []) if str(s).strip()]
+    overview = str(getattr(post, "overview", "") or "").replace("`", "'").strip()
+
+    lines = [f"🎥 **{title}**" + (f" (`{year}`)" if year else "")]
+    if orig and orig.lower() != title.lower():
+        lines.append(f"🏷 **Título original:** `{orig}`")
+
+    meta_parts = [type_badge]
+    if rating:
+        meta_parts.append(f"⭐ `{rating}`")
+    if runtime > 0:
+        meta_parts.append(f"⏱ `{runtime} min`")
+    lines.append(" · ".join(meta_parts))
+
+    if genres:
+        lines.append(f"🎭 **Géneros:** `{', '.join(genres[:6])}`")
+    if langs:
+        lines.append(f"🗣 **Idioma(s):** `{', '.join(langs[:6])}`")
+    if servers:
+        lines.append(f"🔌 **Servidores:** `{', '.join(servers[:8])}`")
+    for el in (extra_lines or []):
+        if str(el or "").strip():
+            lines.append(str(el).strip())
+
+    if overview:
+        used_len = sum(len(ln) + 1 for ln in lines) + 20
+        avail = max(80, min(320, 1000 - used_len))
+        syn = overview[:avail].rstrip() + ("..." if len(overview) > avail else "")
+        lines.append(f"\n📖 **Sinopsis:**\n{syn}")
+
+    txt = "\n".join(lines)
+    if len(txt) > 1020:
+        txt = txt[:1015] + "..."
+    return txt
+
+
+async def safe_send_photo_card(
+    message: Any,
+    photo_url: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Any:
+    """Envía una foto con caption y teclado, cayendo a texto si falla o no hay cliente de fotos."""
+    cap = (caption or "")[:1020]
+    if photo_url and hasattr(message, "reply_photo"):
+        try:
+            return await message.reply_photo(
+                photo=photo_url,
+                caption=cap,
+                reply_markup=reply_markup,
+            )
+        except BadRequest as exc:
+            err_name = type(exc).__name__.lower()
+            err_msg = str(exc).upper()
+            if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+                with contextlib.suppress(Exception):
+                    return await message.reply_photo(
+                        photo=photo_url,
+                        caption=strip_markdown(cap)[:1000],
+                        parse_mode=ParseMode.DISABLED,
+                        reply_markup=reply_markup,
+                    )
+        except Exception:
+            pass
+    return await safe_reply_text(
+        message,
+        caption,
+        reply_markup=reply_markup,
+        disable_web_page_preview=False,
+    )
+
+
+async def safe_edit_panel(
+    query_message: Any,
+    caption_or_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    photo_url: str | None = None,
+) -> None:
+    """Edita un panel interactivo manejando tanto mensajes con foto (edit_caption) como de texto (edit_text)."""
+    has_photo = bool(getattr(query_message, "photo", None) or getattr(query_message, "caption", None))
+    if has_photo and hasattr(query_message, "edit_caption"):
+        cap = (caption_or_text or "")[:1020]
+        try:
+            await query_message.edit_caption(
+                caption=cap,
+                reply_markup=reply_markup,
+            )
+            return
+        except MessageNotModified:
+            return
+        except BadRequest as exc:
+            err_name = type(exc).__name__.lower()
+            err_msg = str(exc).upper()
+            if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+                with contextlib.suppress(Exception):
+                    await query_message.edit_caption(
+                        caption=strip_markdown(cap)[:1000],
+                        parse_mode=ParseMode.DISABLED,
+                        reply_markup=reply_markup,
+                    )
+                    return
+        except Exception:
+            pass
+    if hasattr(query_message, "edit_text"):
+        with contextlib.suppress(Exception):
+            await safe_edit_text(
+                query_message,
+                caption_or_text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=False,
+            )
+
+
+def build_compucali_catalog_keyboard(
+    catalog_id: str,
+    items: list[Any],
+    route_type: str,
+    page: int = 0,
+    per_page: int = 6,
+    ranking_period: str = "week",
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo para /estrenos y /ranking."""
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = items[start : start + per_page]
+
+    def _btn_lbl(r: str, lbl: str) -> str:
+        return f"✅ {lbl}" if route_type == r else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_btn_lbl("movies", "Películas"), callback_data=f"est:cat:{catalog_id}:movies"),
+            InlineKeyboardButton(_btn_lbl("tvshows", "Series"), callback_data=f"est:cat:{catalog_id}:tvshows"),
+            InlineKeyboardButton(_btn_lbl("animes", "Animes"), callback_data=f"est:cat:{catalog_id}:animes"),
+        ]
+    ]
+    if route_type == "ranking":
+        def _per_lbl(p: str, lbl: str) -> str:
+            return f"✅ {lbl}" if ranking_period == p else lbl
+        rows.append(
+            [
+                InlineKeyboardButton(_per_lbl("today", "Hoy"), callback_data=f"rnk:per:{catalog_id}:today"),
+                InlineKeyboardButton(_per_lbl("week", "Semana"), callback_data=f"rnk:per:{catalog_id}:week"),
+                InlineKeyboardButton(_per_lbl("month", "Mes"), callback_data=f"rnk:per:{catalog_id}:month"),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(_btn_lbl("ranking", "🏆 Ranking Top"), callback_data=f"rnk:per:{catalog_id}:{ranking_period}"),
+            ]
+        )
+
+    icon_map = {"movies": "🎬", "tvshows": "📺", "animes": "🌸"}
+    for offset, it in enumerate(slice_items):
+        abs_idx = start + offset
+        title = str(getattr(it, "title", "Título") or "Título")
+        yr = str(getattr(it, "year", "") or "")
+        ptype = str(getattr(it, "post_type", "movies") or "movies")
+        icon = icon_map.get(ptype, "🎬")
+        lbl = f"{icon} {title}" + (f" ({yr})" if yr and yr not in title else "")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"est:pick:{catalog_id}:{abs_idx}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"est:pg:{catalog_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"est:noop:{catalog_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"est:pg:{catalog_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"est:cancel:{catalog_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _clean_apk_ver_display(version: object, title: object = "") -> str:
+    try:
+        from core.apk_stores import clean_apk_version
+
+        return clean_apk_version(str(version or ""), str(title or ""))
+    except Exception:
+        return str(version or "").strip().lstrip("vV")
+
+
+def format_apk_ficha_caption(
+    details: Any,
+    extra_lines: list[str] | None = None,
+) -> str:
+    """Construye la ficha completa de una app Android (Uptodown / APKPure)."""
+    store = str(getattr(details, "store", "") or "").lower()
+    store_badge = "🟢 Uptodown" if store == "uptodown" else ("🔵 APKPure" if store == "apkpure" else "🏪 APK Store")
+    raw_title = str(getattr(details, "title", "") or "Aplicación Android")
+    title = safe_code_words(raw_title, 84, fallback="Aplicación Android")
+    pkg_id = safe_code(getattr(details, "package_id", "") or "", 72, fallback="")
+    version = safe_code(_clean_apk_ver_display(getattr(details, "version", ""), raw_title), 40, fallback="")
+    pkg_type = safe_code(getattr(details, "package_type", "") or "APK", 12, fallback="APK").upper()
+    size_txt = str(getattr(details, "size_text", "") or "").strip()
+    size_bytes = int(getattr(details, "size_bytes", 0) or 0)
+    if not size_txt and size_bytes > 0:
+        size_txt = human_size(size_bytes)
+    developer = safe_code_words(getattr(details, "developer", "") or "", 56, fallback="")
+    android_req = safe_code(getattr(details, "android_req", "") or "", 28, fallback="")
+    rating = safe_code(getattr(details, "rating", "") or "", 12, fallback="")
+    overview = " ".join(str(getattr(details, "overview", "") or "").replace("`", "'").split()).strip()
+
+    lines: list[str] = [f"📱 **{title}**"]
+    if pkg_id:
+        lines.append(f"├ **Paquete:** `{pkg_id}`")
+    ver_lbl = version or "Última disponible"
+    lines.append(f"├ **Versión:** `{ver_lbl}` · **Formato:** `{pkg_type}`")
+    if size_txt:
+        lines.append(f"├ **Tamaño:** `{safe_code(size_txt, 32)}`")
+    if developer:
+        lines.append(f"├ **Desarrollador:** `{developer}`")
+    meta_bits: list[str] = [store_badge]
+    if android_req:
+        meta_bits.append(f"🤖 {android_req}")
+    if rating and rating != "0":
+        meta_bits.append(f"⭐ {rating}")
+    lines.append(f"└ **Tienda:** `{' · '.join(meta_bits)}`")
+
+    if pkg_type == "XAPK":
+        lines.append("ℹ️ _Paquete `.xapk` (bundle con splits/OBB). Se entrega intacto tal como viene de la tienda._")
+
+    for el in (extra_lines or []):
+        if str(el or "").strip():
+            lines.append(str(el).strip())
+
+    if overview:
+        used_len = sum(len(ln) + 1 for ln in lines) + 20
+        avail = max(80, min(320, 1005 - used_len))
+        syn = safe_code_words(overview, avail, fallback="")
+        if syn:
+            lines.append(f"\n📖 **Descripción:**\n{syn}")
+
+    txt = "\n".join(lines)
+    if len(txt) > 1015:
+        txt = txt[:1012].rstrip() + "..."
+    return txt
+
+
+def build_apk_search_keyboard(
+    search_id: str,
+    results: list[Any],
+    active_store: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo con filtro por tienda (Uptodown / APKPure) y paginación."""
+    if active_store in {"uptodown", "apkpure"}:
+        filtered = [r for r in results if getattr(r, "store", "") == active_store]
+    else:
+        filtered = list(results)
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _flt(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_store == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_flt("all", "Todo"), callback_data=f"apk:flt:{search_id}:all"),
+            InlineKeyboardButton(_flt("uptodown", "🟢 Uptodown"), callback_data=f"apk:flt:{search_id}:uptodown"),
+            InlineKeyboardButton(_flt("apkpure", "🔵 APKPure"), callback_data=f"apk:flt:{search_id}:apkpure"),
+        ]
+    ]
+
+    for item in slice_items:
+        store = getattr(item, "store", "uptodown")
+        badge = "🟢" if store == "uptodown" else "🔵"
+        item_id = getattr(item, "item_id", "")
+        title = str(getattr(item, "title", "App") or "App")
+        pkg = str(getattr(item, "package_id", "") or "")
+        lbl = f"{badge} {title}"
+        if pkg and len(lbl) < 34:
+            lbl = f"{lbl} ({pkg})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"apk:pick:{search_id}:{item_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"apk:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"apk:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"apk:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_apk_details_keyboard(
+    ctx_id: str,
+    details: Any,
+    *,
+    has_back_to_search: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado de ficha APK: última versión, historial de versiones y guardar en /ls."""
+    pkg_type = str(getattr(details, "package_type", "APK") or "APK").upper()
+    ver = _clean_apk_ver_display(getattr(details, "version", ""), getattr(details, "title", ""))
+    ver_tag = f" v{ver}" if ver else " (Última)"
+    versions = list(getattr(details, "versions", []) or [])
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"📥 Descargar {pkg_type}{ver_tag}"[:52],
+                callback_data=f"apk:dl:{ctx_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "💾 Guardar en /ls (48h)",
+                callback_data=f"apk:ls:{ctx_id}",
+            )
+        ],
+    ]
+    if versions:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📚 Versiones anteriores ({len(versions)})",
+                    callback_data=f"apk:vers:{ctx_id}:0",
+                )
+            ]
+        )
+    nav_row: list[InlineKeyboardButton] = []
+    if has_back_to_search:
+        nav_row.append(InlineKeyboardButton("🔙 Resultados", callback_data=f"apk:backsrc:{ctx_id}"))
+    nav_row.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:close:{ctx_id}"))
+    rows.append(nav_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def build_apk_versions_keyboard(
+    ctx_id: str,
+    versions: list[Any],
+    page: int = 0,
+    per_page: int = 6,
+    *,
+    save_to_server: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado paginado para elegir entre versiones anteriores de una app."""
+    total = len(versions)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_vers = versions[start : start + per_page]
+
+    dest_lbl = "💾 Guardar en /ls (48h)" if save_to_server else "📤 Enviar a Telegram / Canal"
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"apk:vdest:{ctx_id}:{page}")]
+    ]
+    for offset, opt in enumerate(slice_vers):
+        abs_idx = start + offset
+        ver = _clean_apk_ver_display(getattr(opt, "version", "")) or f"#{abs_idx + 1}"
+        ptype = str(getattr(opt, "package_type", "APK") or "APK").upper()
+        sz = str(getattr(opt, "size_text", "") or "").strip()
+        dt = str(getattr(opt, "date_text", "") or "").strip()
+        tail = sz or dt
+        lbl = f"🏷 v{ver.lstrip('vV')} · {ptype}" + (f" · {tail}" if tail else "")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"apk:vdl:{ctx_id}:{abs_idx}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"apk:vpg:{ctx_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"apk:vnoop:{ctx_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"apk:vpg:{ctx_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 Ficha", callback_data=f"apk:vficha:{ctx_id}"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:close:{ctx_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+

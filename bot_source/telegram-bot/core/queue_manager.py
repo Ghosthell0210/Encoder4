@@ -398,6 +398,37 @@ def _build_delivery_caption(
                 lines.append(f"• **Descripción:** {safe_code_words(overview, min(380, rem - 18))}")
         return "\n".join(lines)[:1020]
 
+    is_book_job = str(meta.get("category") or "").strip().lower() == "book" or output_path.suffix.lower() in {
+        ".epub",
+        ".mobi",
+        ".azw3",
+        ".fb2",
+    }
+    if is_book_job:
+        book_title = title_raw or Path(job.filename).stem or "Libro"
+        book_authors = str(meta.get("book_authors") or "").strip()
+        book_src = str(meta.get("book_source") or "").strip()
+        book_lang = str(meta.get("book_language") or "").strip()
+        book_fmt = str(meta.get("book_format") or output_path.suffix.lstrip(".") or "EPUB").strip().upper()
+        lines = [f"📚 **{safe_code_words(book_title, 85)}**"]
+        if book_authors:
+            lines.append(f"• **Autor:** `{safe_code_words(book_authors, 72)}`")
+        if job.filename:
+            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 90)}`")
+        fmt_line = f"• **Formato:** `{safe_code(book_fmt, 16)}`"
+        if book_lang:
+            fmt_line += f" · **Idioma:** `{safe_code(book_lang, 20)}`"
+        lines.append(fmt_line)
+        if book_src:
+            lines.append(f"• **Fuente:** `{safe_code_words(book_src, 48)}`")
+        lines.append(f"• **Peso:** `{human_size(out_size)}` · **Tiempo:** `{human_duration(elapsed)}`")
+        if overview:
+            cand_cap = "\n".join(lines)
+            rem = 1010 - len(cand_cap)
+            if rem > 48:
+                lines.append(f"• **Descripción:** {safe_code_words(overview, min(380, rem - 18))}")
+        return "\n".join(lines)[:1020]
+
     if title_raw:
         ep_tag = f" · S{season or 1:02d}E{episode:02d}" if episode > 0 else ""
         yr_tag = f" ({year})" if (year and year not in title_raw) else ""

@@ -296,7 +296,8 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
             InlineKeyboardButton("🌸 Buscar Anime", callback_data="menu:animet"),
         ],
         [
-            InlineKeyboardButton("📱 Buscar APKs (Uptodown / APKPure)", callback_data="menu:apk"),
+            InlineKeyboardButton("📱 Buscar APKs", callback_data="menu:apk"),
+            InlineKeyboardButton("📚 Buscar Libros", callback_data="menu:libros"),
         ],
         [
             InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),

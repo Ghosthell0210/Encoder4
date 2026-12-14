@@ -302,6 +302,7 @@ def register_user_handlers(
             "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
             "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
             "• `/pcgames <nombre>` → Buscar y descargar juegos PC de **Gamezfull** (con ficha y servidores)\n"
+            "• `/libros <consulta>` → Buscar y bajar libros legales en español (`titulo:`, `autor:`, `tema:`)\n"
             "• Envía el **enlace de una serie/donghua** → Temporadas, capítulos y botón 🔔 Seguir estrenos\n"
             "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
             "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
@@ -2646,7 +2647,7 @@ def register_user_handlers(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
-                "apk", "apks", "pcgames", "estrenos", "novedades", "ranking", "top",
+                "apk", "apks", "pcgames", "libros", "libro", "estrenos", "novedades", "ranking", "top",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
@@ -3294,6 +3295,22 @@ def register_user_handlers(
                 "(o pega un enlace de Uptodown / APKPure, `/cancel` para salir).",
             )
             await query.answer("Escribe el nombre de la app a buscar.")
+            return
+        if act == "libros":
+            from handlers.books_handlers import awaiting_books_search_users
+
+            awaiting_books_search_users.add(query.from_user.id)
+            awaiting_search_users.discard(query.from_user.id)
+            awaiting_anime_search_users.discard(query.from_user.id)
+            awaiting_apk_search_users.discard(query.from_user.id)
+            await safe_reply_text(
+                query.message,
+                "📚 **Buscador de Libros Legales (Español)**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **título, autor o temática** que quieres buscar\n"
+                "(ej. `Don Quijote`, `autor:Julio Verne`, `tema:astronomía`, `/cancel` para salir).",
+            )
+            await query.answer("Escribe tu búsqueda de libro.")
             return
         if act == "toggle_auto":
             u = await db.get_user(query.from_user.id)

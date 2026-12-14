@@ -233,7 +233,7 @@ _UA = (
 _NON_VIDEO_EXTS = frozenset({
     ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst",
     ".iso", ".img", ".bin", ".apk", ".xapk", ".apkm", ".apks", ".exe", ".msi", ".deb", ".rpm",
-    ".dmg", ".pkg", ".pdf", ".epub", ".doc", ".docx", ".xls", ".xlsx",
+    ".dmg", ".pkg", ".pdf", ".epub", ".mobi", ".azw3", ".fb2", ".cbz", ".cbr", ".doc", ".docx", ".xls", ".xlsx",
     ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".rom", ".sha256", ".md5",
 })
 

@@ -92,6 +92,7 @@ from core.ffmpeg_bootstrap import (
     verify_playwright_readiness,
 )
 from core.ffmpeg_engine import is_encoder_available
+from core.books_search import close_shared_books_sessions
 from core.job_log_capture import install_job_log_handler
 from core.live_monitor import LiveChannelMonitor
 from core.logger_setup import setup_logging
@@ -101,6 +102,7 @@ from core.self_healer import RESTART_EXIT_CODE, SelfHealingSupervisor
 from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
+from handlers.books_handlers import register_books_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
@@ -125,6 +127,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
     BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull y DODI)"),
+    BotCommand("libros", "Buscar y descargar libros legales en español"),
     BotCommand("estrenos", "Ver estrenos de películas, series y animes"),
     BotCommand("ranking", "Ver ranking y tendencias de CompucaliTV"),
     BotCommand("help", "Guía de uso y lista de comandos"),
@@ -430,6 +433,7 @@ async def main() -> None:
         direct_store=direct_store,
     )
     register_pcgames_handlers(app, config, db, queue_mgr)
+    register_books_handlers(app, config, db, queue_mgr)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
@@ -494,6 +498,7 @@ async def main() -> None:
         await queue_mgr.stop()
         await user_session.stop()
         await app.stop()
+        await close_shared_books_sessions()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

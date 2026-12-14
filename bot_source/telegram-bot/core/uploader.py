@@ -810,6 +810,7 @@ async def _probe_ytdlp_max_equiv_height(
     headers: dict[str, str],
     *,
     timeout_sec: float = 18.0,
+    out_data: dict[str, Any] | None = None,
 ) -> tuple[int, bool]:
     """Consulta la resolución equivalente máxima sin descargar video. Devuelve (equiv_height, missing_binary)."""
     for use_imp in (False, True):
@@ -830,6 +831,8 @@ async def _probe_ytdlp_max_equiv_height(
             return 0, False
 
         if rc == 0 and isinstance(data, dict):
+            if out_data is not None:
+                out_data["json"] = data
             return _extract_max_equiv_height_from_ytdlp_data(data, url), False
 
         low_err = (err_txt or "").lower()
@@ -837,6 +840,87 @@ async def _probe_ytdlp_max_equiv_height(
             continue
         break
     return 0, False
+
+
+def _extract_progressive_multirange_candidate(
+    data: dict[str, Any] | None,
+    max_height: int | None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str], int, str] | None:
+    """Si el JSON ya sondeado tiene como mejor opción un MP4/WebM HTTP único con audio+video, devuelve (url, headers, size, ext)."""
+    if not isinstance(data, dict):
+        return None
+    formats = list(data.get("formats") or [])
+    if not formats:
+        return None
+
+    valid_video: list[tuple[int, dict[str, Any]]] = []
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        if fmt.get("vcodec") == "none":
+            continue
+        fmt_id = str(fmt.get("format_id") or "").strip().lower()
+        fmt_note = str(fmt.get("format_note") or "").strip().lower()
+        fmt_ext = str(fmt.get("ext") or "").strip().lower()
+        if fmt_note == "timeline" or fmt_id.startswith("timeline"):
+            continue
+        if fmt_ext in {"jpg", "jpeg", "png", "webp", "mhtml", "vtt", "srt", "ass"}:
+            continue
+        if (
+            fmt.get("vcodec") is None
+            and fmt.get("acodec") not in (None, "none")
+            and not fmt.get("width")
+            and not fmt.get("height")
+        ):
+            continue
+        raw_h = int(fmt.get("height") or 0)
+        eq_h = equiv_16_9_height(int(fmt.get("width") or 0), raw_h)
+        h_eff = raw_h or eq_h
+        if h_eff <= 0:
+            continue
+        if max_height and max_height > 0 and raw_h > max_height and eq_h > max_height:
+            continue
+        valid_video.append((h_eff, fmt))
+
+    if not valid_video:
+        return None
+
+    def _fmt_rank(pair: tuple[int, dict[str, Any]]) -> tuple[int, float, int, float]:
+        h_eff, fmt = pair
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        vp9_tie = 1 if ("vp9" in vcodec or "vp09" in vcodec) else 0
+        fps_v = float(fmt.get("fps") or 0.0)
+        tbr_v = float(fmt.get("tbr") or fmt.get("filesize") or fmt.get("filesize_approx") or 0.0)
+        return (h_eff, fps_v, vp9_tie, tbr_v)
+
+    best_h, best_fmt = max(valid_video, key=_fmt_rank)
+    _ = best_h
+    proto = str(best_fmt.get("protocol") or "").strip().lower()
+    ext = str(best_fmt.get("ext") or "").strip().lower()
+    acodec = best_fmt.get("acodec")
+    direct_u = str(best_fmt.get("url") or "").strip()
+    if (
+        acodec in (None, "none")
+        or proto not in {"http", "https"}
+        or ext not in {"mp4", "webm"}
+        or not direct_u.startswith(("http://", "https://"))
+        or ".m3u8" in direct_u.lower()
+        or ".mpd" in direct_u.lower()
+    ):
+        return None
+
+    try:
+        validated_u = _validate_external_url(direct_u)
+    except ValueError:
+        return None
+    fmt_hdrs = best_fmt.get("http_headers") if isinstance(best_fmt.get("http_headers"), dict) else {}
+    merged_hdrs = {
+        **dict(extra_headers or {}),
+        **{str(k): str(v) for k, v in fmt_hdrs.items() if k and v},
+    }
+    est_sz = int(best_fmt.get("filesize") or best_fmt.get("filesize_approx") or 0)
+    return validated_u, merged_hdrs, est_sz, ext
 
 
 _AUDIO_LANG_LABELS: dict[str, str] = {
@@ -1032,7 +1116,7 @@ def _site_options_to_probe_result(
 _SITE_HANDLER_TOTAL_TIMEOUT_SEC = 180.0
 _SITE_HANDLER_ACTIVE_MAX_TIMEOUT_SEC = 1800.0
 _MULTIRANGE_MIN_BYTES = 16 * 1024 * 1024
-_MULTIRANGE_WORKERS = 6
+_MULTIRANGE_WORKERS = 8
 _MULTIRANGE_CHUNK_BYTES = 4 * 1024 * 1024
 _REAL_SNIFF_WEB_MEDIA = sniff_web_media
 _REAL_IS_PLAYWRIGHT_AVAILABLE = is_playwright_available
@@ -1202,6 +1286,7 @@ async def _download_with_site_handler(
         (_run_ytdlp_json_probe is not _REAL_RUN_YTDLP_JSON_PROBE)
         or (_run_ytdlp_download is _REAL_RUN_YTDLP_DOWNLOAD)
     )
+    probed_jsons: dict[str, dict[str, Any]] = {}
     if can_preprobe:
         probed_heights: dict[int, int] = {}
         total_probeable = sum(
@@ -1230,16 +1315,20 @@ async def _download_with_site_handler(
             if is_direct_p:
                 continue
             p_hdrs = {**extra_headers, **opt_p.headers}
+            probe_box: dict[str, Any] = {}
             eq_h, missing_bin = await _probe_ytdlp_max_equiv_height(
                 ytdlp_site,
                 url_p,
                 p_hdrs,
                 timeout_sec=min(18.0, max(3.0, rem_probe - 5.0)),
+                out_data=probe_box,
             )
             if missing_bin:
                 probed_heights.clear()
                 probe_loop_aborted = True
                 break
+            if isinstance(probe_box.get("json"), dict):
+                probed_jsons[url_p] = probe_box["json"]
             probed_heights[idx] = eq_h
             if eq_h > 0 and eq_h < target_tier:
                 logger.info(
@@ -1344,6 +1433,38 @@ async def _download_with_site_handler(
                     cand_cat, cand_transient = classify_download_error(exc)
                     cand_reason = str(exc) or type(exc).__name__
                     logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url_log, exc)
+
+        if not timed_out and not is_direct_cand:
+            prog_cand = _extract_progressive_multirange_candidate(
+                probed_jsons.get(cand_url),
+                max_height,
+                cand_hdrs,
+            )
+            if prog_cand is not None:
+                prog_url, prog_hdrs, prog_size, prog_ext = prog_cand
+                prog_out = dest_dir / f"{Path(cand_name).stem or 'video'}.{prog_ext}"
+                try:
+                    mr_hit = await _await_with_watchdog(
+                        _try_multirange_aiohttp(
+                            prog_url,
+                            prog_out,
+                            prog_hdrs,
+                            cancel_event,
+                            prog_size,
+                            _tracked_progress,
+                            workers=_MULTIRANGE_WORKERS,
+                        )
+                    )
+                    if mr_hit is not None:
+                        return mr_hit
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as mr_exc:
+                    logger.debug(
+                        "Acelerador multirango de embed cayó a yt-dlp (%s): %s",
+                        cand_url_log,
+                        mr_exc,
+                    )
 
         if not timed_out and ytdlp_site:
             rem = _remaining()
@@ -2686,7 +2807,7 @@ async def _run_ytdlp_download(
             "--retries", "5",
             "--fragment-retries", "8",
             "--socket-timeout", "25",
-            "--buffer-size", "64K",
+            "--buffer-size", "256K" if use_fast_flags else "64K",
             "--newline",
             "--no-playlist",
             "-o", out_tpl,
@@ -5399,6 +5520,7 @@ async def download_from_url(
 
     # Si no hubo stream directo o fallaron, probar cada iframe/embed de servidor (con 2o salto si hace falta)
     embed_cands = list(sniff.embed_urls[:5])
+    probed_emb_jsons: dict[str, dict[str, Any]] = {}
     can_preprobe_emb = bool(ytdlp) and len(embed_cands) > 1 and (
         (_run_ytdlp_json_probe is not _REAL_RUN_YTDLP_JSON_PROBE)
         or (_run_ytdlp_download is _REAL_RUN_YTDLP_DOWNLOAD)
@@ -5411,11 +5533,16 @@ async def download_from_url(
         for e_idx, e_u in enumerate(embed_cands):
             if cancel_event.is_set():
                 raise JobCancelledError("Descarga cancelada por el usuario.")
-            eq_e, miss_e = await _probe_ytdlp_max_equiv_height(ytdlp, e_u, emb_headers, timeout_sec=16.0)
+            emb_box: dict[str, Any] = {}
+            eq_e, miss_e = await _probe_ytdlp_max_equiv_height(
+                ytdlp, e_u, emb_headers, timeout_sec=16.0, out_data=emb_box
+            )
             if miss_e:
                 emb_probed.clear()
                 emb_aborted = True
                 break
+            if isinstance(emb_box.get("json"), dict):
+                probed_emb_jsons[e_u] = emb_box["json"]
             emb_probed[e_idx] = eq_e
             if eq_e >= emb_target_tier:
                 break
@@ -5442,6 +5569,29 @@ async def download_from_url(
     for idx, embed_u in enumerate(embed_cands, start=1):
         logger.info("Probando servidor embed #%d (%s)...", idx, embed_u[:80])
         emb_headers = {**merged_headers, "Referer": url}
+        prog_emb = _extract_progressive_multirange_candidate(
+            probed_emb_jsons.get(embed_u),
+            max_height,
+            emb_headers,
+        )
+        if prog_emb is not None:
+            prog_u, prog_h, prog_sz, prog_ext = prog_emb
+            try:
+                mr_emb = await _try_multirange_aiohttp(
+                    prog_u,
+                    dest_dir / f"{Path(safe_name).stem}.{prog_ext}",
+                    prog_h,
+                    cancel_event,
+                    prog_sz,
+                    on_progress,
+                    workers=_MULTIRANGE_WORKERS,
+                )
+                if mr_emb is not None:
+                    return mr_emb
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as mr_emb_exc:
+                logger.debug("Acelerador multirango embed Playwright cayó a yt-dlp: %s", mr_emb_exc)
         res = await _try_download_candidate(embed_u, emb_headers, rescued_cookies)
         if res is not None:
             return res

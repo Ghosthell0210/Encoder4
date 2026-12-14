@@ -488,6 +488,189 @@ class TestDonghuaResolutionSelection(unittest.TestCase):
         self.assertTrue(report.get("probed_all"))
         self.assertEqual(report.get("max_site_equiv_height"), 1080)
 
+    def test_run_ytdlp_download_uses_256k_buffer_preserving_existing_flags(self) -> None:
+        recorded_cmds: list[list[str]] = []
+
+        class _FakeStdout:
+            async def readline(self) -> bytes:
+                return b""
+
+        class _FakeProc:
+            returncode = 0
+            stdout = _FakeStdout()
+
+            async def wait(self) -> int:
+                return 0
+
+        async def _fake_exec(*cmd, **_kw):
+            recorded_cmds.append([str(x) for x in cmd])
+            return _FakeProc()
+
+        async def _run_case(target_url: str) -> list[str]:
+            recorded_cmds.clear()
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                out_f = td_path / "video.mp4"
+                out_f.write_bytes(b"ok")
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+                ):
+                    rc, f_out, _err = await uploader._run_ytdlp_download(
+                        "yt-dlp",
+                        target_url,
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        {"Referer": "https://seriesdonghua.com/"},
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(f_out, out_f)
+                return recorded_cmds[0]
+
+        dm_cmd = asyncio.run(_run_case("https://geo.dailymotion.com/player/x19frc.html?video=k1"))
+        self.assertIn("--concurrent-fragments", dm_cmd)
+        self.assertEqual(dm_cmd[dm_cmd.index("--concurrent-fragments") + 1], "8")
+        self.assertIn("--buffer-size", dm_cmd)
+        self.assertEqual(dm_cmd[dm_cmd.index("--buffer-size") + 1], "256K")
+        self.assertIn("res,fps,vcodec:vp9", dm_cmd)
+        self.assertIn("webm/mp4", dm_cmd)
+
+    def test_site_handler_accelerates_probed_progressive_mp4_via_multirange(self) -> None:
+        rumble_u = "https://rumble.com/embed/vlow/"
+        ok_u = "https://ok.ru/videoembed/15209606744703"
+        direct_cdn = "https://cdn-ok.example.net/stream_1080.mp4"
+
+        async def _run() -> tuple[Path, list[dict], bool]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                out_file = td_path / "Shrouding_165.mp4"
+                mr_calls: list[dict] = []
+                ytdlp_dl_called = False
+
+                async def _fake_probe(_ytdlp, url, impersonate=False, headers=None, cookies_file=None):
+                    if url == rumble_u:
+                        return 0, {"formats": [{"format_id": "tar-720", "width": 1280, "height": 544, "vcodec": "avc1"}]}, ""
+                    return 0, {
+                        "formats": [
+                            {
+                                "format_id": "hd",
+                                "width": 1280,
+                                "height": 544,
+                                "vcodec": "avc1",
+                                "acodec": "mp4a.40.2",
+                                "ext": "mp4",
+                                "protocol": "https",
+                                "url": "https://cdn-ok.example.net/stream_720.mp4",
+                            },
+                            {
+                                "format_id": "full",
+                                "width": 1920,
+                                "height": 816,
+                                "vcodec": "avc1",
+                                "acodec": "mp4a.40.2",
+                                "ext": "mp4",
+                                "protocol": "https",
+                                "filesize": 678 * 1024 * 1024,
+                                "http_headers": {"Referer": "https://ok.ru/"},
+                                "url": direct_cdn,
+                            },
+                        ]
+                    }, ""
+
+                async def _fake_mr(url, out_path, headers, cancel_event, expected_size=0, on_progress=None, workers=6):
+                    mr_calls.append({"url": url, "headers": dict(headers), "expected_size": expected_size, "workers": workers})
+                    out_path.write_bytes(b"fast_multirange_1080")
+                    return out_path
+
+                async def _fake_dl(*_a, **_kw):
+                    nonlocal ytdlp_dl_called
+                    ytdlp_dl_called = True
+                    return 0, out_file, ""
+
+                opts = [
+                    sites_base.SiteOption(url=rumble_u, height=1080, headers={"Referer": "https://seriesdonghua.com/"}),
+                    sites_base.SiteOption(url=ok_u, height=1080, headers={"Referer": "https://seriesdonghua.com/"}),
+                ]
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                    mock.patch.object(uploader, "_run_ytdlp_json_probe", side_effect=_fake_probe),
+                    mock.patch.object(uploader, "_try_multirange_aiohttp", side_effect=_fake_mr),
+                    mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_dl),
+                ):
+                    res = await uploader._download_with_site_handler(
+                        _DummyHandler(),
+                        opts,
+                        td_path,
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        "Shrouding_165.mp4",
+                        {"Referer": "https://seriesdonghua.com/"},
+                        None,
+                        None,
+                    )
+                    self.assertTrue(res.is_file())
+                return res, mr_calls, ytdlp_dl_called
+
+        _res, mr_calls, ytdlp_dl_called = asyncio.run(_run())
+        self.assertFalse(ytdlp_dl_called)
+        self.assertEqual(len(mr_calls), 1)
+        self.assertEqual(mr_calls[0]["url"], direct_cdn)
+        self.assertEqual(mr_calls[0]["workers"], 8)
+        self.assertEqual(mr_calls[0]["headers"].get("Referer"), "https://ok.ru/")
+
+    def test_progressive_multirange_extractor_skips_hls_and_keeps_vp9_tiebreak(self) -> None:
+        with mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u):
+            hls_only = {
+                "formats": [
+                    {
+                        "format_id": "hls-1080",
+                        "width": 1920,
+                        "height": 816,
+                        "vcodec": "avc1",
+                        "acodec": "mp4a.40.2",
+                        "ext": "mp4",
+                        "protocol": "m3u8_native",
+                        "url": "https://cdn.example.net/master.m3u8",
+                    }
+                ]
+            }
+            self.assertIsNone(uploader._extract_progressive_multirange_candidate(hls_only, 1080))
+
+            vp9_vs_h264 = {
+                "formats": [
+                    {
+                        "format_id": "mp4-1080",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "vcodec": "avc1.640028",
+                        "acodec": "mp4a.40.2",
+                        "ext": "mp4",
+                        "protocol": "https",
+                        "url": "https://cdn.example.net/h264.mp4",
+                    },
+                    {
+                        "format_id": "webm-1080",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "vcodec": "vp9",
+                        "acodec": "opus",
+                        "ext": "webm",
+                        "protocol": "https",
+                        "url": "https://cdn.example.net/vp9.webm",
+                    },
+                ]
+            }
+            picked = uploader._extract_progressive_multirange_candidate(vp9_vs_h264, 1080)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked[0], "https://cdn.example.net/vp9.webm")
+            self.assertEqual(picked[3], "webm")
+
 
 if __name__ == "__main__":
     unittest.main()

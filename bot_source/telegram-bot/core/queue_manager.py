@@ -89,6 +89,7 @@ from core.ui_helpers import (
 from core.uploader import (
     DirectLinkStore,
     download_from_url,
+    equiv_16_9_height,
     is_non_video_file,
     record_livestream,
     upload_to_buzzheavier,
@@ -423,7 +424,9 @@ def _build_delivery_caption(
     if is_doc:
         lines.append("• **Tipo:** `Documento / Archivo`")
     else:
-        lines.append(f"• **Resolución:** `{safe_code_words(res_lbl, 28)}`")
+        site_max_note = str(meta.get("site_max_res_note") or "").strip()
+        res_suffix = f" ({safe_code_words(site_max_note, 28)})" if site_max_note else ""
+        lines.append(f"• **Resolución:** `{safe_code_words(res_lbl, 28)}`{res_suffix}")
 
     lines.append(
         f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` (`-{saved_pct:.1f}%`)"
@@ -1749,6 +1752,7 @@ class QueueManager:
                         )
 
                     retry_deadline = time.monotonic() + _DOWNLOAD_RETRY_MAX_TOTAL_SEC
+                    dl_res_report: dict[str, Any] = {}
                     extra_dl_kwargs: dict[str, Any] = {}
                     try:
                         dl_params = inspect.signature(download_from_url).parameters
@@ -1767,7 +1771,10 @@ class QueueManager:
                             extra_dl_kwargs["on_stage"] = _url_stage
                         if accepts_var_kw or "request_archive_password" in dl_params:
                             extra_dl_kwargs["request_archive_password"] = _req_arc_pw
-                    except Exception:
+                        if accepts_var_kw or "resolution_report" in dl_params:
+                            extra_dl_kwargs["resolution_report"] = dl_res_report
+                    except Exception as sig_exc:
+                        logger.warning("No se pudo inspeccionar firma de download_from_url: %s", sig_exc)
                         if job.preferred_source_url:
                             extra_dl_kwargs["preferred_source_url"] = job.preferred_source_url
                         if job.preferred_provider and job.preferred_provider != "auto":
@@ -1859,6 +1866,18 @@ class QueueManager:
                 if info.file_size <= 0:
                     info.file_size = in_size
                 res_lbl = self._job_res_label(job, info)
+                if job.source_url and info.width > 0 and info.height > 0:
+                    actual_equiv = equiv_16_9_height(info.width, info.height)
+                    rep_tier = int(dl_res_report.get("target_tier") or 0) if "dl_res_report" in locals() else 0
+                    req_tier = int(job.download_max_height) if (job.download_max_height and job.download_max_height > 0) else 0
+                    probed_all = bool(dl_res_report.get("probed_all")) if "dl_res_report" in locals() else False
+                    if (
+                        (probed_all and rep_tier > 0 and 0 < actual_equiv < rep_tier)
+                        or (req_tier >= 1080 and 0 < actual_equiv < req_tier)
+                    ):
+                        if not isinstance(job.media_meta, dict):
+                            job.media_meta = {}
+                        job.media_meta["site_max_res_note"] = "máxima del sitio"
             max_tg = (
                 TELEGRAM_PREMIUM_MAX_UPLOAD_BYTES
                 if (self.user_session.is_connected and self.user_session.is_premium)

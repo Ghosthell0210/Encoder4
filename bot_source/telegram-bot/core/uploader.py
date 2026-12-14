@@ -728,6 +728,117 @@ async def _run_ytdlp_json_probe(
         return 1, None, err_txt
 
 
+_REAL_RUN_YTDLP_JSON_PROBE = _run_ytdlp_json_probe
+_OKRU_NAMED_HEIGHTS: dict[str, int] = {
+    "ultra": 2160,
+    "quad": 2160,
+    "full": 1080,
+    "hd": 720,
+    "sd": 480,
+    "low": 360,
+    "mobile": 240,
+    "lowest": 144,
+}
+_FMT_P_HEIGHT_RE = re.compile(r"\b(2160|1440|1080|720|540|480|360|240)p\b", re.IGNORECASE)
+
+
+def equiv_16_9_height(width: int, height: int) -> int:
+    """Devuelve la altura equivalente 16:9 (p. ej. 1920x816 -> 1080, 1280x544 -> 720)."""
+    w = max(0, int(width or 0))
+    h = max(0, int(height or 0))
+    if w > 0 and h > 0:
+        long_side = max(w, h)
+        short_side = min(w, h)
+        return max(short_side, (long_side * 9 + 8) // 16)
+    if h > 0:
+        return h
+    if w > 0:
+        return (w * 9 + 8) // 16
+    return 0
+
+
+def _extract_max_equiv_height_from_ytdlp_data(data: dict[str, Any], source_url: str = "") -> int:
+    """Extrae el nivel máximo equivalente 16:9 entre formatos de video válidos en JSON de yt-dlp."""
+    if not isinstance(data, dict):
+        return 0
+    formats = list(data.get("formats") or [])
+    if not formats and (data.get("width") or data.get("height")):
+        formats = [data]
+
+    best_dim_equiv = 0
+    best_hint_equiv = 0
+    low_src = (source_url or "").lower()
+    is_okru = "ok.ru" in low_src or "odnoklassniki" in low_src or "ok" == str(data.get("extractor_key") or "").lower()
+
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        if fmt.get("vcodec") == "none":
+            continue
+        fmt_id = str(fmt.get("format_id") or "").strip().lower()
+        fmt_note = str(fmt.get("format_note") or "").strip().lower()
+        fmt_ext = str(fmt.get("ext") or "").strip().lower()
+        if fmt_note == "timeline" or fmt_id.startswith("timeline"):
+            continue
+        if fmt_ext in {"jpg", "jpeg", "png", "webp", "mhtml", "vtt", "srt", "ass"}:
+            continue
+        if (
+            fmt.get("vcodec") is None
+            and fmt.get("acodec") not in (None, "none")
+            and not fmt.get("width")
+            and not fmt.get("height")
+        ):
+            continue
+
+        eq = equiv_16_9_height(int(fmt.get("width") or 0), int(fmt.get("height") or 0))
+        if eq > best_dim_equiv:
+            best_dim_equiv = eq
+        elif eq == 0:
+            if is_okru and fmt_id in _OKRU_NAMED_HEIGHTS:
+                best_hint_equiv = max(best_hint_equiv, _OKRU_NAMED_HEIGHTS[fmt_id])
+            for field_val in (fmt_id, fmt_note, str(fmt.get("format") or "")):
+                m_p = _FMT_P_HEIGHT_RE.search(field_val)
+                if m_p:
+                    best_hint_equiv = max(best_hint_equiv, int(m_p.group(1)))
+
+    return best_dim_equiv if best_dim_equiv > 0 else best_hint_equiv
+
+
+async def _probe_ytdlp_max_equiv_height(
+    ytdlp: str,
+    url: str,
+    headers: dict[str, str],
+    *,
+    timeout_sec: float = 18.0,
+) -> tuple[int, bool]:
+    """Consulta la resolución equivalente máxima sin descargar video. Devuelve (equiv_height, missing_binary)."""
+    for use_imp in (False, True):
+        if use_imp and not has_curl_cffi():
+            break
+        try:
+            rc, data, err_txt = await asyncio.wait_for(
+                _run_ytdlp_json_probe(ytdlp, url, impersonate=use_imp, headers=headers),
+                timeout=max(2.0, timeout_sec),
+            )
+        except FileNotFoundError:
+            return 0, True
+        except asyncio.TimeoutError:
+            logger.warning("Sondeo rápido de resolución agotó %.0fs (%s).", timeout_sec, url.split("?", 1)[0][:80])
+            return 0, False
+        except Exception as exc:
+            logger.warning("Sondeo rápido de resolución falló (%s): %s", url.split("?", 1)[0][:80], exc)
+            return 0, False
+
+        if rc == 0 and isinstance(data, dict):
+            return _extract_max_equiv_height_from_ytdlp_data(data, url), False
+
+        low_err = (err_txt or "").lower()
+        if not use_imp and any(tok in low_err for tok in ("403", "forbidden", "cloudflare", "antibot")):
+            continue
+        break
+    return 0, False
+
+
 _AUDIO_LANG_LABELS: dict[str, str] = {
     "es": "Español",
     "spa": "Español",
@@ -991,6 +1102,7 @@ async def _download_with_site_handler(
     audio_lang: str | None,
     *,
     total_timeout_sec: float | None = None,
+    resolution_report: dict[str, Any] | None = None,
 ) -> Path:
     """Ejecuta la cascada de descarga (directa -> yt-dlp -> rescate Chromium -> ffmpeg) con tope de tiempo configurable."""
     sorted_opts = sorted(
@@ -1085,6 +1197,88 @@ async def _download_with_site_handler(
             raise
 
     ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    target_tier = int(max_height) if (max_height and max_height > 0) else 1080
+    can_preprobe = bool(ytdlp_site) and len(deduped_opts) > 1 and (
+        (_run_ytdlp_json_probe is not _REAL_RUN_YTDLP_JSON_PROBE)
+        or (_run_ytdlp_download is _REAL_RUN_YTDLP_DOWNLOAD)
+    )
+    if can_preprobe:
+        probed_heights: dict[int, int] = {}
+        total_probeable = sum(
+            1
+            for opt_p, url_p in deduped_opts
+            if not (
+                opt_p.is_direct_file
+                or (
+                    any(ext in url_p.lower() for ext in (".mp4", ".webm", ".mkv"))
+                    and ".m3u8" not in url_p.lower()
+                )
+            )
+        )
+        probe_loop_aborted = False
+        for idx, (opt_p, url_p) in enumerate(deduped_opts):
+            if cancel_event.is_set():
+                raise JobCancelledError("Descarga cancelada por el usuario.")
+            rem_probe = _remaining()
+            if rem_probe <= 12.0:
+                probe_loop_aborted = True
+                break
+            is_direct_p = opt_p.is_direct_file or (
+                any(ext in url_p.lower() for ext in (".mp4", ".webm", ".mkv"))
+                and ".m3u8" not in url_p.lower()
+            )
+            if is_direct_p:
+                continue
+            p_hdrs = {**extra_headers, **opt_p.headers}
+            eq_h, missing_bin = await _probe_ytdlp_max_equiv_height(
+                ytdlp_site,
+                url_p,
+                p_hdrs,
+                timeout_sec=min(18.0, max(3.0, rem_probe - 5.0)),
+            )
+            if missing_bin:
+                probed_heights.clear()
+                probe_loop_aborted = True
+                break
+            probed_heights[idx] = eq_h
+            if eq_h > 0 and eq_h < target_tier:
+                logger.info(
+                    "SiteHandler (%s) servidor %s ofrece máx %dp equiv (< %dp); revisando siguientes espejos...",
+                    site_handler.name or "sitio",
+                    url_p.split("?", 1)[0][:70],
+                    eq_h,
+                    target_tier,
+                )
+            if eq_h >= target_tier:
+                break
+
+        if probed_heights:
+            def _opt_probe_rank(pair_idx: tuple[int, tuple[SiteOption, str]]) -> tuple[int, int, int]:
+                orig_idx, _ = pair_idx
+                if orig_idx not in probed_heights:
+                    return (1, 0, orig_idx)
+                eq_v = probed_heights[orig_idx]
+                if eq_v >= target_tier:
+                    return (0, -eq_v, orig_idx)
+                if eq_v > 0:
+                    return (2, -eq_v, orig_idx)
+                return (3, 0, orig_idx)
+
+            deduped_opts = [
+                pair for _, pair in sorted(enumerate(deduped_opts), key=_opt_probe_rank)
+            ]
+            _touch_activity()
+            if resolution_report is not None:
+                pos_vals = [v for v in probed_heights.values() if v > 0]
+                resolution_report["target_tier"] = target_tier
+                resolution_report["servers_checked"] = len(probed_heights)
+                resolution_report["probed_all"] = (
+                    (not probe_loop_aborted)
+                    and total_probeable > 0
+                    and len(probed_heights) == total_probeable
+                )
+                resolution_report["max_site_equiv_height"] = max(pos_vals) if pos_vals else 0
+
     cand_failures: list[tuple[str, str, bool, str]] = []
     for opt, cand_url in deduped_opts:
         if cancel_event.is_set():
@@ -2596,6 +2790,9 @@ async def _run_ytdlp_download(
     return rc, None, err_txt
 
 
+_REAL_RUN_YTDLP_DOWNLOAD = _run_ytdlp_download
+
+
 async def _resolve_hls_variant_for_height(
     stream_url: str,
     headers: dict[str, str],
@@ -3087,6 +3284,7 @@ async def download_from_url(
     strict_resolution: bool = True,
     on_stage: Callable[[str], Awaitable[None]] | None = None,
     request_archive_password: Callable[[str, int, int, bool], Awaitable[str | None]] | None = None,
+    resolution_report: dict[str, Any] | None = None,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
     url = _validate_external_url(url)
@@ -3128,6 +3326,7 @@ async def download_from_url(
                 extra_headers=extra_headers,
                 on_progress=on_progress,
                 audio_lang=audio_lang,
+                resolution_report=resolution_report,
             )
 
     def _apply_curated_filename(downloaded: Path, post_title: str, hint: str = "") -> Path:
@@ -5199,7 +5398,48 @@ async def download_from_url(
             return res
 
     # Si no hubo stream directo o fallaron, probar cada iframe/embed de servidor (con 2o salto si hace falta)
-    for idx, embed_u in enumerate(sniff.embed_urls[:5], start=1):
+    embed_cands = list(sniff.embed_urls[:5])
+    can_preprobe_emb = bool(ytdlp) and len(embed_cands) > 1 and (
+        (_run_ytdlp_json_probe is not _REAL_RUN_YTDLP_JSON_PROBE)
+        or (_run_ytdlp_download is _REAL_RUN_YTDLP_DOWNLOAD)
+    )
+    if can_preprobe_emb:
+        emb_target_tier = int(max_height) if (max_height and max_height > 0) else 1080
+        emb_probed: dict[int, int] = {}
+        emb_aborted = False
+        emb_headers = {**merged_headers, "Referer": url}
+        for e_idx, e_u in enumerate(embed_cands):
+            if cancel_event.is_set():
+                raise JobCancelledError("Descarga cancelada por el usuario.")
+            eq_e, miss_e = await _probe_ytdlp_max_equiv_height(ytdlp, e_u, emb_headers, timeout_sec=16.0)
+            if miss_e:
+                emb_probed.clear()
+                emb_aborted = True
+                break
+            emb_probed[e_idx] = eq_e
+            if eq_e >= emb_target_tier:
+                break
+        if emb_probed:
+            def _emb_rank(pair_idx: tuple[int, str]) -> tuple[int, int, int]:
+                orig_idx, _ = pair_idx
+                if orig_idx not in emb_probed:
+                    return (1, 0, orig_idx)
+                eq_v = emb_probed[orig_idx]
+                if eq_v >= emb_target_tier:
+                    return (0, -eq_v, orig_idx)
+                if eq_v > 0:
+                    return (2, -eq_v, orig_idx)
+                return (3, 0, orig_idx)
+
+            embed_cands = [u_item for _, u_item in sorted(enumerate(embed_cands), key=_emb_rank)]
+            if resolution_report is not None:
+                pos_vals = [v for v in emb_probed.values() if v > 0]
+                resolution_report["target_tier"] = emb_target_tier
+                resolution_report["servers_checked"] = len(emb_probed)
+                resolution_report["probed_all"] = (not emb_aborted) and (len(emb_probed) == len(embed_cands))
+                resolution_report["max_site_equiv_height"] = max(pos_vals) if pos_vals else 0
+
+    for idx, embed_u in enumerate(embed_cands, start=1):
         logger.info("Probando servidor embed #%d (%s)...", idx, embed_u[:80])
         emb_headers = {**merged_headers, "Referer": url}
         res = await _try_download_candidate(embed_u, emb_headers, rescued_cookies)

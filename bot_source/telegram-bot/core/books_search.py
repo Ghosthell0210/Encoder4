@@ -446,7 +446,7 @@ async def _search_openlibrary(
     mode: BookSearchMode,
     *,
     only_spanish: bool = True,
-    limit: int = 18,
+    limit: int = 0,
 ) -> list[BookItem]:
     if mode == "title":
         q_expr = f"title:({query})"
@@ -459,20 +459,34 @@ async def _search_openlibrary(
     if only_spanish:
         q_expr = f"{q_expr} language:spa"
 
-    params: dict[str, Any] = {
-        "q": q_expr,
-        "limit": max(5, min(25, limit)),
-        "fields": "key,title,author_name,first_publish_year,language,cover_i,isbn,ia,subject,ebook_access,has_fulltext,first_sentence",
-    }
-    if only_spanish:
-        params["lang"] = "es"
-    url = f"{OPENLIBRARY_SEARCH_URL}?{urlencode(params)}"
-    payload = await _fetch_json_get(url, timeout_sec=9.5)
-    if not isinstance(payload, dict):
-        return []
+    max_results = int(limit or 0)
+    page_size = 50 if max_results <= 0 else max(5, min(50, max_results))
+    docs: list[dict[str, Any]] = []
+    for pg in range(1, 7):
+        params: dict[str, Any] = {
+            "q": q_expr,
+            "limit": page_size,
+            "page": pg,
+            "fields": "key,title,author_name,first_publish_year,language,cover_i,isbn,ia,subject,ebook_access,has_fulltext,first_sentence",
+        }
+        if only_spanish:
+            params["lang"] = "es"
+        url = f"{OPENLIBRARY_SEARCH_URL}?{urlencode(params)}"
+        payload = await _fetch_json_get(url, timeout_sec=9.5)
+        if not isinstance(payload, dict):
+            break
+        batch = payload.get("docs") or []
+        if not isinstance(batch, list) or not batch:
+            break
+        docs.extend(d for d in batch if isinstance(d, dict))
+        num_found = int(payload.get("numFound") or payload.get("num_found") or len(docs))
+        if len(batch) < page_size or len(docs) >= num_found:
+            break
+        if max_results > 0 and len(docs) >= max_results:
+            break
 
     out: list[BookItem] = []
-    for doc in (payload.get("docs") or [])[:limit]:
+    for doc in (docs[:max_results] if max_results > 0 else docs):
         if not isinstance(doc, dict):
             continue
         title = _clean_text(str(doc.get("title") or ""))
@@ -574,7 +588,7 @@ async def _search_google_books(
     mode: BookSearchMode,
     *,
     only_spanish: bool = True,
-    limit: int = 18,
+    limit: int = 0,
 ) -> list[BookItem]:
     if mode == "title":
         q_expr = f"intitle:{query}"
@@ -585,12 +599,14 @@ async def _search_google_books(
     else:
         q_expr = query
 
+    max_results = int(limit or 0)
     api_key = os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
 
-    def _build_url(free_only: bool, max_res: int) -> str:
+    def _build_url(free_only: bool, max_res: int, start_idx: int = 0) -> str:
         params: dict[str, Any] = {
             "q": q_expr,
-            "maxResults": max(5, min(25, max_res)),
+            "maxResults": max(5, min(40, max_res)),
+            "startIndex": max(0, int(start_idx)),
             "printType": "books",
         }
         if only_spanish:
@@ -601,9 +617,10 @@ async def _search_google_books(
             params["key"] = api_key
         return f"{GOOGLE_BOOKS_VOLUMES_URL}?{urlencode(params)}"
 
+    first_max = 40 if max_results <= 0 else min(40, max_results)
     raw_all, raw_free = await asyncio.gather(
-        _fetch_json_get(_build_url(False, min(20, limit)), timeout_sec=8.5),
-        _fetch_json_get(_build_url(True, 10), timeout_sec=8.5),
+        _fetch_json_get(_build_url(False, first_max, 0), timeout_sec=8.5),
+        _fetch_json_get(_build_url(True, min(40, first_max), 0), timeout_sec=8.5),
         return_exceptions=True,
     )
 
@@ -622,8 +639,33 @@ async def _search_google_books(
                 seen_vol_ids.add(vid)
             raw_items.append(v)
 
+    if isinstance(raw_all, dict):
+        all_list = raw_all.get("items") or []
+        total_items = int(raw_all.get("totalItems") or len(all_list))
+        if len(all_list) >= 40 and total_items > 40 and (max_results <= 0 or len(raw_items) < max_results):
+            for start_idx in range(40, min(total_items, 200), 40):
+                more_batch = await _fetch_json_get(_build_url(False, 40, start_idx), timeout_sec=8.5)
+                if not isinstance(more_batch, dict):
+                    break
+                more_items = more_batch.get("items") or []
+                if not more_items:
+                    break
+                added = 0
+                for v in more_items:
+                    if not isinstance(v, dict):
+                        continue
+                    vid = str(v.get("id") or "").strip()
+                    if vid and vid in seen_vol_ids:
+                        continue
+                    if vid:
+                        seen_vol_ids.add(vid)
+                    raw_items.append(v)
+                    added += 1
+                if len(more_items) < 40 or added == 0 or (max_results > 0 and len(raw_items) >= max_results):
+                    break
+
     out: list[BookItem] = []
-    for vol in raw_items[:limit]:
+    for vol in (raw_items[:max_results] if max_results > 0 else raw_items):
         vi = vol.get("volumeInfo") or {}
         ai = vol.get("accessInfo") or {}
         si = vol.get("saleInfo") or {}
@@ -765,8 +807,9 @@ async def _search_gutenberg(
     mode: BookSearchMode,
     *,
     only_spanish: bool = True,
-    limit: int = 16,
+    limit: int = 0,
 ) -> list[BookItem]:
+    max_results = int(limit or 0)
     params: dict[str, Any] = {}
     if only_spanish:
         params["languages"] = "es"
@@ -775,16 +818,32 @@ async def _search_gutenberg(
     else:
         params["search"] = query
 
-    url = f"{GUTENDEX_BOOKS_URL}?{urlencode(params)}"
-    payload = await _fetch_json_get(url, timeout_sec=10.0)
-    if not isinstance(payload, dict):
+    next_url: str = f"{GUTENDEX_BOOKS_URL}?{urlencode(params)}"
+    raw_recs: list[dict[str, Any]] = []
+    seen_next: set[str] = set()
+    for _pg in range(6):
+        if not next_url or next_url in seen_next:
+            break
+        seen_next.add(next_url)
+        payload = await _fetch_json_get(next_url, timeout_sec=10.0)
+        if not isinstance(payload, dict):
+            break
+        batch = payload.get("results") or []
+        if not isinstance(batch, list) or not batch:
+            break
+        raw_recs.extend(r for r in batch if isinstance(r, dict))
+        if max_results > 0 and len(raw_recs) >= max_results:
+            break
+        cand_next = str(payload.get("next") or "").strip()
+        next_url = cand_next if cand_next.startswith(GUTENDEX_BOOKS_URL) else ""
+    if not raw_recs:
         return []
 
     q_norm = _strip_accents(_clean_text(query).lower())
     q_words = _RE_WORD_TOKENS.findall(q_norm)
     q_match_tokens = [t for t in q_words if len(t) >= 3 and t not in _QUERY_STOP_WORDS] or [t for t in q_words if len(t) >= 2]
     out: list[BookItem] = []
-    for rec in payload.get("results") or []:
+    for rec in raw_recs:
         if not isinstance(rec, dict):
             continue
         title = _clean_text(str(rec.get("title") or ""))
@@ -909,7 +968,7 @@ async def _search_gutenberg(
                 links=links,
             )
         )
-        if len(out) >= limit:
+        if max_results > 0 and len(out) >= max_results:
             break
     return out
 
@@ -919,7 +978,7 @@ async def _search_internet_archive(
     mode: BookSearchMode,
     *,
     only_spanish: bool = True,
-    limit: int = 18,
+    limit: int = 0,
 ) -> list[BookItem]:
     raw_terms = [t for t in _RE_IA_TERMS.findall(query) if t]
     safe_terms = [
@@ -941,24 +1000,37 @@ async def _search_internet_archive(
         clauses.append("(language:Spanish OR language:spa OR language:es OR language:español OR language:castellano)")
     q_expr = " AND ".join(clauses)
 
-    query_parts = [
-        ("q", q_expr),
-        ("output", "json"),
-        ("rows", str(max(5, min(25, limit)))),
-        ("page", "1"),
-        ("sort[]", "downloads desc"),
-    ]
-    for fl in ("identifier", "title", "creator", "language", "year", "date", "subject", "description", "format"):
-        query_parts.append(("fl[]", fl))
+    max_results = int(limit or 0)
+    rows_per_page = 50 if max_results <= 0 else max(5, min(50, max_results))
+    docs: list[dict[str, Any]] = []
+    for pg in range(1, 6):
+        query_parts = [
+            ("q", q_expr),
+            ("output", "json"),
+            ("rows", str(rows_per_page)),
+            ("page", str(pg)),
+            ("sort[]", "downloads desc"),
+        ]
+        for fl in ("identifier", "title", "creator", "language", "year", "date", "subject", "description", "format"):
+            query_parts.append(("fl[]", fl))
 
-    url = f"{ARCHIVE_SEARCH_URL}?{urlencode(query_parts)}"
-    payload = await _fetch_json_get(url, timeout_sec=9.5)
-    if not isinstance(payload, dict):
-        return []
-    docs = ((payload.get("response") or {}).get("docs") or []) if isinstance(payload.get("response"), dict) else []
+        url = f"{ARCHIVE_SEARCH_URL}?{urlencode(query_parts)}"
+        payload = await _fetch_json_get(url, timeout_sec=9.5)
+        if not isinstance(payload, dict):
+            break
+        resp_obj = payload.get("response") or {}
+        batch = (resp_obj.get("docs") or []) if isinstance(resp_obj, dict) else []
+        if not isinstance(batch, list) or not batch:
+            break
+        docs.extend(d for d in batch if isinstance(d, dict))
+        num_found = int(resp_obj.get("numFound") or len(docs)) if isinstance(resp_obj, dict) else len(docs)
+        if len(batch) < rows_per_page or len(docs) >= num_found:
+            break
+        if max_results > 0 and len(docs) >= max_results:
+            break
 
     out: list[BookItem] = []
-    for doc in docs[:limit]:
+    for doc in (docs[:max_results] if max_results > 0 else docs):
         if not isinstance(doc, dict):
             continue
         ia_id = str(doc.get("identifier") or "").strip()
@@ -1150,7 +1222,7 @@ def _merge_and_rank_books(
         ),
         reverse=True,
     )
-    return ranked[:limit]
+    return ranked[:limit] if (limit and limit > 0) else ranked
 
 
 async def search_books(
@@ -1158,7 +1230,7 @@ async def search_books(
     *,
     mode_override: BookSearchMode | None = None,
     only_spanish: bool = True,
-    limit: int = 30,
+    limit: int = 0,
 ) -> tuple[BookSearchMode, str, list[BookItem], list[str]]:
     """Busca libros en paralelo en Open Library, Google Books, Gutenberg e Internet Archive."""
     parsed_mode, clean_query = parse_book_query(raw_query)
@@ -1166,25 +1238,28 @@ async def search_books(
     if not clean_query:
         return eff_mode, "", [], []
 
+    max_results = int(limit or 0)
     now = time.time()
     cache_key = f"{eff_mode}:{'es' if only_spanish else 'all'}:{clean_query.lower()}"
     cached_list = _cache_get(_SEARCH_CACHE, cache_key, _SEARCH_TTL_SEC, now)
     if cached_list is not None:
-        return eff_mode, clean_query, list(cached_list)[:limit], []
+        out_cached = list(cached_list)[:max_results] if max_results > 0 else list(cached_list)
+        return eff_mode, clean_query, out_cached, []
 
     inflight = _INFLIGHT_SEARCHES.get(cache_key)
     if inflight is not None and not inflight.done():
         eff_q, shared_res, shared_errs = await asyncio.shield(inflight)
-        return eff_mode, eff_q, list(shared_res)[:limit], list(shared_errs)
+        out_shared = list(shared_res)[:max_results] if max_results > 0 else list(shared_res)
+        return eff_mode, eff_q, out_shared, list(shared_errs)
 
     async def _run_search_once() -> tuple[str, list[BookItem], list[str]]:
         cur_task = asyncio.current_task()
         try:
             tasks = [
-                _search_gutenberg(clean_query, eff_mode, only_spanish=only_spanish, limit=15),
-                _search_internet_archive(clean_query, eff_mode, only_spanish=only_spanish, limit=18),
-                _search_openlibrary(clean_query, eff_mode, only_spanish=only_spanish, limit=18),
-                _search_google_books(clean_query, eff_mode, only_spanish=only_spanish, limit=18),
+                _search_gutenberg(clean_query, eff_mode, only_spanish=only_spanish, limit=0),
+                _search_internet_archive(clean_query, eff_mode, only_spanish=only_spanish, limit=0),
+                _search_openlibrary(clean_query, eff_mode, only_spanish=only_spanish, limit=0),
+                _search_google_books(clean_query, eff_mode, only_spanish=only_spanish, limit=0),
             ]
             source_names = ["Gutenberg", "Internet Archive", "Open Library", "Google Books"]
             raw_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1198,8 +1273,7 @@ async def search_books(
                 elif isinstance(res, list):
                     buckets.append(res)
 
-            fetch_limit = max(limit, 30)
-            merged = _merge_and_rank_books(buckets, clean_query, eff_mode, limit=fetch_limit)
+            merged = _merge_and_rank_books(buckets, clean_query, eff_mode, limit=0)
             if merged:
                 ts_now = time.time()
                 _cache_put(_SEARCH_CACHE, cache_key, merged, _SEARCH_TTL_SEC, ts_now)
@@ -1213,7 +1287,8 @@ async def search_books(
     search_task = asyncio.create_task(_run_search_once())
     _INFLIGHT_SEARCHES[cache_key] = search_task
     eff_q, final_res, final_errs = await asyncio.shield(search_task)
-    return eff_mode, eff_q, list(final_res)[:limit], list(final_errs)
+    out_final = list(final_res)[:max_results] if max_results > 0 else list(final_res)
+    return eff_mode, eff_q, out_final, list(final_errs)
 
 
 async def fetch_book_details(item: BookItem) -> BookItem:

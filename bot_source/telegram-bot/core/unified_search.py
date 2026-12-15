@@ -101,13 +101,14 @@ async def search_unified(
     query: str,
     *,
     source: str = "all",
-    limit: int = 30,
+    limit: int = 0,
 ) -> list[UnifiedSearchItem]:
-    """Busca en CompucaliTV, AnimeYT, AnimeFLV y las 3 webs de Donghua en paralelo."""
+    """Busca en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y las 3 webs de Donghua en paralelo."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
 
+    max_results = int(limit or 0)
     want_ccv = source in {"all", "compucalitv"}
     want_mmkv = source in {"all", "mega_mkv"}
     want_ayt = source in {"all", "animeyt"}
@@ -115,12 +116,12 @@ async def search_unified(
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
     dgh_site = source if source in DONGHUA_SITES else "all"
 
-    ccv_task = search_compucalitv(clean_q, limit=18) if want_ccv else asyncio.sleep(0, result=[])
-    mmkv_task = search_mega_mkv(clean_q, limit=18) if want_mmkv else asyncio.sleep(0, result=[])
-    ayt_task = search_animeyt(clean_q, limit=18) if want_ayt else asyncio.sleep(0, result=[])
-    afv_task = search_animeflv(clean_q, limit=18) if want_afv else asyncio.sleep(0, result=[])
+    ccv_task = search_compucalitv(clean_q, limit=0) if want_ccv else asyncio.sleep(0, result=[])
+    mmkv_task = search_mega_mkv(clean_q, limit=0) if want_mmkv else asyncio.sleep(0, result=[])
+    ayt_task = search_animeyt(clean_q, limit=0) if want_ayt else asyncio.sleep(0, result=[])
+    afv_task = search_animeflv(clean_q, limit=0) if want_afv else asyncio.sleep(0, result=[])
     dgh_task = (
-        search_donghuas(clean_q, site=dgh_site, limit=18)
+        search_donghuas(clean_q, site=dgh_site, limit=0)
         if want_dgh
         else asyncio.sleep(0, result=[])
     )
@@ -270,4 +271,4 @@ async def search_unified(
                     merged.append(cand)
 
     merged.sort(key=lambda it: _relevance_score(clean_q, it.title, it.source_site), reverse=True)
-    return merged[:limit]
+    return merged[:max_results] if max_results > 0 else merged

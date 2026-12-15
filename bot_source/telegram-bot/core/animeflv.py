@@ -506,20 +506,51 @@ class _AnimeFLVSearchHTMLParser(HTMLParser):
             self._desc_parts.append(data)
 
 
-async def search_animeflv(query: str, limit: int = 12) -> list[AnimeFLVSearchResult]:
+async def search_animeflv(query: str, limit: int = 0) -> list[AnimeFLVSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if not clean_q:
         return []
+    max_results = int(limit or 0)
     cache_key = _strip_accents(clean_q).lower()
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) <= _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
 
     parsed_results: list[AnimeFLVSearchResult] = []
-    json_url = f"{ANIMEFLV_BASE}/wp-json/animeflv/v1/search?{urlencode({'q': clean_q, 'limit': max(12, limit)})}"
-    raw_json = await _fetch_text_http(json_url, referer=f"{ANIMEFLV_BASE}/", timeout_sec=12.0)
-    if raw_json:
-        parsed_results = _parse_animeflv_json_search(raw_json)
+    req_limit = max(100, max_results) if max_results > 0 else 100
+    json_url = f"{ANIMEFLV_BASE}/wp-json/animeflv/v1/search?{urlencode({'q': clean_q, 'limit': req_limit})}"
+    browse_url = f"{ANIMEFLV_BASE}/browse/?{urlencode({'q': clean_q})}"
+    raw_json, browse_html = await asyncio.gather(
+        _fetch_text_http(json_url, referer=f"{ANIMEFLV_BASE}/", timeout_sec=12.0),
+        _fetch_text_http(browse_url, referer=f"{ANIMEFLV_BASE}/", timeout_sec=14.0),
+        return_exceptions=True,
+    )
+    if isinstance(raw_json, str) and raw_json:
+        parsed_results.extend(_parse_animeflv_json_search(raw_json))
+
+    if isinstance(browse_html, str) and browse_html:
+        parser = _AnimeFLVSearchHTMLParser()
+        parser.feed(browse_html)
+        parser.close()
+        parsed_results.extend(parser.results)
+
+        pg_nums = [int(m) for m in re.findall(r"(?:[?&]|&amp;|&#038;)page=(\d+)", browse_html, re.IGNORECASE)]
+        max_pg = min(max(pg_nums), 25) if pg_nums else 1
+        if max_pg > 1 and (max_results <= 0 or len(parsed_results) < max_results):
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_pg(pg: int) -> str:
+                async with sem:
+                    u = f"{ANIMEFLV_BASE}/browse/?{urlencode({'q': clean_q, 'page': pg})}"
+                    return await _fetch_text_http(u, referer=browse_url, timeout_sec=14.0)
+
+            more_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+            for doc in more_htmls:
+                if isinstance(doc, str) and doc:
+                    p2 = _AnimeFLVSearchHTMLParser()
+                    p2.feed(doc)
+                    p2.close()
+                    parsed_results.extend(p2.results)
 
     if not parsed_results:
         search_url = f"{ANIMEFLV_BASE}/?{urlencode({'s': clean_q})}"
@@ -542,7 +573,7 @@ async def search_animeflv(query: str, limit: int = 12) -> list[AnimeFLVSearchRes
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
         _SEARCH_CACHE[cache_key] = (time.monotonic(), unique)
-    return unique[:limit]
+    return unique[:max_results] if max_results > 0 else unique
 
 
 def _decode_js_assignment(html_text: str, var_name: str, expected_types: type | tuple[type, ...]) -> Any:

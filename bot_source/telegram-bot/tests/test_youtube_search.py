@@ -198,6 +198,143 @@ class TestYouTubeSearch(unittest.TestCase):
         self.assertEqual(len(pick_rows_p1), 4)
         self.assertEqual(kb_p1.inline_keyboard[-1][0].callback_data, "ytb:shorts:sid1")
 
+    def test_format_youtube_search_summary_never_truncates_sixth_item(self) -> None:
+        long_items = [
+            youtube_search.YouTubeSearchResult(
+                video_id=f"ytLong{i:04d}",
+                title=f"Concierto Sinfónico Completo Remasterizado Parte {i} En Vivo HD",
+                url=f"https://www.youtube.com/watch?v=ytLong{i:04d}",
+                channel=f"Orquesta Filarmónica Oficial {i}",
+                duration_sec=3600 + i * 15,
+                duration_text=f"1:{i:02d}:15",
+                views_text="2.4M vistas",
+            )
+            for i in range(1, 7)
+        ]
+        summary = ui_helpers.format_youtube_search_summary(
+            "concierto sinfonico completo en vivo",
+            long_items,
+            page=0,
+            per_page=6,
+            exclude_shorts=True,
+        )
+        self.assertLessEqual(len(summary), 1015)
+        for idx in range(1, 7):
+            self.assertIn(f"`{idx}.`", summary)
+
+    def test_parse_youtube_search_html_includes_lockup_and_grid_renderers(self) -> None:
+        contents = [
+            {
+                "gridVideoRenderer": {
+                    "videoId": "gridVid0001",
+                    "title": {"runs": [{"text": "Grid Video Uno"}]},
+                    "lengthText": {"simpleText": "3:15"},
+                    "shortBylineText": {"runs": [{"text": "Canal Grid"}]},
+                }
+            },
+            {
+                "compactVideoRenderer": {
+                    "videoId": "compVid0002",
+                    "title": {"simpleText": "Compact Video Dos"},
+                    "lengthText": {"simpleText": "5:40"},
+                    "longBylineText": {"runs": [{"text": "Canal Compact"}]},
+                }
+            },
+            {
+                "lockupViewModel": {
+                    "contentId": "lockVid0003",
+                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Lockup Video Tres"}}},
+                    "contentImage": {
+                        "thumbnailViewModel": {
+                            "overlays": [
+                                {
+                                    "thumbnailOverlayBadgeViewModel": {
+                                        "thumbnailBadges": [{"thumbnailBadgeViewModel": {"text": "8:02"}}]
+                                    }
+                                }
+                            ],
+                            "image": {"sources": [{"url": "https://i.ytimg.com/vi/lockVid0003/hqdefault.jpg"}]},
+                        }
+                    },
+                }
+            },
+            {
+                "lockupViewModel": {
+                    "contentId": "PLplaylist01",
+                    "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Playlist Ignorada"}}},
+                }
+            },
+        ]
+        payload = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": contents}}]}}
+                }
+            }
+        }
+        html_doc = f"<html><script>var ytInitialData = {json.dumps(payload)};</script></html>"
+        parsed = youtube_search.parse_youtube_search_html(html_doc, exclude_shorts=True, limit=60)
+        self.assertEqual([r.video_id for r in parsed], ["gridVid0001", "compVid0002", "lockVid0003"])
+        self.assertEqual(parsed[2].duration_text, "8:02")
+        self.assertEqual(parsed[2].duration_sec, 482)
+
+    def test_search_youtube_merges_html_and_ytdlp_beyond_24(self) -> None:
+        html_doc = _make_sample_yt_html(num_normal=15)
+
+        async def _fake_html(_q: str, *, exclude_shorts: bool = True) -> str:
+            return html_doc
+
+        async def _fake_ytdlp(
+            _q: str,
+            *,
+            limit: int = 60,
+            exclude_shorts: bool = True,
+            bin_dir=None,
+        ):
+            extra: list[youtube_search.YouTubeSearchResult] = []
+            # Incluye 10 duplicados de HTML + 25 resultados nuevos adicionales
+            for idx in range(6, 16):
+                vid = f"vidNormal{idx:02d}"
+                extra.append(
+                    youtube_search.YouTubeSearchResult(
+                        video_id=vid,
+                        title=f"Concierto Acústico {idx}",
+                        url=f"https://www.youtube.com/watch?v={vid}",
+                        duration_sec=85,
+                        duration_text="1:25",
+                    )
+                )
+            for idx in range(1, 26):
+                vid = f"ytExtra{idx:04d}"
+                extra.append(
+                    youtube_search.YouTubeSearchResult(
+                        video_id=vid,
+                        title=f"Resultado Extra {idx}",
+                        url=f"https://www.youtube.com/watch?v={vid}",
+                        duration_sec=120 + idx,
+                        duration_text="2:10",
+                    )
+                )
+            return extra[:limit]
+
+        orig_html = youtube_search._fetch_youtube_search_html
+        orig_ytdlp = youtube_search._ytdlp_search_fallback
+        youtube_search._fetch_youtube_search_html = _fake_html
+        youtube_search._ytdlp_search_fallback = _fake_ytdlp
+        try:
+            res = asyncio.run(youtube_search.search_youtube("concierto acustico", exclude_shorts=True, prefer_fast=False))
+        finally:
+            youtube_search._fetch_youtube_search_html = orig_html
+            youtube_search._ytdlp_search_fallback = orig_ytdlp
+
+        self.assertEqual(len(res), 40)
+        self.assertGreater(len(res), 24)
+        self.assertEqual(res[0].video_id, "vidNormal01")
+        self.assertEqual(res[15].video_id, "ytExtra0001")
+        self.assertEqual(len({r.video_id for r in res}), 40)
+
     def test_build_url_quality_keyboard_includes_audio_mp3(self) -> None:
         qualities = [
             uploader.UrlQualityOption(format_id="f1080", height=1080, label="1080p", estimated_bytes=120_000_000),
@@ -372,9 +509,14 @@ class TestYouTubeSearch(unittest.TestCase):
                 ],
             )
 
+        async def _fake_ytdlp_empty(*_a, **_kw):
+            return []
+
         orig_fetch = youtube_search._fetch_youtube_search_html
+        orig_ytdlp = youtube_search._ytdlp_search_fallback
         orig_probe = user_handlers.probe_url_info
         youtube_search._fetch_youtube_search_html = _fake_fetch_yt_html
+        youtube_search._ytdlp_search_fallback = _fake_ytdlp_empty
         user_handlers.probe_url_info = _fake_probe_url
         try:
             # 1) Inline query: usuario no autorizado
@@ -502,6 +644,7 @@ class TestYouTubeSearch(unittest.TestCase):
             self.assertTrue(dl_cards)
         finally:
             youtube_search._fetch_youtube_search_html = orig_fetch
+            youtube_search._ytdlp_search_fallback = orig_ytdlp
             user_handlers.probe_url_info = orig_probe
 
 

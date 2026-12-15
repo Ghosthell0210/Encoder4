@@ -2382,7 +2382,7 @@ def register_user_handlers(
             await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en CompucaliTV.")
             return
         wait = await safe_reply_text(message, f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV...**")
-        results = await search_compucalitv(clean_q, limit=18)
+        results = await search_compucalitv(clean_q, limit=0)
         if not results:
             await safe_edit_text(
                 wait,
@@ -2466,7 +2466,7 @@ def register_user_handlers(
             message,
             f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y Donghuas...**",
         )
-        items = await search_unified(clean_q, source="all", limit=30)
+        items = await search_unified(clean_q, source="all", limit=0)
         if not items:
             await safe_edit_text(
                 wait,
@@ -2563,8 +2563,8 @@ def register_user_handlers(
             await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en AnimeYT / AnimeFLV.")
             return
         wait = await safe_reply_text(message, f"🌸 **Buscando `{safe_code(clean_q, 48)}` en AnimeYT y AnimeFLV...**")
-        ayt_task = search_animeyt(clean_q, limit=14) if search_animeyt is not None else asyncio.sleep(0, result=[])
-        afv_task = search_animeflv(clean_q, limit=14) if search_animeflv is not None else asyncio.sleep(0, result=[])
+        ayt_task = search_animeyt(clean_q, limit=0) if search_animeyt is not None else asyncio.sleep(0, result=[])
+        afv_task = search_animeflv(clean_q, limit=0) if search_animeflv is not None else asyncio.sleep(0, result=[])
         ayt_res, afv_res = await asyncio.gather(ayt_task, afv_task, return_exceptions=True)
 
         ayt_list: list[UnifiedSearchItem] = []
@@ -2789,7 +2789,7 @@ def register_user_handlers(
             message,
             f"📱 **Buscando `{safe_code(clean_q, 48)}` en Uptodown y APKPure...**",
         )
-        results = await search_apk_stores(clean_q, limit_per_store=10)
+        results = await search_apk_stores(clean_q, limit_per_store=0)
         if not results:
             await safe_edit_text(
                 wait,
@@ -2859,8 +2859,9 @@ def register_user_handlers(
         results = await search_youtube(
             clean_q,
             exclude_shorts=exclude_shorts,
-            limit=24,
+            limit=100,
             bin_dir=config.bin_dir,
+            prefer_fast=False,
         )
         if not results:
             await safe_edit_text(
@@ -5340,8 +5341,9 @@ def register_user_handlers(
             new_res = await search_youtube(
                 str(ctx.get("query") or ""),
                 exclude_shorts=exclude_shorts,
-                limit=24,
+                limit=100,
                 bin_dir=config.bin_dir,
+                prefer_fast=False,
             )
             if new_res:
                 results = new_res
@@ -5463,8 +5465,9 @@ def register_user_handlers(
         results = await search_youtube(
             raw_q,
             exclude_shorts=True,
-            limit=24,
+            limit=100,
             bin_dir=config.bin_dir,
+            prefer_fast=(offset == 0),
         )
         page_items = results[offset : offset + per_page]
         next_offset = str(offset + per_page) if (offset + per_page) < len(results) else ""

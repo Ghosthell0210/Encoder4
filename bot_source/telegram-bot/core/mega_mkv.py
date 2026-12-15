@@ -588,70 +588,99 @@ def _parse_wp_post_to_search_result(raw: dict[str, Any]) -> MegaMkvSearchResult 
     )
 
 
-async def _search_html_fallback(query: str, limit: int = 18) -> list[MegaMkvSearchResult]:
-    html_txt = await _fetch_text(f"{MEGA_MKV_BASE}/?s={unquote(query).replace(' ', '+')}", referer=f"{MEGA_MKV_BASE}/")
-    if not html_txt:
-        return []
+async def _search_html_fallback(query: str, limit: int = 0) -> list[MegaMkvSearchResult]:
+    max_results = int(limit or 0)
+    q_enc = unquote(query).replace(" ", "+")
     out: list[MegaMkvSearchResult] = []
     seen: set[str] = set()
-    for m in re.finditer(
-        r'<a[^>]*href=["\'](https://(?:www\.)?mega-mkv\.com/([a-z0-9-]+-[a-z0-9-]+)/?)["\'][^>]*>(.*?)</a>',
-        html_txt,
-        re.IGNORECASE | re.S,
-    ):
-        link, slug, inner = m.group(1), m.group(2), m.group(3)
-        if any(seg in link.lower() for seg in ("/category/", "/tag/", "/wp-", "/page/")):
-            continue
-        norm = link.rstrip("/").lower()
-        if norm in seen:
-            continue
-        title = _strip_tags(inner)
-        if not title or len(title) < 3:
-            m_alt = re.search(r'alt=["\']([^"\']+)["\']', inner, re.I)
-            title = html_lib.unescape(m_alt.group(1)).strip() if m_alt else slug.replace("-", " ").title()
-        seen.add(norm)
-        m_img = re.search(r'(?:data-src-img|src)=["\'](https://[^"\']+\.(?:jpg|jpeg|png|webp))["\']', inner, re.I)
-        out.append(
-            MegaMkvSearchResult(
-                post_id=abs(hash(norm)) % 10_000_000,
-                title=title,
-                original_title="",
-                slug=slug,
-                post_type=_infer_post_type(title, slug),
-                url=link,
-                year=_extract_year_from_text(title),
-                poster_url=m_img.group(1) if m_img else "",
-                language_score=score_mega_mkv_language_and_format(f"{title} {slug}"),
-            )
+    for page in range(1, 21):
+        search_url = (
+            f"{MEGA_MKV_BASE}/?s={q_enc}"
+            if page == 1
+            else f"{MEGA_MKV_BASE}/page/{page}/?s={q_enc}"
         )
-        if len(out) >= limit:
+        html_txt = await _fetch_text(search_url, referer=f"{MEGA_MKV_BASE}/")
+        if not html_txt:
+            break
+        added = 0
+        for m in re.finditer(
+            r'<a[^>]*href=["\'](https://(?:www\.)?mega-mkv\.com/([a-z0-9-]+-[a-z0-9-]+)/?)["\'][^>]*>(.*?)</a>',
+            html_txt,
+            re.IGNORECASE | re.S,
+        ):
+            link, slug, inner = m.group(1), m.group(2), m.group(3)
+            if any(seg in link.lower() for seg in ("/category/", "/tag/", "/wp-", "/page/")):
+                continue
+            norm = link.rstrip("/").lower()
+            if norm in seen:
+                continue
+            title = _strip_tags(inner)
+            if not title or len(title) < 3:
+                m_alt = re.search(r'alt=["\']([^"\']+)["\']', inner, re.I)
+                title = html_lib.unescape(m_alt.group(1)).strip() if m_alt else slug.replace("-", " ").title()
+            seen.add(norm)
+            m_img = re.search(r'(?:data-src-img|src)=["\'](https://[^"\']+\.(?:jpg|jpeg|png|webp))["\']', inner, re.I)
+            out.append(
+                MegaMkvSearchResult(
+                    post_id=abs(hash(norm)) % 10_000_000,
+                    title=title,
+                    original_title="",
+                    slug=slug,
+                    post_type=_infer_post_type(title, slug),
+                    url=link,
+                    year=_extract_year_from_text(title),
+                    poster_url=m_img.group(1) if m_img else "",
+                    language_score=score_mega_mkv_language_and_format(f"{title} {slug}"),
+                )
+            )
+            added += 1
+            if max_results > 0 and len(out) >= max_results:
+                return out
+        if added == 0 or f"/page/{page + 1}/" not in html_txt:
             break
     return out
 
 
-async def search_mega_mkv(query: str, limit: int = 18) -> list[MegaMkvSearchResult]:
-    """Busca películas, series y animes en Mega-MKV priorizando versiones Latino/Dual MKV."""
+async def search_mega_mkv(query: str, limit: int = 0) -> list[MegaMkvSearchResult]:
+    """Busca películas, series y animes en Mega-MKV paginando WP REST / HTML y priorizando Latino/Dual MKV."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
+    max_results = int(limit or 0)
     _prune_cache(_SEARCH_CACHE, _SEARCH_TTL_SEC)
-    ck = f"{clean_q.lower()}|{limit}"
+    ck = clean_q.lower()
     cached = _SEARCH_CACHE.get(ck)
     if cached and (time.monotonic() - cached[0]) < _SEARCH_TTL_SEC:
-        return list(cached[1])
+        return list(cached[1][:max_results] if max_results > 0 else cached[1])
 
-    data = await _fetch_wp_json(
-        "/posts",
-        {"search": clean_q, "per_page": min(max(limit, 10), 25), "_embed": "1"},
-    )
     results: list[MegaMkvSearchResult] = []
-    if isinstance(data, list):
+    seen_urls: set[str] = set()
+    wp_per_page = 100
+    for page in range(1, 21):
+        data = await _fetch_wp_json(
+            "/posts",
+            {"search": clean_q, "per_page": wp_per_page, "page": page, "_embed": "1"},
+        )
+        if not isinstance(data, list) or not data:
+            break
+        added = 0
         for raw in data:
             parsed = _parse_wp_post_to_search_result(raw)
-            if parsed is not None:
-                results.append(parsed)
+            if parsed is None:
+                continue
+            nu = parsed.url.rstrip("/").lower()
+            if nu in seen_urls:
+                continue
+            seen_urls.add(nu)
+            results.append(parsed)
+            added += 1
+        if len(data) < wp_per_page or added == 0:
+            break
+        if max_results > 0 and len(results) >= max_results:
+            break
+
     if not results:
-        results = await _search_html_fallback(clean_q, limit=limit)
+        results = await _search_html_fallback(clean_q, limit=max_results)
 
     q_norm = _norm_text(clean_q)
     q_toks = [t for t in q_norm.split() if len(t) >= 2]
@@ -665,9 +694,9 @@ async def search_mega_mkv(query: str, limit: int = 18) -> list[MegaMkvSearchResu
         return (rel + item.language_score, item.language_score)
 
     results.sort(key=_sort_key, reverse=True)
-    trimmed = results[:limit]
-    _SEARCH_CACHE[ck] = (time.monotonic(), list(trimmed))
-    return trimmed
+    if results:
+        _SEARCH_CACHE[ck] = (time.monotonic(), list(results))
+    return results[:max_results] if max_results > 0 else results
 
 
 async def fetch_mega_mkv_estrenos(category: str = "all", page: int = 1) -> list[CompucaliCatalogItem]:

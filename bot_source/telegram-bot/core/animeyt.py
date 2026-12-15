@@ -529,29 +529,51 @@ def _parse_animeyt_json_search(raw_json: str) -> list[AnimeYTSearchResult]:
     return out
 
 
-async def search_animeyt(query: str, limit: int = 12) -> list[AnimeYTSearchResult]:
+async def search_animeyt(query: str, limit: int = 0) -> list[AnimeYTSearchResult]:
     clean_q = " ".join(query.split()).strip()
     if not clean_q:
         return []
+    max_results = int(limit or 0)
     cache_key = _strip_accents(clean_q).lower()
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) <= _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
+
+    json_url = f"{ANIMEYT_BASE}/wp-json/aniyt/v1/catalog/search?{urlencode({'q': clean_q})}"
+    search_url = f"{ANIMEYT_BASE}/?{urlencode({'s': clean_q})}"
+    raw_json, first_html = await asyncio.gather(
+        _fetch_text_http(json_url, referer=f"{ANIMEYT_BASE}/", timeout_sec=12.0),
+        _fetch_text_http(search_url, referer=f"{ANIMEYT_BASE}/", timeout_sec=14.0),
+        return_exceptions=True,
+    )
 
     parsed_results: list[AnimeYTSearchResult] = []
-    json_url = f"{ANIMEYT_BASE}/wp-json/aniyt/v1/catalog/search?{urlencode({'q': clean_q})}"
-    raw_json = await _fetch_text_http(json_url, referer=f"{ANIMEYT_BASE}/", timeout_sec=12.0)
-    if raw_json:
-        parsed_results = _parse_animeyt_json_search(raw_json)
+    if isinstance(raw_json, str) and raw_json:
+        parsed_results.extend(_parse_animeyt_json_search(raw_json))
 
-    if not parsed_results:
-        search_url = f"{ANIMEYT_BASE}/?{urlencode({'s': clean_q})}"
-        html = await _fetch_text_http(search_url, referer=f"{ANIMEYT_BASE}/")
-        if html:
-            parser = _AnimeYTSearchHTMLParser()
-            parser.feed(html)
-            parser.close()
-            parsed_results = parser.results
+    if isinstance(first_html, str) and first_html:
+        parser = _AnimeYTSearchHTMLParser()
+        parser.feed(first_html)
+        parser.close()
+        parsed_results.extend(parser.results)
+
+        pg_nums = [int(m) for m in re.findall(r"/page/(\d+)/?", first_html, re.IGNORECASE)]
+        max_pg = min(max(pg_nums), 25) if pg_nums else 1
+        if max_pg > 1 and (max_results <= 0 or len(parsed_results) < max_results):
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_pg(pg: int) -> str:
+                async with sem:
+                    u = f"{ANIMEYT_BASE}/page/{pg}/?{urlencode({'s': clean_q})}"
+                    return await _fetch_text_http(u, referer=search_url, timeout_sec=14.0)
+
+            more_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+            for doc in more_htmls:
+                if isinstance(doc, str) and doc:
+                    p2 = _AnimeYTSearchHTMLParser()
+                    p2.feed(doc)
+                    p2.close()
+                    parsed_results.extend(p2.results)
 
     seen: set[str] = set()
     unique: list[AnimeYTSearchResult] = []
@@ -565,7 +587,7 @@ async def search_animeyt(query: str, limit: int = 12) -> list[AnimeYTSearchResul
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
         _SEARCH_CACHE[cache_key] = (time.monotonic(), unique)
-    return unique[:limit]
+    return unique[:max_results] if max_results > 0 else unique
 
 
 class _AnimeYTPostHTMLParser(HTMLParser):

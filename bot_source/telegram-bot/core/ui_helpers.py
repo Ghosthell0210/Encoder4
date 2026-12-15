@@ -1939,37 +1939,43 @@ def format_youtube_search_summary(
     per_page: int = 6,
     exclude_shorts: bool = True,
 ) -> str:
-    """Formatea la lista paginada (6 por página) de resultados de YouTube con duración y canal."""
+    """Formatea la lista paginada (6 por página) de resultados de YouTube sin recortar resultados en el pie de foto."""
     total = len(results)
     total_pages = max(1, (total + per_page - 1) // per_page)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * per_page
     page_items = results[start : start + per_page]
-    shorts_lbl = "Ocultos (predeterminado)" if exclude_shorts else "Incluidos"
-    lines = [
+    shorts_lbl = "Ocultos" if exclude_shorts else "Incluidos"
+    header = [
         "▶️ **Buscador de YouTube**",
         f"`{DIVIDER}`",
-        f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-        f"├ **Shorts:** `{shorts_lbl}` · **Resultados:** `{total}`",
-        "└ **Elige un video para seleccionar calidad o Audio MP3:**",
+        f"├ **Consulta:** `{safe_code(query_text, 44)}`",
+        f"├ **Shorts:** `{shorts_lbl}` · **Resultados:** `{total}` · **Pág:** `{safe_page + 1}/{total_pages}`",
+        "└ **Elige un video para calidad o MP3:**",
     ]
     if not page_items:
-        lines.append("⚠️ No hay videos disponibles en esta página.")
-    for idx, item in enumerate(page_items, start=start + 1):
-        title = safe_code_words(getattr(item, "title", "Video") or "Video", 56, fallback="Video")
-        dur = safe_code(getattr(item, "duration_text", "") or "N/D", 16, fallback="N/D")
-        ch = safe_code(getattr(item, "channel", "") or "", 28, fallback="")
-        views = safe_code(getattr(item, "views_text", "") or "", 20, fallback="")
-        meta_bits = [f"⏱️ {dur}"]
-        if ch:
-            meta_bits.append(f"👤 {ch}")
-        if views:
-            meta_bits.append(f"👁️ {views}")
-        lines.append(f"`{idx}.` `{title}`\n    └ `{' · '.join(meta_bits)}`")
-    txt = "\n".join(lines)
-    if len(txt) > 1015:
-        txt = txt[:1012].rstrip() + "..."
-    return txt
+        return "\n".join([*header, "⚠️ No hay videos disponibles en esta página."])
+
+    def _render_entries(title_max: int, ch_max: int, include_views: bool) -> str:
+        lines = list(header)
+        for idx, item in enumerate(page_items, start=start + 1):
+            title = safe_code_words(getattr(item, "title", "Video") or "Video", title_max, fallback="Video")
+            dur = safe_code(getattr(item, "duration_text", "") or "N/D", 14, fallback="N/D")
+            ch = safe_code(getattr(item, "channel", "") or "", ch_max, fallback="")
+            views = safe_code(getattr(item, "views_text", "") or "", 14, fallback="") if include_views else ""
+            meta_bits = [f"⏱️ {dur}"]
+            if ch:
+                meta_bits.append(f"👤 {ch}")
+            if views:
+                meta_bits.append(f"👁️ {views}")
+            lines.append(f"`{idx}.` `{title}`\n   └ `{' · '.join(meta_bits)}`")
+        return "\n".join(lines)
+
+    for t_max, c_max, inc_v in ((46, 20, True), (40, 16, False), (32, 12, False)):
+        candidate = _render_entries(t_max, c_max, inc_v)
+        if len(candidate) <= 1010:
+            return candidate
+    return _render_entries(24, 10, False)[:1012]
 
 
 def build_youtube_search_keyboard(

@@ -65,8 +65,9 @@ def _interleave_pc_results(
     gz_items: list[GamezfullSearchResult],
     dodi_items: list[DodiSearchResult],
     *,
-    limit: int = 24,
+    limit: int = 0,
 ) -> list[GamezfullSearchResult | DodiSearchResult]:
+    max_results = int(limit or 0)
     out: list[GamezfullSearchResult | DodiSearchResult] = []
     seen: set[str] = set()
     max_len = max(len(gz_items), len(dodi_items))
@@ -80,7 +81,7 @@ def _interleave_pc_results(
                 continue
             seen.add(nu)
             out.append(item)
-            if len(out) >= limit:
+            if max_results > 0 and len(out) >= max_results:
                 return out
     return out
 
@@ -406,8 +407,8 @@ def register_pcgames_handlers(
         )
         try:
             gz_raw, dodi_raw = await asyncio.gather(
-                search_gamezfull(clean_q, limit=12),
-                search_dodi_repacks(clean_q, limit=12),
+                search_gamezfull(clean_q, limit=0),
+                search_dodi_repacks(clean_q, limit=0),
                 return_exceptions=True,
             )
             gz_items: list[GamezfullSearchResult] = []
@@ -424,7 +425,7 @@ def register_pcgames_handlers(
             else:
                 dodi_items = list(dodi_raw or [])
 
-            results = _interleave_pc_results(gz_items, dodi_items, limit=24)
+            results = _interleave_pc_results(gz_items, dodi_items, limit=0)
             if not results:
                 if errs and len(errs) == 2:
                     await _safe_edit_panel(

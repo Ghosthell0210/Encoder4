@@ -909,37 +909,52 @@ def _parse_uptodown_download_page(html_text: str, page_url: str) -> tuple[str, s
     return "", pkg_type, size_txt
 
 
-async def search_uptodown(query: str, *, limit: int = 12) -> list[ApkSearchResult]:
+async def search_uptodown(query: str, *, limit: int = 0) -> list[ApkSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if not clean_q:
         return []
-    cache_key = f"ud:{clean_q.lower()}:{limit}"
+    max_results = int(limit or 0)
+    cache_key = f"ud:{clean_q.lower()}"
     now = time.monotonic()
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (now - cached[0]) < _SEARCH_TTL_SEC:
-        return list(cached[1])
+        return list(cached[1][:max_results] if max_results > 0 else cached[1])
 
-    search_url = f"{UPTODOWN_SEARCH_URL}?q={quote_plus(clean_q)}"
+    q_enc = quote_plus(clean_q)
+    search_url = f"{UPTODOWN_SEARCH_URL}?q={q_enc}"
     html_text = await _fetch_store_html(search_url, referer="https://en.uptodown.com/android")
     if not html_text:
         return []
     parser = _UptodownSearchParser(search_url)
     parser.feed(html_text)
+    all_parsed = list(parser.results)
+
+    pg_nums = [int(m) for m in re.findall(r"(?:[?&]|&amp;)page=(\d+)", html_text, re.IGNORECASE)]
+    max_pg = min(max(pg_nums), 15) if pg_nums else 1
+    if max_pg > 1 and (max_results <= 0 or len(all_parsed) < max_results):
+        for pg in range(2, max_pg + 1):
+            more_html = await _fetch_store_html(f"{UPTODOWN_SEARCH_URL}?q={q_enc}&page={pg}", referer=search_url)
+            if not more_html:
+                break
+            p2 = _UptodownSearchParser(search_url)
+            p2.feed(more_html)
+            if not p2.results:
+                break
+            all_parsed.extend(p2.results)
+
     seen: set[str] = set()
     out: list[ApkSearchResult] = []
-    for item in parser.results:
+    for item in all_parsed:
         norm = item.url.rstrip("/").lower()
         if norm in seen:
             continue
         seen.add(norm)
         out.append(item)
-        if len(out) >= limit:
-            break
     if out:
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)), None)
         _SEARCH_CACHE[cache_key] = (now, list(out))
-    return out
+    return out[:max_results] if max_results > 0 else out
 
 
 async def fetch_uptodown_details(url: str) -> ApkAppDetails | None:
@@ -1458,21 +1473,23 @@ def _extract_apkpure_package_from_url(url: str) -> str:
     return ""
 
 
-async def search_apkpure(query: str, *, limit: int = 12) -> list[ApkSearchResult]:
+async def search_apkpure(query: str, *, limit: int = 0) -> list[ApkSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if not clean_q:
         return []
-    cache_key = f"ap:{clean_q.lower()}:{limit}"
+    max_results = int(limit or 0)
+    cache_key = f"ap:{clean_q.lower()}"
     now = time.monotonic()
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (now - cached[0]) < _SEARCH_TTL_SEC:
-        return list(cached[1])
+        return list(cached[1][:max_results] if max_results > 0 else cached[1])
 
     out: list[ApkSearchResult] = []
     seen: set[str] = set()
 
-    # 1. Endpoint HTML de búsqueda en APKPure
-    search_url = f"{APKPURE_BASE_URL}/search?q={quote_plus(clean_q)}"
+    # 1. Endpoint HTML de búsqueda en APKPure (incluyendo páginas extra si existen)
+    q_enc = quote_plus(clean_q)
+    search_url = f"{APKPURE_BASE_URL}/search?q={q_enc}"
     html_text = await _fetch_store_html(search_url, referer=f"{APKPURE_BASE_URL}/")
     if html_text:
         parser = _APKPureSearchParser(APKPURE_BASE_URL)
@@ -1483,12 +1500,30 @@ async def search_apkpure(query: str, *, limit: int = 12) -> list[ApkSearchResult
                 continue
             seen.add(norm)
             out.append(item)
-            if len(out) >= limit:
-                break
+
+        pg_nums = [int(m) for m in re.findall(r"(?:[?&]|&amp;)page=(\d+)", html_text, re.IGNORECASE)]
+        max_pg = min(max(pg_nums), 15) if pg_nums else 1
+        if max_pg > 1 and (max_results <= 0 or len(out) < max_results):
+            for pg in range(2, max_pg + 1):
+                more_html = await _fetch_store_html(f"{APKPURE_BASE_URL}/search?q={q_enc}&page={pg}", referer=search_url)
+                if not more_html:
+                    break
+                p2 = _APKPureSearchParser(APKPURE_BASE_URL)
+                p2.feed(more_html)
+                added = 0
+                for item in p2.results:
+                    norm = (item.package_id or item.url).lower()
+                    if norm in seen:
+                        continue
+                    seen.add(norm)
+                    out.append(item)
+                    added += 1
+                if added == 0:
+                    break
 
     # 2. Respaldo JSON suggestion API de APKPure si HTML vino bloqueado o escaso
     if len(out) < 3:
-        sug_url = f"{APKPURE_BASE_URL}/api/v1/search_suggestion_new?key={quote_plus(clean_q)}"
+        sug_url = f"{APKPURE_BASE_URL}/api/v1/search_suggestion_new?key={q_enc}"
         sug_data = await _fetch_store_json(sug_url, referer=f"{APKPURE_BASE_URL}/")
         items = sug_data if isinstance(sug_data, list) else (sug_data.get("data") if isinstance(sug_data, dict) else [])
         if isinstance(items, list):
@@ -1519,14 +1554,12 @@ async def search_apkpure(query: str, *, limit: int = 12) -> list[ApkSearchResult
                         icon_url=_clean_url(str(entry.get("icon") or ""), APKPURE_BASE_URL),
                     )
                 )
-                if len(out) >= limit:
-                    break
 
     if out:
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)), None)
         _SEARCH_CACHE[cache_key] = (now, list(out))
-    return out
+    return out[:max_results] if max_results > 0 else out
 
 
 async def fetch_apkpure_details(url: str) -> ApkAppDetails | None:
@@ -1776,7 +1809,7 @@ def val_u_base(url: str) -> str:
 # ==============================================================================
 
 
-async def search_apk_stores(query: str, *, limit_per_store: int = 10) -> list[ApkSearchResult]:
+async def search_apk_stores(query: str, *, limit_per_store: int = 0) -> list[ApkSearchResult]:
     """Busca en paralelo en Uptodown y APKPure e intercala los resultados."""
     ud_res, ap_res = await asyncio.gather(
         search_uptodown(query, limit=limit_per_store),

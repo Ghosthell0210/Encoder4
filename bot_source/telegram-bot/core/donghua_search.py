@@ -299,25 +299,50 @@ class _SeriesDonghuaSearchParser(HTMLParser):
         )
 
 
-async def search_seriesdonghua(query: str, limit: int = 12) -> list[DonghuaSearchResult]:
+def _extract_max_page(html_text: str, param_name: str = "page", *, cap: int = 25) -> int:
+    pages = [int(m) for m in re.findall(rf"(?:[?&]|&amp;){re.escape(param_name)}=(\d+)", html_text or "", re.IGNORECASE)]
+    return min(max(pages), cap) if pages else 1
+
+
+async def search_seriesdonghua(query: str, limit: int = 0) -> list[DonghuaSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
+    max_results = int(limit or 0)
     search_url = f"{SERIESDONGHUA_BASE}/buscar.php?{urlencode({'s': clean_q})}"
     html_text = await _fetch_text_http(search_url, referer=f"{SERIESDONGHUA_BASE}/")
     if not html_text:
         return []
-    parser = _SeriesDonghuaSearchParser()
-    parser.feed(html_text)
-    parser.close()
+
+    def _parse_page(doc: str) -> list[DonghuaSearchResult]:
+        p = _SeriesDonghuaSearchParser()
+        p.feed(doc)
+        p.close()
+        return p.results
+
+    all_parsed = _parse_page(html_text)
+    max_pg = _extract_max_page(html_text, "page", cap=25)
+    if max_pg > 1 and (max_results <= 0 or len(all_parsed) < max_results):
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_pg(pg: int) -> str:
+            async with sem:
+                u = f"{SERIESDONGHUA_BASE}/buscar.php?{urlencode({'s': clean_q, 'page': pg})}"
+                return await _fetch_text_http(u, referer=search_url)
+
+        extra_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+        for doc in extra_htmls:
+            if isinstance(doc, str) and doc:
+                all_parsed.extend(_parse_page(doc))
+
     seen: set[str] = set()
     out: list[DonghuaSearchResult] = []
-    for r in parser.results:
+    for r in all_parsed:
         nu = r.url.rstrip("/").lower()
         if nu not in seen:
             seen.add(nu)
             out.append(r)
-    return out[:limit]
+    return out[:max_results] if max_results > 0 else out
 
 
 # ──────────────────────── 2. DONGHUALIFE.COM ────────────────────────
@@ -528,10 +553,11 @@ class _NewDonghuaLifeSearchParser(HTMLParser):
                 self._in_card = False
 
 
-async def search_donghualife(query: str, limit: int = 12) -> list[DonghuaSearchResult]:
+async def search_donghualife(query: str, limit: int = 0) -> list[DonghuaSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
+    max_results = int(limit or 0)
     old_url = f"{OLD_DONGHUALIFE_BASE}/search?{urlencode({'search_api_fulltext': clean_q})}"
     html_text = await _fetch_text_http(old_url, referer=f"{OLD_DONGHUALIFE_BASE}/")
     parsed_results: list[DonghuaSearchResult] = []
@@ -539,7 +565,25 @@ async def search_donghualife(query: str, limit: int = 12) -> list[DonghuaSearchR
         parser = _OldDonghuaLifeSearchParser()
         parser.feed(html_text)
         parser.close()
-        parsed_results = parser.results
+        parsed_results = list(parser.results)
+        # Drupal usa paginación base 0 (page=1 es la página 2)
+        old_pages = [int(m) for m in re.findall(r"(?:[?&]|&amp;)page=(\d+)", html_text, re.IGNORECASE)]
+        max_old_pg = min(max(old_pages), 24) if old_pages else 0
+        if max_old_pg >= 1 and (max_results <= 0 or len(parsed_results) < max_results):
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_old_pg(pg: int) -> str:
+                async with sem:
+                    u = f"{OLD_DONGHUALIFE_BASE}/search?{urlencode({'search_api_fulltext': clean_q, 'page': pg})}"
+                    return await _fetch_text_http(u, referer=old_url)
+
+            more_old = await asyncio.gather(*[_fetch_old_pg(pg) for pg in range(1, max_old_pg + 1)], return_exceptions=True)
+            for doc in more_old:
+                if isinstance(doc, str) and doc:
+                    op = _OldDonghuaLifeSearchParser()
+                    op.feed(doc)
+                    op.close()
+                    parsed_results.extend(op.results)
 
     if not parsed_results:
         new_url = f"{DONGHUALIFE_BASE}/series?q={quote_plus(clean_q)}"
@@ -548,7 +592,23 @@ async def search_donghualife(query: str, limit: int = 12) -> list[DonghuaSearchR
             np = _NewDonghuaLifeSearchParser()
             np.feed(new_html)
             np.close()
-            parsed_results = np.results
+            parsed_results = list(np.results)
+            max_new_pg = _extract_max_page(new_html, "page", cap=25)
+            if max_new_pg > 1 and (max_results <= 0 or len(parsed_results) < max_results):
+                sem = asyncio.Semaphore(5)
+
+                async def _fetch_new_pg(pg: int) -> str:
+                    async with sem:
+                        u = f"{DONGHUALIFE_BASE}/series?q={quote_plus(clean_q)}&page={pg}"
+                        return await _fetch_text_http(u, referer=new_url)
+
+                more_new = await asyncio.gather(*[_fetch_new_pg(pg) for pg in range(2, max_new_pg + 1)], return_exceptions=True)
+                for doc in more_new:
+                    if isinstance(doc, str) and doc:
+                        np2 = _NewDonghuaLifeSearchParser()
+                        np2.feed(doc)
+                        np2.close()
+                        parsed_results.extend(np2.results)
 
     seen: set[str] = set()
     out: list[DonghuaSearchResult] = []
@@ -557,7 +617,7 @@ async def search_donghualife(query: str, limit: int = 12) -> list[DonghuaSearchR
         if nu not in seen:
             seen.add(nu)
             out.append(r)
-    return out[:limit]
+    return out[:max_results] if max_results > 0 else out
 
 
 # ──────────────────────── 3. XIANSEAR.NET ────────────────────────
@@ -676,10 +736,11 @@ class _XiansearSearchParser(HTMLParser):
         )
 
 
-async def search_xiansear(query: str, limit: int = 12) -> list[DonghuaSearchResult]:
+async def search_xiansear(query: str, limit: int = 0) -> list[DonghuaSearchResult]:
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
+    max_results = int(limit or 0)
     search_url = f"{XIANSEAR_BASE}/catalogo?{urlencode({'q': clean_q})}"
     html_text = await _fetch_text_http(search_url, referer=f"{XIANSEAR_BASE}/catalogo")
     if not html_text:
@@ -687,40 +748,59 @@ async def search_xiansear(query: str, limit: int = 12) -> list[DonghuaSearchResu
     parser = _XiansearSearchParser()
     parser.feed(html_text)
     parser.close()
+    all_parsed = list(parser.results)
+    max_pg = _extract_max_page(html_text, "page", cap=25)
+    if max_pg > 1 and (max_results <= 0 or len(all_parsed) < max_results):
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_pg(pg: int) -> str:
+            async with sem:
+                u = f"{XIANSEAR_BASE}/catalogo?{urlencode({'q': clean_q, 'page': pg})}"
+                return await _fetch_text_http(u, referer=search_url)
+
+        more_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+        for doc in more_htmls:
+            if isinstance(doc, str) and doc:
+                xp = _XiansearSearchParser()
+                xp.feed(doc)
+                xp.close()
+                all_parsed.extend(xp.results)
+
     seen: set[str] = set()
     out: list[DonghuaSearchResult] = []
-    for r in parser.results:
+    for r in all_parsed:
         nu = r.url.rstrip("/").lower()
         if nu not in seen:
             seen.add(nu)
             out.append(r)
-    return out[:limit]
+    return out[:max_results] if max_results > 0 else out
 
 
 async def search_donghuas(
     query: str,
     *,
     site: str = "all",
-    limit: int = 18,
+    limit: int = 0,
 ) -> list[DonghuaSearchResult]:
     """Busca en paralelo en SeriesDonghua, DonghuaLife y Xiansear e intercala resultados."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
 
+    max_results = int(limit or 0)
     cache_key = f"{site}:{_strip_accents(clean_q).lower()}"
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) <= _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
 
     want_sdh = site in {"all", "seriesdonghua"}
     want_dhl = site in {"all", "donghualife"}
     want_xs = site in {"all", "xiansear"}
 
     sdh_res, dhl_res, xs_res = await asyncio.gather(
-        search_seriesdonghua(clean_q, limit=12) if want_sdh else asyncio.sleep(0, result=[]),
-        search_donghualife(clean_q, limit=12) if want_dhl else asyncio.sleep(0, result=[]),
-        search_xiansear(clean_q, limit=12) if want_xs else asyncio.sleep(0, result=[]),
+        search_seriesdonghua(clean_q, limit=0) if want_sdh else asyncio.sleep(0, result=[]),
+        search_donghualife(clean_q, limit=0) if want_dhl else asyncio.sleep(0, result=[]),
+        search_xiansear(clean_q, limit=0) if want_xs else asyncio.sleep(0, result=[]),
         return_exceptions=True,
     )
 
@@ -751,4 +831,4 @@ async def search_donghuas(
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
         _SEARCH_CACHE[cache_key] = (time.monotonic(), merged)
-    return merged[:limit]
+    return merged[:max_results] if max_results > 0 else merged

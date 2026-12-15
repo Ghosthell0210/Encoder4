@@ -572,7 +572,7 @@ def parse_gamezfull_search_html(html_text: str) -> list[GamezfullSearchResult]:
         dedup.append(item)
 
     if dedup:
-        return dedup[:18]
+        return dedup
 
     # Respaldo acotado a zona principal de búsqueda si la plantilla cambia clases
     scope_m = re.search(
@@ -596,29 +596,52 @@ def parse_gamezfull_search_html(html_text: str) -> list[GamezfullSearchResult]:
             continue
         seen_urls.add(nu)
         fallback.append(GamezfullSearchResult(title=t, url=u))
-        if len(fallback) >= 18:
-            break
     return fallback
 
 
-async def search_gamezfull(query: str, *, limit: int = 12) -> list[GamezfullSearchResult]:
-    """Busca juegos de PC en Gamezfull y devuelve resultados cacheados."""
+async def search_gamezfull(query: str, *, limit: int = 0) -> list[GamezfullSearchResult]:
+    """Busca juegos de PC en Gamezfull recorriendo todas las páginas disponibles."""
     clean_q = " ".join((query or "").split()).strip()
     if not clean_q:
         return []
+    max_results = int(limit or 0)
     key = clean_q.lower()
     now = time.monotonic()
     cached = _SEARCH_CACHE.get(key)
     if cached and (now - cached[0]) < _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
 
-    search_url = f"{GAMEZFULL_BASE}/?s={quote_plus(clean_q)}"
+    q_enc = quote_plus(clean_q)
+    search_url = f"{GAMEZFULL_BASE}/?s={q_enc}"
     html_text = await _fetch_gamezfull_html(search_url)
-    items = parse_gamezfull_search_html(html_text)
+    all_items = list(parse_gamezfull_search_html(html_text))
+
+    pg_nums = [int(m) for m in re.findall(r"/page/(\d+)/?", html_text or "", re.IGNORECASE)]
+    max_pg = min(max(pg_nums), 25) if pg_nums else 1
+    if max_pg > 1 and (max_results <= 0 or len(all_items) < max_results):
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_pg(pg: int) -> str:
+            async with sem:
+                return await _fetch_gamezfull_html(f"{GAMEZFULL_BASE}/page/{pg}/?s={q_enc}")
+
+        more_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+        for doc in more_htmls:
+            if isinstance(doc, str) and doc:
+                all_items.extend(parse_gamezfull_search_html(doc))
+
+    dedup: list[GamezfullSearchResult] = []
+    seen_urls: set[str] = set()
+    for it in all_items:
+        nu = it.url.rstrip("/").lower()
+        if nu not in seen_urls:
+            seen_urls.add(nu)
+            dedup.append(it)
+
     if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
         _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
-    _SEARCH_CACHE[key] = (now, items)
-    return items[:limit]
+    _SEARCH_CACHE[key] = (now, dedup)
+    return dedup[:max_results] if max_results > 0 else dedup
 
 
 def _normalize_provider_name(raw_host: str, context_text: str = "", url: str = "") -> str:

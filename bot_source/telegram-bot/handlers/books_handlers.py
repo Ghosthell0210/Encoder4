@@ -431,7 +431,7 @@ def register_books_handlers(
                 clean_q,
                 mode_override=eff_mode,
                 only_spanish=True,
-                limit=30,
+                limit=0,
             )
             if not results:
                 if errs and len(errs) >= 4:
@@ -573,7 +573,7 @@ def register_books_handlers(
                 clean_q,
                 mode_override=new_mode,  # type: ignore[arg-type]
                 only_spanish=True,
-                limit=30,
+                limit=0,
             )
             if not results:
                 await _safe_answer_cb(

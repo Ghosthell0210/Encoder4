@@ -684,76 +684,111 @@ def _score_search_match(user_query: str, raw_post: dict[str, Any]) -> int:
 async def search_compucalitv(
     query: str,
     post_types: tuple[str, ...] = ("movies", "tvshows", "animes"),
-    limit: int = 12,
+    limit: int = 0,
 ) -> list[CompucaliSearchResult]:
-    """Busca películas, series o animes en CompucaliTV reutilizando conexión TLS y caché TTL."""
+    """Busca películas, series o animes en CompucaliTV recorriendo todas las páginas disponibles."""
     terms = _build_search_terms(query)
     if not terms:
         return []
 
+    max_results = int(limit or 0)
     cache_key = f"{_strip_accents(query).lower().strip()}|{','.join(post_types)}"
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) <= _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
 
     by_id: dict[int, tuple[int, CompucaliSearchResult]] = {}
 
-    def _collect_responses(responses: list[Any]) -> None:
-        for resp in responses:
-            if not isinstance(resp, dict) or resp.get("error"):
+    def _collect_single_response(resp: Any) -> int:
+        if not isinstance(resp, dict) or resp.get("error"):
+            return 1
+        data_obj = resp.get("data") or {}
+        if not isinstance(data_obj, dict):
+            return 1
+        posts = data_obj.get("posts") or []
+        for raw in posts:
+            if not isinstance(raw, dict):
                 continue
-            posts = ((resp.get("data") or {}).get("posts") or [])
-            for raw in posts:
-                if not isinstance(raw, dict):
-                    continue
-                try:
-                    pid = int(raw.get("_id") or raw.get("id") or 0)
-                except (TypeError, ValueError):
-                    continue
-                slug = str(raw.get("slug") or "").strip()
-                title = str(raw.get("title") or "").strip()
-                ptype = str(raw.get("type") or "movies").strip()
-                if pid <= 0 or not slug or not title:
-                    continue
+            try:
+                pid = int(raw.get("_id") or raw.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            slug = str(raw.get("slug") or "").strip()
+            title = str(raw.get("title") or "").strip()
+            ptype = str(raw.get("type") or "movies").strip()
+            if pid <= 0 or not slug or not title:
+                continue
 
-                score = _score_search_match(query, raw)
-                if score <= 0:
-                    continue
+            score = _score_search_match(query, raw)
+            if score <= 0:
+                continue
 
-                rel_date = str(raw.get("release_date") or "")
-                m_year = re.search(r"((?:19|20)\d{2})", f"{title} {rel_date}")
-                year = m_year.group(1) if m_year else ""
-                try:
-                    rt = int(float(raw.get("runtime") or 0))
-                except (TypeError, ValueError):
-                    rt = 0
+            rel_date = str(raw.get("release_date") or "")
+            m_year = re.search(r"((?:19|20)\d{2})", f"{title} {rel_date}")
+            year = m_year.group(1) if m_year else ""
+            try:
+                rt = int(float(raw.get("runtime") or 0))
+            except (TypeError, ValueError):
+                rt = 0
 
-                cand = CompucaliSearchResult(
-                    post_id=pid,
-                    title=title,
-                    original_title=str(raw.get("original_title") or "").strip(),
-                    slug=slug,
-                    post_type=ptype,
-                    url=build_compucalitv_url(ptype, slug),
-                    year=year,
-                    rating=str(raw.get("rating") or "").strip(),
-                    runtime_min=rt,
-                    overview=str(raw.get("overview") or "").strip(),
-                    poster_url=_extract_compucali_poster(raw),
-                )
-                prev = by_id.get(pid)
-                if prev is None or score > prev[0]:
-                    by_id[pid] = (score, cand)
+            cand = CompucaliSearchResult(
+                post_id=pid,
+                title=title,
+                original_title=str(raw.get("original_title") or "").strip(),
+                slug=slug,
+                post_type=ptype,
+                url=build_compucalitv_url(ptype, slug),
+                year=year,
+                rating=str(raw.get("rating") or "").strip(),
+                runtime_min=rt,
+                overview=str(raw.get("overview") or "").strip(),
+                poster_url=_extract_compucali_poster(raw),
+            )
+            prev = by_id.get(pid)
+            if prev is None or score > prev[0]:
+                by_id[pid] = (score, cand)
 
-    timeout = aiohttp.ClientTimeout(total=18)
-    connector = aiohttp.TCPConnector(limit=6)
+        pag = data_obj.get("pagination")
+        if isinstance(pag, dict):
+            try:
+                return max(1, min(int(pag.get("last_page") or 1), 25))
+            except (TypeError, ValueError):
+                return 1
+        return 1
+
+    async def _search_for_term(sess: aiohttp.ClientSession, term: str) -> None:
+        first_resps = await asyncio.gather(
+            *[_fetch_api_json("/search", {"post_type": pt, "query": term}, session=sess) for pt in post_types],
+            return_exceptions=True,
+        )
+        extra_sem = asyncio.Semaphore(6)
+        extra_tasks: list[Any] = []
+
+        async def _fetch_page(pt_name: str, pg_num: int) -> Any:
+            async with extra_sem:
+                return await _fetch_api_json("/search", {"post_type": pt_name, "query": term, "page": pg_num}, session=sess)
+
+        for pt_name, resp in zip(post_types, first_resps):
+            if isinstance(resp, Exception):
+                continue
+            last_pg = _collect_single_response(resp)
+            if max_results > 0 and len(by_id) >= max_results:
+                continue
+            for pg_num in range(2, last_pg + 1):
+                extra_tasks.append(_fetch_page(pt_name, pg_num))
+
+        if extra_tasks:
+            more_resps = await asyncio.gather(*extra_tasks, return_exceptions=True)
+            for resp in more_resps:
+                if not isinstance(resp, Exception):
+                    _collect_single_response(resp)
+
+    timeout = aiohttp.ClientTimeout(total=28)
+    connector = aiohttp.TCPConnector(limit=8)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
-        # Primera pasada con el término principal; solo consulta término alternativo si no hubo coincidencias
-        first_tasks = [_fetch_api_json("/search", {"post_type": pt, "query": terms[0]}, session=sess) for pt in post_types]
-        _collect_responses(await asyncio.gather(*first_tasks, return_exceptions=True))
+        await _search_for_term(sess, terms[0])
         if not by_id and len(terms) > 1:
-            second_tasks = [_fetch_api_json("/search", {"post_type": pt, "query": terms[1]}, session=sess) for pt in post_types]
-            _collect_responses(await asyncio.gather(*second_tasks, return_exceptions=True))
+            await _search_for_term(sess, terms[1])
 
     ranked = sorted(
         by_id.values(),
@@ -764,7 +799,7 @@ async def search_compucalitv(
     if results:
         _prune_cache(_SEARCH_CACHE, _SEARCH_TTL_SEC)
         _SEARCH_CACHE[cache_key] = (time.monotonic(), results)
-    return results[:limit]
+    return results[:max_results] if max_results > 0 else results
 
 
 def _parse_player_items(raw_items: Any) -> list[CompucaliPlayerSource]:

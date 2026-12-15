@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import html as _html
@@ -216,30 +217,53 @@ def parse_dodi_search_html(html_text: str) -> list[DodiSearchResult]:
                 source_site="dodi",
             )
         )
-        if len(results) >= 18:
-            break
 
     return results
 
 
-async def search_dodi_repacks(query: str, *, limit: int = 12) -> list[DodiSearchResult]:
-    """Busca juegos de PC en dodi-repacks.pro y devuelve resultados cacheados."""
+async def search_dodi_repacks(query: str, *, limit: int = 0) -> list[DodiSearchResult]:
+    """Busca juegos de PC en dodi-repacks.pro recorriendo todas las páginas disponibles."""
     clean_q = " ".join((query or "").split()).strip()
     if not clean_q:
         return []
+    max_results = int(limit or 0)
     key = clean_q.lower()
     now = time.monotonic()
     cached = _SEARCH_CACHE.get(key)
     if cached and (now - cached[0]) < _SEARCH_TTL_SEC:
-        return cached[1][:limit]
+        return cached[1][:max_results] if max_results > 0 else list(cached[1])
 
-    search_url = f"{DODI_BASE}/?s={quote_plus(clean_q)}"
+    q_enc = quote_plus(clean_q)
+    search_url = f"{DODI_BASE}/?s={q_enc}"
     html_text = await _fetch_dodi_html(search_url)
-    items = parse_dodi_search_html(html_text)
+    all_items = list(parse_dodi_search_html(html_text))
+
+    pg_nums = [int(m) for m in re.findall(r"/page/(\d+)/?", html_text or "", re.IGNORECASE)]
+    max_pg = min(max(pg_nums), 25) if pg_nums else 1
+    if max_pg > 1 and (max_results <= 0 or len(all_items) < max_results):
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_pg(pg: int) -> str:
+            async with sem:
+                return await _fetch_dodi_html(f"{DODI_BASE}/page/{pg}/?s={q_enc}")
+
+        more_htmls = await asyncio.gather(*[_fetch_pg(pg) for pg in range(2, max_pg + 1)], return_exceptions=True)
+        for doc in more_htmls:
+            if isinstance(doc, str) and doc:
+                all_items.extend(parse_dodi_search_html(doc))
+
+    dedup: list[DodiSearchResult] = []
+    seen_urls: set[str] = set()
+    for it in all_items:
+        nu = it.url.rstrip("/").lower()
+        if nu not in seen_urls:
+            seen_urls.add(nu)
+            dedup.append(it)
+
     if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
         _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
-    _SEARCH_CACHE[key] = (now, items)
-    return items[:limit]
+    _SEARCH_CACHE[key] = (now, dedup)
+    return dedup[:max_results] if max_results > 0 else dedup
 
 
 def _is_valid_dodi_download_url(url: str) -> bool:

@@ -62,8 +62,19 @@ try:
 except ImportError:
     fetch_compucalitv_post = None  # type: ignore
     list_compucalitv_server_candidates = None  # type: ignore
-
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
+    from core.mega_mkv import (
+        fetch_mega_mkv_post,
+        is_mega_mkv_url,
+        list_mega_mkv_server_candidates,
+    )
+except ImportError:
+    fetch_mega_mkv_post = None  # type: ignore
+    list_mega_mkv_server_candidates = None  # type: ignore
+    def is_mega_mkv_url(url: str) -> bool:  # type: ignore
         return False
 from core.ui_helpers import (
     DIVIDER,
@@ -1804,6 +1815,8 @@ class QueueManager:
                             extra_dl_kwargs["request_archive_password"] = _req_arc_pw
                         if accepts_var_kw or "resolution_report" in dl_params:
                             extra_dl_kwargs["resolution_report"] = dl_res_report
+                        if accepts_var_kw or "audio_only" in dl_params:
+                            extra_dl_kwargs["audio_only"] = job.action_kind in {"audio_mp3", "audio_opus"}
                     except Exception as sig_exc:
                         logger.warning("No se pudo inspeccionar firma de download_from_url: %s", sig_exc)
                         if job.preferred_source_url:
@@ -1814,6 +1827,8 @@ class QueueManager:
                             extra_dl_kwargs["excluded_source_urls"] = list(job.excluded_source_urls)
                         if job.strict_resolution:
                             extra_dl_kwargs["strict_resolution"] = True
+                        if job.action_kind in {"audio_mp3", "audio_opus"}:
+                            extra_dl_kwargs["audio_only"] = True
                     for attempt_idx in range(len(_DOWNLOAD_RETRY_DELAYS_SEC) + 1):
                         if job.cancel_event.is_set():
                             raise JobCancelledError("Descarga cancelada.")
@@ -1864,7 +1879,13 @@ class QueueManager:
                     if job.preserve_filename and job.filename:
                         orig_ext = Path(job.filename).suffix.lower()
                         real_ext = input_path.suffix.lower() or orig_ext
-                        if not is_non_video_file(job.filename, str(input_path)):
+                        if job.action_kind in {"audio_mp3", "audio_opus"}:
+                            allowed_audio_exts = {
+                                ".mp3", ".m4a", ".opus", ".ogg", ".aac", ".flac", ".wav", ".webm", ".mp4", ".mkv", ".mov"
+                            }
+                            if real_ext not in allowed_audio_exts:
+                                real_ext = ".m4a"
+                        elif not is_non_video_file(job.filename, str(input_path)):
                             if real_ext not in {".mp4", ".mkv", ".webm", ".mov"}:
                                 real_ext = ".mp4"
                         elif not real_ext:
@@ -2494,16 +2515,33 @@ class QueueManager:
             )
             retry_kb = None
             retry_hint_line = ""
-            if (
+            is_ccv_retry = bool(
                 job.source_url
                 and is_compucalitv_url(job.source_url)
                 and fetch_compucalitv_post is not None
                 and list_compucalitv_server_candidates is not None
-            ):
+            )
+            is_mmkv_retry = bool(
+                not is_ccv_retry
+                and job.source_url
+                and is_mega_mkv_url(job.source_url)
+                and fetch_mega_mkv_post is not None
+                and list_mega_mkv_server_candidates is not None
+            )
+            if is_ccv_retry or is_mmkv_retry:
                 ccv_post = None
                 with contextlib.suppress(Exception):
-                    ccv_post = await fetch_compucalitv_post(job.source_url)
-                if ccv_post is not None:
+                    ccv_post = await (
+                        fetch_mega_mkv_post(job.source_url)
+                        if is_mmkv_retry
+                        else fetch_compucalitv_post(job.source_url)
+                    )
+                list_cands_fn = (
+                    list_mega_mkv_server_candidates
+                    if is_mmkv_retry
+                    else list_compucalitv_server_candidates
+                )
+                if ccv_post is not None and list_cands_fn is not None:
                     tried_urls: set[str] = {
                         str(u).strip() for u in (job.excluded_source_urls or []) if str(u).strip()
                     }
@@ -2514,7 +2552,7 @@ class QueueManager:
                         tried_urls.add(job.preferred_source_url.strip())
                     elif not exc_tried:
                         # En modo Auto ya intentamos los servidores directos/embeds/magnets elegibles
-                        auto_cands = list_compucalitv_server_candidates(
+                        auto_cands = list_cands_fn(
                             ccv_post,
                             max_height=job.download_max_height,
                             exclude_urls=tried_urls,
@@ -2531,7 +2569,7 @@ class QueueManager:
                                 if ac.matches_height and ac.kind in {"host", "embed", "magnet"}:
                                     tried_urls.add(ac.url)
                                     tried_urls.update(getattr(ac, "part_urls", ()) or ())
-                    remaining = list_compucalitv_server_candidates(
+                    remaining = list_cands_fn(
                         ccv_post,
                         max_height=job.download_max_height,
                         exclude_urls=tried_urls,

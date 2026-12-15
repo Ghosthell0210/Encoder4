@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import shutil
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,12 @@ from urllib.parse import unquote, urlparse
 from hydrogram import Client, filters
 from hydrogram.enums import ChatType
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+try:
+    from hydrogram.types import InlineQuery, InlineQueryResultArticle, InputTextMessageContent
+except ImportError:
+    InlineQuery = Any  # type: ignore
+    InlineQueryResultArticle = None  # type: ignore
+    InputTextMessageContent = None  # type: ignore
 
 from config import BotConfig
 from core.archive_tools import (
@@ -54,6 +61,31 @@ except ImportError:
     def parse_compucalitv_url(url: str) -> tuple[str, str]:  # type: ignore
         return "", ""
     def parse_compucalitv_catalog_route(url: str) -> str | None:  # type: ignore
+        return None
+
+try:
+    from core.mega_mkv import (
+        build_mega_mkv_series_catalog,
+        fetch_mega_mkv_estrenos,
+        fetch_mega_mkv_post,
+        is_mega_mkv_series_url,
+        is_mega_mkv_url,
+        list_mega_mkv_server_candidates,
+        parse_mega_mkv_catalog_route,
+        parse_mega_mkv_episode_param,
+    )
+except ImportError:
+    build_mega_mkv_series_catalog = None  # type: ignore
+    fetch_mega_mkv_estrenos = None  # type: ignore
+    fetch_mega_mkv_post = None  # type: ignore
+    list_mega_mkv_server_candidates = None  # type: ignore
+    def is_mega_mkv_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_mega_mkv_series_url(url: str) -> bool:  # type: ignore
+        return False
+    def parse_mega_mkv_catalog_route(url: str) -> str | None:  # type: ignore
+        return None
+    def parse_mega_mkv_episode_param(url: str) -> tuple[int, int] | None:  # type: ignore
         return None
 
 try:
@@ -160,12 +192,14 @@ from core.ui_helpers import (
     build_unified_search_keyboard,
     build_url_quality_keyboard,
     build_workspace_saved_keyboard,
+    build_youtube_search_keyboard,
     format_apk_ficha_caption,
     format_compucali_ficha_caption,
     format_parts_mode_label,
     format_series_res_label,
     format_server_provider_label,
     format_workspace_saved_card,
+    format_youtube_search_summary,
     human_duration,
     human_size,
     safe_code,
@@ -179,6 +213,20 @@ from core.unified_search import UnifiedSearchItem, search_unified
 from core.uploader import UrlProbeResult, download_from_url, is_non_video_file, probe_url_info
 from core.user_session import UserSessionManager
 from core.web_sniffer import DetectedChapter, parse_episode_range, sniff_web_media
+try:
+    from core.youtube_search import (
+        YouTubeSearchResult,
+        build_youtube_watch_url,
+        search_youtube,
+        validate_youtube_video_id,
+    )
+except ImportError:
+    YouTubeSearchResult = Any  # type: ignore
+    search_youtube = None  # type: ignore
+    def validate_youtube_video_id(video_id: str) -> str:  # type: ignore
+        return ""
+    def build_youtube_watch_url(video_id: str) -> str:  # type: ignore
+        return f"https://www.youtube.com/watch?v={video_id}"
 
 if TYPE_CHECKING:
     from core.live_monitor import LiveChannelMonitor
@@ -213,10 +261,29 @@ def register_user_handlers(
     pending_apk_searches: dict[str, dict[str, Any]] = {}
     pending_apk_details: dict[str, dict[str, Any]] = {}
     awaiting_apk_search_users: set[int] = set()
+    pending_youtube_searches: dict[str, dict[str, Any]] = {}
+    awaiting_youtube_search_users: set[int] = set()
     awaiting_series_selection: dict[int, tuple[str, int, int]] = {}
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
+    bot_username_cache: dict[str, str] = {"val": ""}
 
-    async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
+    async def _resolve_bot_username(client_obj: Any) -> str:
+        cached = bot_username_cache["val"]
+        if cached:
+            return cached
+        me_obj = getattr(client_obj, "me", None)
+        uname = str(getattr(me_obj, "username", "") or "").strip().lstrip("@")
+        if not uname and callable(getattr(client_obj, "get_me", None)):
+            try:
+                me_obj = await client_obj.get_me()
+                uname = str(getattr(me_obj, "username", "") or "").strip().lstrip("@")
+            except Exception as exc:
+                logger.warning("No se pudo obtener username del bot para enlaces inline: %s", exc)
+        if uname:
+            bot_username_cache["val"] = uname
+        return uname
+
+    async def _authorized(msg_or_cb: Message | CallbackQuery | InlineQuery) -> bool:
         user = msg_or_cb.from_user
         if not user:
             return False
@@ -246,6 +313,25 @@ def register_user_handlers(
         user = message.from_user
         assert user is not None
         await db.ensure_user_profile(user.id, user.username or "")
+        start_parts = (message.text or "").split(maxsplit=1)
+        start_payload = start_parts[1].strip() if len(start_parts) > 1 else ""
+        if start_payload.startswith("yt_"):
+            vid = validate_youtube_video_id(start_payload[3:])
+            if vid:
+                opts_yt = await _load_user_opts(user.id)
+                await _analyze_and_present_url(
+                    message,
+                    build_youtube_watch_url(vid),
+                    user.id,
+                    _user_label(message),
+                    message.chat.id,
+                    opts_yt,
+                    hint_meta={
+                        "source_site": "youtube",
+                        "poster_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                    },
+                )
+                return
         u_rec = await db.get_user(user.id)
         is_owner = user.id == config.owner_id
         auto_on = bool(u_rec and u_rec.auto_mode)
@@ -299,6 +385,7 @@ def register_user_handlers(
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
             "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas**\n"
+            "• `/youtube <consulta>` o `@bot <consulta>` → Buscar en **YouTube** (calidad o Audio MP3)\n"
             "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
             "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
             "• `/pcgames <nombre>` → Buscar y descargar juegos PC de **Gamezfull** (con ficha y servidores)\n"
@@ -323,6 +410,8 @@ def register_user_handlers(
     def _format_catalog_caption(ctx: dict[str, Any], per_page: int = 6) -> str:
         route_type = str(ctx.get("route_type") or "estrenos")
         period = str(ctx.get("period") or "week")
+        active_site = str(ctx.get("site") or "compucalitv")
+        site_name = "Mega-MKV" if active_site == "mega_mkv" else "CompucaliTV"
         items = list(ctx.get("items") or [])
         page = int(ctx.get("page") or 0)
         cat_labels = {
@@ -334,10 +423,10 @@ def register_user_handlers(
             "ranking": "Ranking y Tendencias",
         }
         period_labels = {"today": "Hoy", "week": "Semana", "month": "Mes"}
-        if route_type == "ranking":
-            header = f"🏆 **Ranking CompucaliTV ({period_labels.get(period, 'Semana')})**"
+        if route_type == "ranking" and active_site != "mega_mkv":
+            header = f"🏆 **Ranking {site_name} ({period_labels.get(period, 'Semana')})**"
         else:
-            header = f"🔥 **CompucaliTV · {cat_labels.get(route_type, 'Estrenos')}**"
+            header = f"🔥 **{site_name} · {cat_labels.get(route_type, 'Estrenos')}**"
         total = len(items)
         total_pages = max(1, (total + per_page - 1) // per_page)
         safe_pg = max(0, min(page, total_pages - 1))
@@ -364,19 +453,27 @@ def register_user_handlers(
         route_type: str = "estrenos",
         period: str = "week",
         wait_msg: Message | None = None,
+        site: str = "compucalitv",
     ) -> None:
-        if fetch_compucalitv_estrenos is None or fetch_compucalitv_ranking is None:
+        active_site = "mega_mkv" if str(site or "").lower() == "mega_mkv" else "compucalitv"
+        if active_site == "mega_mkv" and fetch_mega_mkv_estrenos is None:
+            await safe_reply_text(target_msg, "⚠️ El módulo de Mega-MKV no está disponible.")
+            return
+        if active_site == "compucalitv" and (fetch_compucalitv_estrenos is None or fetch_compucalitv_ranking is None):
             await safe_reply_text(target_msg, "⚠️ El módulo de CompucaliTV no está disponible.")
             return
         if len(pending_catalogs) > 80:
             for old_k in list(pending_catalogs.keys())[:20]:
                 pending_catalogs.pop(old_k, None)
-        norm_route = "ranking" if route_type in {"ranking", "top"} else (
+        norm_route = "ranking" if (route_type in {"ranking", "top"} and active_site != "mega_mkv") else (
             route_type if route_type in {"movies", "tvshows", "animes"} else "estrenos"
         )
         items: list[Any] = []
         with contextlib.suppress(Exception):
-            if norm_route == "ranking":
+            if active_site == "mega_mkv" and fetch_mega_mkv_estrenos is not None:
+                cat_arg = norm_route if norm_route in {"movies", "tvshows", "animes"} else "all"
+                items = await fetch_mega_mkv_estrenos(category=cat_arg, page=1)
+            elif norm_route == "ranking":
                 items = await fetch_compucalitv_ranking(period=period)
             else:
                 cat_arg = norm_route if norm_route in {"movies", "tvshows", "animes"} else "all"
@@ -386,6 +483,7 @@ def register_user_handlers(
             "user_id": user_id,
             "user_label": user_label,
             "chat_id": chat_id,
+            "site": active_site,
             "route_type": norm_route,
             "period": period,
             "items": items or [],
@@ -398,6 +496,7 @@ def register_user_handlers(
             norm_route,
             page=0,
             ranking_period=period,
+            active_site=active_site,
         )
         poster_url = str(getattr(items[0], "poster_url", "") or "") if items else ""
         if wait_msg is not None:
@@ -421,14 +520,24 @@ def register_user_handlers(
         assert message.from_user is not None
         parts = (message.text or "").split(maxsplit=1)
         raw_arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        tokens = raw_arg.split()
+        site = "compucalitv"
+        filtered_toks: list[str] = []
+        for tok in tokens:
+            if tok in {"mega", "megamkv", "mega-mkv", "mkv"}:
+                site = "mega_mkv"
+            else:
+                filtered_toks.append(tok)
+        cat_tok = " ".join(filtered_toks).strip()
         route = "estrenos"
-        if raw_arg in {"pelis", "peliculas", "películas", "movies", "cine"}:
+        if cat_tok in {"pelis", "peliculas", "películas", "movies", "cine"}:
             route = "movies"
-        elif raw_arg in {"series", "tv", "tvshows"}:
+        elif cat_tok in {"series", "tv", "tvshows"}:
             route = "tvshows"
-        elif raw_arg in {"animes", "anime"}:
+        elif cat_tok in {"animes", "anime"}:
             route = "animes"
-        wait = await safe_reply_text(message, "🔥 **Cargando estrenos de CompucaliTV...**")
+        site_title = "Mega-MKV" if site == "mega_mkv" else "CompucaliTV"
+        wait = await safe_reply_text(message, f"🔥 **Cargando estrenos de {site_title}...**")
         await _present_compucali_catalog(
             message,
             message.from_user.id,
@@ -436,6 +545,7 @@ def register_user_handlers(
             message.chat.id,
             route_type=route,
             wait_msg=wait,
+            site=site,
         )
 
     @app.on_message(filters.command(["ranking", "top"]))
@@ -504,11 +614,13 @@ def register_user_handlers(
             message.from_user.id in awaiting_search_users
             or message.from_user.id in awaiting_anime_search_users
             or message.from_user.id in awaiting_apk_search_users
+            or message.from_user.id in awaiting_youtube_search_users
         )
         was_waiting_series = awaiting_series_selection.pop(message.from_user.id, None) is not None
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
         awaiting_apk_search_users.discard(message.from_user.id)
+        awaiting_youtube_search_users.discard(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
         if cnt > 0:
             await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
@@ -1164,7 +1276,7 @@ def register_user_handlers(
         ov_line = f"├ **Sinopsis:** _{ov_raw[:150]}{'...' if len(ov_raw) > 150 else ''}_\n" if ov_raw else ""
 
         source_site = str(ctx.get("source_site") or "").lower()
-        show_srv = source_site == "compucalitv"
+        show_srv = source_site in {"compucalitv", "mega_mkv"}
         pref_prov = str(ctx.get("preferred_provider") or "")
         prov_line = (
             f"├ **Servidor preferido:** `{format_server_provider_label(pref_prov)}`\n"
@@ -1225,7 +1337,7 @@ def register_user_handlers(
         batch_lbl = "Esperar lote → Subir en orden" if defer_upload else "Subir al instante"
         dest_lbl = "Servidor (/ls · 48h)" if save_to_server else "Telegram"
         source_site = str(ctx.get("source_site") or "").lower()
-        show_srv = source_site == "compucalitv"
+        show_srv = source_site in {"compucalitv", "mega_mkv"}
         pref_prov = str(ctx.get("preferred_provider") or "")
         prov_line = (
             f"├ **Servidor:** `{format_server_provider_label(pref_prov)}`\n"
@@ -1627,24 +1739,32 @@ def register_user_handlers(
     ) -> None:
         meta_hint = dict(hint_meta or {})
         catalog_route = parse_compucalitv_catalog_route(url) if is_compucalitv_url(url) else None
-        if catalog_route:
+        mmkv_catalog_route = (
+            parse_mega_mkv_catalog_route(url)
+            if not catalog_route and is_mega_mkv_url(url)
+            else None
+        )
+        if catalog_route or mmkv_catalog_route:
+            cat_site = "mega_mkv" if mmkv_catalog_route else "compucalitv"
+            cat_title = "Mega-MKV" if mmkv_catalog_route else "CompucaliTV"
             if wait_msg is None:
-                wait_cat = await anchor_msg.reply_text("🔥 **Cargando catálogo de CompucaliTV...**")
+                wait_cat = await anchor_msg.reply_text(f"🔥 **Cargando catálogo de {cat_title}...**")
             else:
                 wait_cat = wait_msg
-                await safe_edit_panel(wait_cat, "🔥 **Cargando catálogo de CompucaliTV...**")
+                await safe_edit_panel(wait_cat, f"🔥 **Cargando catálogo de {cat_title}...**")
             await _present_compucali_catalog(
                 anchor_msg,
                 user_id,
                 user_label,
                 chat_id,
-                route_type=catalog_route,
+                route_type=mmkv_catalog_route or catalog_route or "estrenos",
                 wait_msg=wait_cat,
+                site=cat_site,
             )
             return
 
         likely_series = (
-            (is_likely_series_url(url) or is_compucalitv_series_url(url))
+            (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url))
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
@@ -1690,6 +1810,69 @@ def register_user_handlers(
                         meta_hint["servers"] = list(ccv_post.servers)
                     meta_hint.setdefault("source_site", "compucalitv")
 
+        if is_mega_mkv_url(url) and fetch_mega_mkv_post is not None and not parse_mega_mkv_episode_param(url):
+            with contextlib.suppress(Exception):
+                mmkv_post = await fetch_mega_mkv_post(url)
+                if mmkv_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(mmkv_post, "poster_url", ""):
+                        meta_hint["poster_url"] = mmkv_post.poster_url
+                    if not meta_hint.get("overview") and getattr(mmkv_post, "overview", ""):
+                        meta_hint["overview"] = mmkv_post.overview
+                    if not meta_hint.get("year") and getattr(mmkv_post, "year", ""):
+                        meta_hint["year"] = mmkv_post.year
+                    if not meta_hint.get("original_title") and getattr(mmkv_post, "original_title", ""):
+                        meta_hint["original_title"] = mmkv_post.original_title
+                    if not meta_hint.get("genres") and getattr(mmkv_post, "genres", None):
+                        meta_hint["genres"] = list(mmkv_post.genres)
+                    if not meta_hint.get("languages") and getattr(mmkv_post, "languages", None):
+                        meta_hint["languages"] = list(mmkv_post.languages)
+                    if not meta_hint.get("servers") and getattr(mmkv_post, "servers", None):
+                        meta_hint["servers"] = list(mmkv_post.servers)
+                    meta_hint.setdefault("source_site", "mega_mkv")
+
+                    if mmkv_post.episodes and build_mega_mkv_series_catalog is not None:
+                        mmkv_catalog = build_mega_mkv_series_catalog(mmkv_post)
+                        if mmkv_catalog and mmkv_catalog.seasons:
+                            await _present_series_catalog(
+                                wait,
+                                user_id,
+                                user_label,
+                                chat_id,
+                                opts,
+                                mmkv_catalog,
+                                source_url=mmkv_post.url or url,
+                                poster_url=str(meta_hint.get("poster_url") or ""),
+                                overview=str(meta_hint.get("overview") or ""),
+                                year=str(meta_hint.get("year") or ""),
+                                rating=str(meta_hint.get("rating") or ""),
+                                source_site="mega_mkv",
+                                genres=list(meta_hint.get("genres") or []),
+                                languages=list(meta_hint.get("languages") or []),
+                                servers=list(meta_hint.get("servers") or []),
+                                anchor_msg=anchor_msg,
+                            )
+                            return
+
+                    if (getattr(mmkv_post, "turnstile_only", False) or getattr(mmkv_post, "vip_only", False)) and not mmkv_post.downloads:
+                        await safe_edit_panel(
+                            wait,
+                            f"🛡️ **Enlace protegido en Mega-MKV**\n"
+                            f"`{DIVIDER}`\n"
+                            f"├ **Título:** `{safe_code(mmkv_post.title, 56, fallback='Mega-MKV')}`\n"
+                            f"└ {mmkv_post.protected_notice}",
+                        )
+                        return
+
+                    if mmkv_post.post_type in {"tvshows", "animes"} and not mmkv_post.downloads and not mmkv_post.player_sources:
+                        await safe_edit_panel(
+                            wait,
+                            f"📺 **Serie sin capítulos ni enlaces resueltos en Mega-MKV**\n"
+                            f"`{DIVIDER}`\n"
+                            f"├ **Título:** `{safe_code(mmkv_post.title, 56, fallback='Serie')}`\n"
+                            f"└ Mega-MKV aún no tiene episodios directos publicados en esta ficha.",
+                        )
+                        return
+
         if likely_series:
             with contextlib.suppress(Exception):
                 catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
@@ -1708,7 +1891,11 @@ def register_user_handlers(
                         rating=str(meta_hint.get("rating") or getattr(catalog, "rating", "") or ""),
                         source_site=str(
                             meta_hint.get("source_site")
-                            or ("compucalitv" if is_compucalitv_url(url) else "")
+                            or (
+                                "mega_mkv"
+                                if is_mega_mkv_url(url)
+                                else ("compucalitv" if is_compucalitv_url(url) else "")
+                            )
                         ),
                         genres=list(meta_hint.get("genres") or getattr(catalog, "genres", None) or []),
                         languages=list(meta_hint.get("languages") or getattr(catalog, "languages", None) or []),
@@ -2001,9 +2188,13 @@ def register_user_handlers(
 
         resolved_ccv_post = getattr(probe, "ccv_post", None) or ccv_post
         resolved_srv_cands = list(getattr(probe, "server_candidates", None) or [])
-        if not resolved_srv_cands and resolved_ccv_post is not None and list_compucalitv_server_candidates is not None:
-            with contextlib.suppress(Exception):
-                resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
+        if not resolved_srv_cands and resolved_ccv_post is not None:
+            if is_mega_mkv_url(url) and list_mega_mkv_server_candidates is not None:
+                with contextlib.suppress(Exception):
+                    resolved_srv_cands = list_mega_mkv_server_candidates(resolved_ccv_post)
+            elif list_compucalitv_server_candidates is not None:
+                with contextlib.suppress(Exception):
+                    resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
 
         parent_series_url = str(
             (getattr(resolved_ccv_post, "series_url", "") if resolved_ccv_post else "")
@@ -2091,6 +2282,7 @@ def register_user_handlers(
         )
         show_ficha = (
             is_compucalitv_url(url)
+            or is_mega_mkv_url(url)
             or is_animeyt_url(url)
             or is_animeflv_url(url)
             or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
@@ -2098,12 +2290,16 @@ def register_user_handlers(
         if show_ficha:
             url_l = url.lower()
             pt_ficha = (
-                "animes"
-                if is_animeyt_url(url) or is_animeflv_url(url) or "/anime" in url_l
+                "episodes"
+                if (parse_mega_mkv_episode_param(url) or "/episodio" in url_l or "/ver-episode" in url_l or "/episode/" in url_l)
                 else (
-                    "episodes"
-                    if "/episodio" in url_l or "/ver-episode" in url_l or "/episode/" in url_l
-                    else ("tvshows" if "/series/" in url_l or "/ver-serie" in url_l or "/serie/" in url_l else "movies")
+                    getattr(resolved_ccv_post, "post_type", "")
+                    if (is_mega_mkv_url(url) and resolved_ccv_post is not None and getattr(resolved_ccv_post, "post_type", ""))
+                    else (
+                        "animes"
+                        if is_animeyt_url(url) or is_animeflv_url(url) or "/anime" in url_l
+                        else ("tvshows" if "/series/" in url_l or "/ver-serie" in url_l or "/serie/" in url_l else "movies")
+                    )
                 )
             )
             ficha_post = SimpleNamespace(
@@ -2236,6 +2432,7 @@ def register_user_handlers(
         src_lbl = {
             "all": "Todo (Cine, Series, Anime y Donghuas)",
             "compucalitv": "CompucaliTV",
+            "mega_mkv": "Mega-MKV",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
             "donghuas": "Donghuas (3 webs)",
@@ -2267,13 +2464,13 @@ def register_user_handlers(
             return
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV y Donghuas...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y Donghuas...**",
         )
         items = await search_unified(clean_q, source="all", limit=30)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV ni Donghuas.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV ni Donghuas.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -2307,7 +2504,7 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + AnimeFLV + Donghuas)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + Mega-MKV + AnimeYT + AnimeFLV + Donghuas)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
@@ -2641,14 +2838,107 @@ def register_user_handlers(
         awaiting_apk_search_users.discard(message.from_user.id)
         await _run_apk_search(message, parts[1].strip())
 
+    async def _run_youtube_search(
+        message: Message,
+        query_text: str,
+        *,
+        exclude_shorts: bool = True,
+    ) -> None:
+        assert message.from_user is not None
+        if search_youtube is None:
+            await safe_reply_text(message, "⚠️ El módulo de búsqueda de YouTube no está disponible.")
+            return
+        clean_q = " ".join(query_text.split()).strip()
+        if len(clean_q) < 2:
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en YouTube.")
+            return
+        wait = await safe_reply_text(
+            message,
+            f"▶️ **Buscando `{safe_code(clean_q, 48)}` en YouTube...**",
+        )
+        results = await search_youtube(
+            clean_q,
+            exclude_shorts=exclude_shorts,
+            limit=24,
+            bin_dir=config.bin_dir,
+        )
+        if not results:
+            await safe_edit_text(
+                wait,
+                f"❌ No encontré videos de YouTube para `{safe_code(clean_q, 48)}`.\n"
+                "Prueba con otra palabra clave o activa Shorts si buscabas un clip corto.",
+            )
+            return
+        if len(pending_youtube_searches) > 80:
+            for old_k in list(pending_youtube_searches.keys())[:20]:
+                pending_youtube_searches.pop(old_k, None)
+        search_id = secrets.token_hex(4)
+        pending_youtube_searches[search_id] = {
+            "user_id": message.from_user.id,
+            "user_label": _user_label(message),
+            "chat_id": message.chat.id,
+            "query": clean_q,
+            "results": results,
+            "exclude_shorts": exclude_shorts,
+            "page": 0,
+        }
+        summary_txt = format_youtube_search_summary(
+            clean_q,
+            results,
+            page=0,
+            per_page=6,
+            exclude_shorts=exclude_shorts,
+        )
+        kb = build_youtube_search_keyboard(
+            search_id,
+            results,
+            page=0,
+            per_page=6,
+            exclude_shorts=exclude_shorts,
+        )
+        lead_thumb = str(getattr(results[0], "thumbnail_url", "") or "").strip()
+        if lead_thumb and hasattr(message, "reply_photo"):
+            await safe_send_photo_card(message, lead_thumb, summary_txt, reply_markup=kb)
+            with contextlib.suppress(Exception):
+                await wait.delete()
+        else:
+            await safe_edit_text(
+                wait,
+                summary_txt,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+
+    @app.on_message(filters.command(["youtube", "yt"]))
+    async def cmd_youtube(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            awaiting_youtube_search_users.add(message.from_user.id)
+            awaiting_search_users.discard(message.from_user.id)
+            awaiting_anime_search_users.discard(message.from_user.id)
+            awaiting_apk_search_users.discard(message.from_user.id)
+            await safe_reply_text(
+                message,
+                "▶️ **Buscador de YouTube**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora lo que quieres buscar en YouTube (videos normales; Shorts ocultos por defecto).\n"
+                "También puedes usar `/youtube consulta` o escribir `@bot consulta` en cualquier chat (`/cancel` para salir).",
+            )
+            return
+        awaiting_youtube_search_users.discard(message.from_user.id)
+        await _run_youtube_search(message, parts[1].strip())
+
     @app.on_message(
         filters.text
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
-                "apk", "apks", "pcgames", "libros", "libro", "estrenos", "novedades", "ranking", "top",
-                "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
+                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "estrenos", "novedades",
+                "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
                 "seturl", "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
@@ -2676,6 +2966,7 @@ def register_user_handlers(
             awaiting_search_users.discard(message.from_user.id)
             awaiting_anime_search_users.discard(message.from_user.id)
             awaiting_apk_search_users.discard(message.from_user.id)
+            awaiting_youtube_search_users.discard(message.from_user.id)
             awaiting_series_selection.pop(message.from_user.id, None)
             magnet = m_mag.group(0)
             opts = await _load_user_opts(message.from_user.id)
@@ -2756,6 +3047,10 @@ def register_user_handlers(
                     )
                 return
 
+            if uid in awaiting_youtube_search_users:
+                awaiting_youtube_search_users.discard(uid)
+                await _run_youtube_search(message, text)
+                return
             if uid in awaiting_apk_search_users:
                 awaiting_apk_search_users.discard(uid)
                 await _run_apk_search(message, text)
@@ -2780,6 +3075,7 @@ def register_user_handlers(
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
         awaiting_apk_search_users.discard(message.from_user.id)
+        awaiting_youtube_search_users.discard(message.from_user.id)
         awaiting_series_selection.pop(message.from_user.id, None)
         url = m_url.group(0)
         opts = await _load_user_opts(message.from_user.id)
@@ -3582,12 +3878,16 @@ def register_user_handlers(
             )
             is_live = bool(ctx_obj["is_live"]) and not is_non_video
             akind: ActionKind = (
-                "leech"
-                if (is_non_video or action_str == "save")
+                "audio_mp3"
+                if action_str == "mp3"
                 else (
-                    ("record_live_compress" if action_str == "comp" else "record_live_raw")
-                    if is_live
-                    else ("compress" if action_str == "comp" else "leech")
+                    "leech"
+                    if (is_non_video or action_str == "save")
+                    else (
+                        ("record_live_compress" if action_str == "comp" else "record_live_raw")
+                        if is_live
+                        else ("compress" if action_str == "comp" else "leech")
+                    )
                 )
             )
             raw_name = str(ctx_obj.get("filename") or ctx_obj.get("title") or ("archivo" if is_non_video else "video"))
@@ -3600,18 +3900,22 @@ def register_user_handlers(
                 base_opts.to_dict(),
                 watermark_text=base_opts.watermark_text,
                 watermark_pos=base_opts.watermark_pos,
-                send_as_document=True if is_non_video else base_opts.send_as_document,
+                send_as_document=True if (is_non_video or action_str == "mp3") else base_opts.send_as_document,
             )
             selected_alang = "" if is_non_video else str(ctx_obj.get("audio_lang") or "")
             if selected_alang:
                 job_opts.preferred_audio_lang = selected_alang
             direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
             safe_ext = Path(safe_title).suffix.lower()
-            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "animeyt", "animeflv"}
             preserve_name = is_non_video or is_curated_site
             if is_non_video:
                 max_h = None
                 job_filename = safe_title[:120]
+            elif action_str == "mp3":
+                max_h = None
+                base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
+                job_filename = f"{(base_stem or safe_title)[:64]}.mp3"
             elif action_str == "raw" and ctx_obj.get("is_direct_file") and safe_ext in direct_vid_exts:
                 job_filename = safe_title[:120]
                 preserve_name = True
@@ -3674,11 +3978,12 @@ def register_user_handlers(
                 strict_resolution=strict_resolution,
             )
             pos = await queue_mgr.enqueue(job)
+            mp3_tag = " · 🎵 MP3" if action_str == "mp3" else doc_tag
             await safe_edit_text(
                 status_target,
                 f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag}){srv_tag}{dest_tag}"
                 if max_h
-                else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}{srv_tag}{dest_tag}",
+                else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{mp3_tag}{audio_tag}{srv_tag}{dest_tag}",
             )
             await q_obj.answer("Enlace añadido a la cola.")
 
@@ -3686,8 +3991,13 @@ def register_user_handlers(
         ccv_post_ctx = ctx.get("ccv_post")
         base_cands = list(ctx.get("server_candidates") or [])
         if action in {"comp", "raw", "save"} and (ccv_post_ctx is not None or base_cands):
-            if ccv_post_ctx is not None and list_compucalitv_server_candidates is not None:
-                step2_cands = list_compucalitv_server_candidates(ccv_post_ctx, max_height=max_h)
+            if ccv_post_ctx is not None:
+                if (ctx.get("extractor_key") == "mega_mkv" or is_mega_mkv_url(str(ctx.get("page_url") or ""))) and list_mega_mkv_server_candidates is not None:
+                    step2_cands = list_mega_mkv_server_candidates(ccv_post_ctx, max_height=max_h)
+                elif list_compucalitv_server_candidates is not None:
+                    step2_cands = list_compucalitv_server_candidates(ccv_post_ctx, max_height=max_h)
+                else:
+                    step2_cands = list(base_cands)
             else:
                 step2_cands = list(base_cands)
             if step2_cands:
@@ -3813,7 +4123,7 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "animeyt", "animeflv"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
             eff_h = None
@@ -4872,10 +5182,40 @@ def register_user_handlers(
         if action == "noop":
             await query.answer()
             return
+        cur_site = str(ctx.get("site") or "compucalitv")
+        if prefix == "est" and action == "src" and len(parts) > 3:
+            new_site = "mega_mkv" if parts[3] == "mega_mkv" else "compucalitv"
+            ctx["site"] = new_site
+            cur_route = str(ctx.get("route_type") or "estrenos")
+            if cur_route == "ranking" and new_site == "mega_mkv":
+                cur_route = "estrenos"
+                ctx["route_type"] = cur_route
+            site_lbl = "Mega-MKV" if new_site == "mega_mkv" else "CompucaliTV"
+            await query.answer(f"Cargando {site_lbl}...")
+            cat_arg = cur_route if cur_route in {"movies", "tvshows", "animes"} else "all"
+            if new_site == "mega_mkv":
+                items = await fetch_mega_mkv_estrenos(category=cat_arg, page=1) if fetch_mega_mkv_estrenos else []
+            else:
+                items = await fetch_compucalitv_estrenos(category=cat_arg, page=1) if fetch_compucalitv_estrenos else []
+            ctx["items"] = items
+            ctx["page"] = 0
+            kb = build_compucali_catalog_keyboard(
+                cat_id,
+                items,
+                cur_route,
+                page=0,
+                ranking_period=str(ctx.get("period") or "week"),
+                active_site=new_site,
+            )
+            await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
+            return
         if prefix == "est" and action == "cat" and len(parts) > 3:
             cat = parts[3]
             await query.answer(f"Cargando {cat}...")
-            items = await fetch_compucalitv_estrenos(category=cat, page=1) if fetch_compucalitv_estrenos else []
+            if cur_site == "mega_mkv":
+                items = await fetch_mega_mkv_estrenos(category=cat, page=1) if fetch_mega_mkv_estrenos else []
+            else:
+                items = await fetch_compucalitv_estrenos(category=cat, page=1) if fetch_compucalitv_estrenos else []
             ctx["route_type"] = cat
             ctx["items"] = items
             ctx["page"] = 0
@@ -4885,6 +5225,7 @@ def register_user_handlers(
                 cat,
                 page=0,
                 ranking_period=str(ctx.get("period") or "week"),
+                active_site=cur_site,
             )
             await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
             return
@@ -4892,6 +5233,7 @@ def register_user_handlers(
             period = parts[3]
             await query.answer(f"Cargando ranking ({period})...")
             items = await fetch_compucalitv_ranking(period=period) if fetch_compucalitv_ranking else []
+            ctx["site"] = "compucalitv"
             ctx["route_type"] = "ranking"
             ctx["period"] = period
             ctx["items"] = items
@@ -4902,6 +5244,7 @@ def register_user_handlers(
                 "ranking",
                 page=0,
                 ranking_period=period,
+                active_site="compucalitv",
             )
             await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
             return
@@ -4915,6 +5258,7 @@ def register_user_handlers(
                 str(ctx.get("route_type") or "estrenos"),
                 page=page,
                 ranking_period=str(ctx.get("period") or "week"),
+                active_site=cur_site,
             )
             await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
             await query.answer()
@@ -4943,7 +5287,7 @@ def register_user_handlers(
                     "year": getattr(chosen, "year", ""),
                     "rating": getattr(chosen, "rating", ""),
                     "genres": list(getattr(chosen, "genres", None) or []),
-                    "source_site": "compucalitv",
+                    "source_site": cur_site,
                 },
             )
             return
@@ -4961,3 +5305,217 @@ def register_user_handlers(
             await query.answer("No autorizado.", show_alert=True)
             return
         await _handle_catalog_callback(query)
+
+    @app.on_callback_query(filters.regex(r"^ytb:"))
+    async def cb_youtube_search(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, search_id = parts[1], parts[2]
+        ctx = pending_youtube_searches.get(search_id)
+        if not ctx:
+            await query.answer("Búsqueda expirada. Usa /youtube de nuevo.", show_alert=True)
+            return
+        if action == "noop":
+            await query.answer()
+            return
+        if action == "cancel":
+            pending_youtube_searches.pop(search_id, None)
+            await safe_edit_panel(query.message, "❌ Búsqueda de YouTube cerrada.")
+            await query.answer()
+            return
+
+        results = list(ctx.get("results") or [])
+        exclude_shorts = bool(ctx.get("exclude_shorts", True))
+        if action == "shorts":
+            if search_youtube is None:
+                await query.answer("Búsqueda no disponible.", show_alert=True)
+                return
+            exclude_shorts = not exclude_shorts
+            ctx["exclude_shorts"] = exclude_shorts
+            ctx["page"] = 0
+            new_res = await search_youtube(
+                str(ctx.get("query") or ""),
+                exclude_shorts=exclude_shorts,
+                limit=24,
+                bin_dir=config.bin_dir,
+            )
+            if new_res:
+                results = new_res
+                ctx["results"] = new_res
+            lead_idx = 0
+            lead_thumb = (
+                str(getattr(results[lead_idx], "thumbnail_url", "") or "").strip()
+                if results
+                else ""
+            )
+            await safe_edit_panel(
+                query.message,
+                format_youtube_search_summary(
+                    str(ctx.get("query") or ""),
+                    results,
+                    page=0,
+                    per_page=6,
+                    exclude_shorts=exclude_shorts,
+                ),
+                reply_markup=build_youtube_search_keyboard(
+                    search_id,
+                    results,
+                    page=0,
+                    per_page=6,
+                    exclude_shorts=exclude_shorts,
+                ),
+                photo_url=lead_thumb or None,
+            )
+            await query.answer("Shorts ocultos" if exclude_shorts else "Shorts incluidos")
+            return
+
+        if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            page = int(parts[3])
+            ctx["page"] = page
+            total_pages = max(1, (len(results) + 5) // 6)
+            safe_pg = max(0, min(page, total_pages - 1))
+            lead_idx = safe_pg * 6
+            lead_thumb = (
+                str(getattr(results[lead_idx], "thumbnail_url", "") or "").strip()
+                if 0 <= lead_idx < len(results)
+                else ""
+            )
+            await safe_edit_panel(
+                query.message,
+                format_youtube_search_summary(
+                    str(ctx.get("query") or ""),
+                    results,
+                    page=safe_pg,
+                    per_page=6,
+                    exclude_shorts=exclude_shorts,
+                ),
+                reply_markup=build_youtube_search_keyboard(
+                    search_id,
+                    results,
+                    page=safe_pg,
+                    per_page=6,
+                    exclude_shorts=exclude_shorts,
+                ),
+                photo_url=lead_thumb or None,
+            )
+            await query.answer()
+            return
+
+        if action == "pick" and len(parts) > 3 and parts[3].isdigit():
+            idx = int(parts[3])
+            if idx < 0 or idx >= len(results):
+                await query.answer("Video no encontrado.", show_alert=True)
+                return
+            chosen = results[idx]
+            pending_youtube_searches.pop(search_id, None)
+            await query.answer(f"Analizando {str(getattr(chosen, 'title', ''))[:32]}...")
+            opts = await _load_user_opts(ctx["user_id"])
+            await _analyze_and_present_url(
+                query.message,
+                chosen.url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                opts,
+                wait_msg=query.message,
+                hint_meta={
+                    "poster_url": str(getattr(chosen, "thumbnail_url", "") or ""),
+                    "source_site": "youtube",
+                },
+            )
+            return
+
+    async def on_youtube_inline_query(client_obj: Client, inline_query: InlineQuery) -> None:
+        if not await _authorized(inline_query):
+            await inline_query.answer(
+                [],
+                cache_time=5,
+                is_personal=True,
+                switch_pm_text="🔒 Bot privado · Abrir bot",
+                switch_pm_parameter="auth",
+            )
+            return
+        _ht_mod = sys.modules.get("hydrogram.types")
+        article_cls = InlineQueryResultArticle or getattr(_ht_mod, "InlineQueryResultArticle", None)
+        text_content_cls = InputTextMessageContent or getattr(_ht_mod, "InputTextMessageContent", None)
+        if search_youtube is None or article_cls is None or text_content_cls is None:
+            await inline_query.answer([], cache_time=5, is_personal=True)
+            return
+
+        raw_q = " ".join(str(getattr(inline_query, "query", "") or "").split()).strip()
+        if len(raw_q) < 2:
+            await inline_query.answer(
+                [],
+                cache_time=5,
+                is_personal=True,
+                switch_pm_text="🔎 Escribe para buscar videos en YouTube",
+                switch_pm_parameter="yt_help",
+            )
+            return
+
+        raw_off = str(getattr(inline_query, "offset", "") or "").strip()
+        offset = int(raw_off) if raw_off.isdigit() else 0
+        per_page = 6
+        results = await search_youtube(
+            raw_q,
+            exclude_shorts=True,
+            limit=24,
+            bin_dir=config.bin_dir,
+        )
+        page_items = results[offset : offset + per_page]
+        next_offset = str(offset + per_page) if (offset + per_page) < len(results) else ""
+        bot_uname = await _resolve_bot_username(client_obj)
+
+        articles: list[Any] = []
+        for idx, item in enumerate(page_items, start=offset):
+            meta_bits = [f"⏱️ {item.duration_text or 'N/D'}"]
+            if item.channel:
+                meta_bits.append(f"👤 {item.channel}")
+            if item.views_text:
+                meta_bits.append(f"👁️ {item.views_text}")
+            desc = " · ".join(meta_bits)[:220]
+            msg_txt = (
+                f"▶️ {item.title}\n"
+                f"⏱️ {item.duration_text or 'N/D'}"
+                + (f" · 👤 {item.channel}" if item.channel else "")
+                + f"\n{item.url}"
+            )
+            kb_markup = (
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "🎬 Elegir calidad / MP3 en el bot",
+                                url=f"https://t.me/{bot_uname}?start=yt_{item.video_id}",
+                            )
+                        ]
+                    ]
+                )
+                if bot_uname
+                else None
+            )
+            articles.append(
+                article_cls(
+                    id=f"yt_{idx}_{item.video_id}",
+                    title=item.title[:128],
+                    description=desc,
+                    thumb_url=item.thumbnail_url or None,
+                    input_message_content=text_content_cls(msg_txt),
+                    reply_markup=kb_markup,
+                )
+            )
+
+        await inline_query.answer(
+            articles,
+            cache_time=60,
+            is_personal=True,
+            next_offset=next_offset,
+        )
+
+    if callable(getattr(app, "on_inline_query", None)):
+        app.on_inline_query()(on_youtube_inline_query)
+

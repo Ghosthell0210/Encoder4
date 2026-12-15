@@ -11,6 +11,7 @@ from core.animeflv import AnimeFLVSearchResult, search_animeflv
 from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.donghua_search import DonghuaSearchResult, search_donghuas
+from core.mega_mkv import MegaMkvSearchResult, search_mega_mkv
 
 logger = logging.getLogger("hydrocompress.unified_search")
 
@@ -18,6 +19,7 @@ DONGHUA_SITES: frozenset[str] = frozenset({"seriesdonghua", "donghualife", "xian
 
 _SITE_BADGES: dict[str, str] = {
     "compucalitv": "🎬",
+    "mega_mkv": "🎞️",
     "animeyt": "🌸",
     "animeflv": "🍥",
     "seriesdonghua": "🐉",
@@ -27,6 +29,7 @@ _SITE_BADGES: dict[str, str] = {
 
 _SITE_LABELS: dict[str, str] = {
     "compucalitv": "CompucaliTV",
+    "mega_mkv": "Mega-MKV",
     "animeyt": "AnimeYT",
     "animeflv": "AnimeFLV",
     "seriesdonghua": "SeriesDonghua",
@@ -89,6 +92,8 @@ def _relevance_score(query: str, title: str, source_site: str) -> int:
             score += 20
     if source_site == "compucalitv":
         score += 1
+    elif source_site == "mega_mkv" and ("latino" in t or "dual" in t):
+        score += 1
     return score
 
 
@@ -104,12 +109,14 @@ async def search_unified(
         return []
 
     want_ccv = source in {"all", "compucalitv"}
+    want_mmkv = source in {"all", "mega_mkv"}
     want_ayt = source in {"all", "animeyt"}
     want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
     dgh_site = source if source in DONGHUA_SITES else "all"
 
     ccv_task = search_compucalitv(clean_q, limit=18) if want_ccv else asyncio.sleep(0, result=[])
+    mmkv_task = search_mega_mkv(clean_q, limit=18) if want_mmkv else asyncio.sleep(0, result=[])
     ayt_task = search_animeyt(clean_q, limit=18) if want_ayt else asyncio.sleep(0, result=[])
     afv_task = search_animeflv(clean_q, limit=18) if want_afv else asyncio.sleep(0, result=[])
     dgh_task = (
@@ -118,8 +125,9 @@ async def search_unified(
         else asyncio.sleep(0, result=[])
     )
 
-    ccv_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
+    ccv_res, mmkv_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
         ccv_task,
+        mmkv_task,
         ayt_task,
         afv_task,
         dgh_task,
@@ -147,6 +155,28 @@ async def search_unified(
             )
     elif isinstance(ccv_res, Exception):
         logger.debug("Error buscando en CompucaliTV (%s): %s", clean_q, ccv_res)
+
+    mmkv_items: list[UnifiedSearchItem] = []
+    if isinstance(mmkv_res, list):
+        for r in mmkv_res:
+            if not isinstance(r, MegaMkvSearchResult):
+                continue
+            mmkv_items.append(
+                UnifiedSearchItem(
+                    source_site="mega_mkv",
+                    item_id=f"mm_{r.post_id}",
+                    title=r.title,
+                    url=r.url,
+                    post_type=r.post_type or "movies",
+                    year=r.year,
+                    rating=r.rating,
+                    runtime_min=r.runtime_min,
+                    overview=r.overview,
+                    poster_url=r.poster_url,
+                )
+            )
+    elif isinstance(mmkv_res, Exception):
+        logger.debug("Error buscando en Mega-MKV (%s): %s", clean_q, mmkv_res)
 
     ayt_items: list[UnifiedSearchItem] = []
     if isinstance(ayt_res, list):
@@ -217,6 +247,7 @@ async def search_unified(
     # Intercalar por relevancia y diversidad de fuente para que todos los catálogos brillen arriba
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
+        mmkv_items,
         ayt_items,
         afv_items,
         dgh_buckets["seriesdonghua"],

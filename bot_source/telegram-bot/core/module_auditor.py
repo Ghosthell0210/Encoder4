@@ -141,7 +141,7 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
         "  'core.host_extractors', 'core.torrent_downloader', 'core.web_sniffer',\n"
-        "  'core.unified_search', 'core.animeflv', 'core.gamezfull', 'core.dodi_repacks', 'core.books_search', 'sites.registry', 'sites.compucalitv', 'sites.animeyt', 'sites.animeflv', 'sites.gamezfull_site', 'sites.dodi_site',\n"
+        "  'core.unified_search', 'core.animeflv', 'core.mega_mkv', 'core.gamezfull', 'core.dodi_repacks', 'core.books_search', 'sites.registry', 'sites.compucalitv', 'sites.mega_mkv', 'sites.animeyt', 'sites.animeflv', 'sites.gamezfull_site', 'sites.dodi_site',\n"
         "  'core.incident_reporter', 'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"
         "  'core.ui_helpers', 'core.user_session', 'core.module_auditor',\n"
         "  'core.self_healer', 'handlers.pcgames_handlers', 'handlers.books_handlers', 'handlers.user_handlers', 'handlers.admin_handlers',\n"

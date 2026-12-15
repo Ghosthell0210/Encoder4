@@ -23,6 +23,11 @@ from core.animeyt import (
     is_animeyt_url,
 )
 from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
+from core.mega_mkv import (
+    extract_mega_mkv_series_catalog,
+    is_mega_mkv_series_url,
+    is_mega_mkv_url,
+)
 from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
@@ -53,6 +58,7 @@ def is_series_watch_url(url: str) -> bool:
         is_animeyt_url(clean)
         or is_animeflv_url(clean)
         or is_compucalitv_series_url(clean)
+        or is_mega_mkv_series_url(clean)
         or is_likely_series_url(clean)
     )
 
@@ -187,6 +193,12 @@ class LiveChannelMonitor:
                 overview = getattr(afv_post, "overview", "") or ""
                 cat = build_animeflv_series_catalog(afv_post)
                 return cat, poster_url, overview
+        if is_mega_mkv_url(url):
+            mmkv_cat = await extract_mega_mkv_series_catalog(url)
+            if mmkv_cat is not None:
+                poster_url = getattr(mmkv_cat, "poster_url", "") or ""
+                overview = getattr(mmkv_cat, "overview", "") or ""
+            return mmkv_cat, poster_url, overview
         cat = await extract_series_catalog(url, bin_dir=self.config.bin_dir)
         if cat is not None:
             poster_url = poster_url or getattr(cat, "poster_url", "") or ""
@@ -289,7 +301,11 @@ class LiveChannelMonitor:
                     else (
                         "animeflv"
                         if is_animeflv_url(ch.channel_url)
-                        else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
+                        else (
+                            "compucalitv"
+                            if is_compucalitv_url(ch.channel_url)
+                            else ("mega_mkv" if is_mega_mkv_url(ch.channel_url) else "series")
+                        )
                     )
                 ),
             }

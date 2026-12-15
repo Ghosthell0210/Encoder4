@@ -511,6 +511,11 @@ def build_url_quality_keyboard(
             InlineKeyboardButton("📥 Mejor → Leech", callback_data=f"urlq:raw:{job_id}:0"),
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton("🎵 Audio MP3", callback_data=f"urlq:mp3:{job_id}:0"),
+        ]
+    )
     parts_lbl = format_parts_mode_label(split_parts_mb)
     rows.append(
         [
@@ -1309,6 +1314,7 @@ def build_unified_search_keyboard(
             InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
         ],
         [
+            InlineKeyboardButton(_src_lbl("mega_mkv", "Mega-MKV"), callback_data=f"uni:flt:{search_id}:mega_mkv"),
             InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
             InlineKeyboardButton(
                 f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
@@ -1570,6 +1576,25 @@ async def safe_edit_panel(
 ) -> None:
     """Edita un panel interactivo manejando tanto mensajes con foto (edit_caption) como de texto (edit_text)."""
     has_photo = bool(getattr(query_message, "photo", None) or getattr(query_message, "caption", None))
+    if has_photo and photo_url and hasattr(query_message, "edit_media"):
+        try:
+            from hydrogram.types import InputMediaPhoto
+
+            await query_message.edit_media(
+                InputMediaPhoto(media=photo_url, caption=(caption_or_text or "")[:1020]),
+                reply_markup=reply_markup,
+            )
+            return
+        except MessageNotModified:
+            return
+        except Exception as exc:
+            import logging as _logging
+
+            _logging.getLogger("hydrocompress.ui_helpers").warning(
+                "No se pudo actualizar miniatura con edit_media; usando edit_caption: %s",
+                exc,
+            )
+
     if has_photo and hasattr(query_message, "edit_caption"):
         cap = (caption_or_text or "")[:1020]
         try:
@@ -1610,6 +1635,7 @@ def build_compucali_catalog_keyboard(
     page: int = 0,
     per_page: int = 6,
     ranking_period: str = "week",
+    active_site: str = "compucalitv",
 ) -> InlineKeyboardMarkup:
     """Teclado interactivo para /estrenos y /ranking."""
     total = len(items)
@@ -1621,14 +1647,21 @@ def build_compucali_catalog_keyboard(
     def _btn_lbl(r: str, lbl: str) -> str:
         return f"✅ {lbl}" if route_type == r else lbl
 
+    def _site_lbl(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_site == code else lbl
+
     rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_site_lbl("compucalitv", "🎬 CompucaliTV"), callback_data=f"est:src:{catalog_id}:compucalitv"),
+            InlineKeyboardButton(_site_lbl("mega_mkv", "🎞️ Mega-MKV"), callback_data=f"est:src:{catalog_id}:mega_mkv"),
+        ],
         [
             InlineKeyboardButton(_btn_lbl("movies", "Películas"), callback_data=f"est:cat:{catalog_id}:movies"),
             InlineKeyboardButton(_btn_lbl("tvshows", "Series"), callback_data=f"est:cat:{catalog_id}:tvshows"),
             InlineKeyboardButton(_btn_lbl("animes", "Animes"), callback_data=f"est:cat:{catalog_id}:animes"),
-        ]
+        ],
     ]
-    if route_type == "ranking":
+    if route_type == "ranking" and active_site != "mega_mkv":
         def _per_lbl(p: str, lbl: str) -> str:
             return f"✅ {lbl}" if ranking_period == p else lbl
         rows.append(
@@ -1638,7 +1671,7 @@ def build_compucali_catalog_keyboard(
                 InlineKeyboardButton(_per_lbl("month", "Mes"), callback_data=f"rnk:per:{catalog_id}:month"),
             ]
         )
-    else:
+    elif active_site != "mega_mkv":
         rows.append(
             [
                 InlineKeyboardButton(_btn_lbl("ranking", "🏆 Ranking Top"), callback_data=f"rnk:per:{catalog_id}:{ranking_period}"),
@@ -1893,6 +1926,96 @@ def build_apk_versions_keyboard(
         [
             InlineKeyboardButton("🔙 Ficha", callback_data=f"apk:vficha:{ctx_id}"),
             InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:close:{ctx_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def format_youtube_search_summary(
+    query_text: str,
+    results: list[Any],
+    *,
+    page: int = 0,
+    per_page: int = 6,
+    exclude_shorts: bool = True,
+) -> str:
+    """Formatea la lista paginada (6 por página) de resultados de YouTube con duración y canal."""
+    total = len(results)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * per_page
+    page_items = results[start : start + per_page]
+    shorts_lbl = "Ocultos (predeterminado)" if exclude_shorts else "Incluidos"
+    lines = [
+        "▶️ **Buscador de YouTube**",
+        f"`{DIVIDER}`",
+        f"├ **Consulta:** `{safe_code(query_text, 48)}`",
+        f"├ **Shorts:** `{shorts_lbl}` · **Resultados:** `{total}`",
+        "└ **Elige un video para seleccionar calidad o Audio MP3:**",
+    ]
+    if not page_items:
+        lines.append("⚠️ No hay videos disponibles en esta página.")
+    for idx, item in enumerate(page_items, start=start + 1):
+        title = safe_code_words(getattr(item, "title", "Video") or "Video", 56, fallback="Video")
+        dur = safe_code(getattr(item, "duration_text", "") or "N/D", 16, fallback="N/D")
+        ch = safe_code(getattr(item, "channel", "") or "", 28, fallback="")
+        views = safe_code(getattr(item, "views_text", "") or "", 20, fallback="")
+        meta_bits = [f"⏱️ {dur}"]
+        if ch:
+            meta_bits.append(f"👤 {ch}")
+        if views:
+            meta_bits.append(f"👁️ {views}")
+        lines.append(f"`{idx}.` `{title}`\n    └ `{' · '.join(meta_bits)}`")
+    txt = "\n".join(lines)
+    if len(txt) > 1015:
+        txt = txt[:1012].rstrip() + "..."
+    return txt
+
+
+def build_youtube_search_keyboard(
+    search_id: str,
+    results: list[Any],
+    *,
+    page: int = 0,
+    per_page: int = 6,
+    exclude_shorts: bool = True,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo de 6 resultados por página para /youtube."""
+    total = len(results)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = results[start : start + per_page]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for offset, item in enumerate(slice_items):
+        abs_idx = start + offset
+        dur = str(getattr(item, "duration_text", "") or "N/D").strip()
+        title = str(getattr(item, "title", "Video") or "Video").strip()
+        btn_lbl = f"{abs_idx + 1}. [{dur}] {title}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    btn_lbl[:54],
+                    callback_data=f"ytb:pick:{search_id}:{abs_idx}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ytb:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ytb:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ytb:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    shorts_btn_lbl = "🩳 Shorts: Ocultos" if exclude_shorts else "🩳 Shorts: Incluidos"
+    rows.append(
+        [
+            InlineKeyboardButton(shorts_btn_lbl, callback_data=f"ytb:shorts:{search_id}"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"ytb:cancel:{search_id}"),
         ]
     )
     return InlineKeyboardMarkup(rows)

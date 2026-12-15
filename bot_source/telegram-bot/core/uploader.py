@@ -79,6 +79,30 @@ except ImportError:
         return host_urls
 
 try:
+    from core.mega_mkv import (
+        MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS,
+        fetch_mega_mkv_page_passwords,
+        fetch_mega_mkv_post,
+        is_mega_mkv_url,
+        list_mega_mkv_server_candidates,
+        rank_mega_mkv_sources,
+        sort_mega_mkv_hosts_by_health,
+    )
+except ImportError:
+    MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS = ("Www.Mega-Mkv.com", "www.mega-mkv.com", "mega-mkv.com")  # type: ignore
+    async def fetch_mega_mkv_page_passwords(url: str) -> list[str]:  # type: ignore
+        return []
+    fetch_mega_mkv_post = None  # type: ignore
+    def is_mega_mkv_url(url: str) -> bool:  # type: ignore
+        return False
+    def list_mega_mkv_server_candidates(*args: Any, **kwargs: Any) -> list[Any]:  # type: ignore
+        return []
+    def rank_mega_mkv_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
+        return [], [], []
+    def sort_mega_mkv_hosts_by_health(host_urls: list[str], *args: Any, **kwargs: Any) -> list[str]:  # type: ignore
+        return host_urls
+
+try:
     from core.animeyt import (
         fetch_animeyt_post,
         is_animeyt_url,
@@ -1050,6 +1074,14 @@ def _probe_from_ytdlp_json(
             qualities[i].estimated_bytes = int(qualities[i - 1].estimated_bytes * 0.72)
 
     audio_tracks = _extract_audio_tracks_from_formats(formats)
+    thumb_url = str(data.get("thumbnail") or "").strip()
+    if not thumb_url:
+        thumbs = data.get("thumbnails")
+        if isinstance(thumbs, list):
+            for cand in reversed(thumbs):
+                if isinstance(cand, dict) and str(cand.get("url") or "").startswith(("http://", "https://")):
+                    thumb_url = str(cand["url"]).strip()
+                    break
 
     return UrlProbeResult(
         url=url,
@@ -1063,6 +1095,7 @@ def _probe_from_ytdlp_json(
         headers=dict(headers or {}),
         cookies=list(cookies or []),
         rescued_by_playwright=rescued_by_playwright,
+        poster_url=thumb_url,
     )
 
 
@@ -1982,6 +2015,60 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
         except Exception as exc:
             logger.debug("Probe dedicado CompucaliTV falló (%s): %s", url[:60], exc)
 
+    if is_mega_mkv_url(url) and fetch_mega_mkv_post is not None:
+        try:
+            mmkv_post = await fetch_mega_mkv_post(url)
+            if mmkv_post is not None:
+                if (
+                    getattr(mmkv_post, "turnstile_only", False)
+                    or getattr(mmkv_post, "vip_only", False)
+                ) and not mmkv_post.downloads and not mmkv_post.episodes:
+                    raise ValueError(
+                        getattr(mmkv_post, "protected_notice", "")
+                        or "Mega-MKV protegido por Cloudflare Turnstile o VIP."
+                    )
+                by_height: dict[int, UrlQualityOption] = {}
+                untagged_size = 0
+                for dl in mmkv_post.downloads:
+                    if dl.height <= 0:
+                        if dl.size_bytes > 0 and (untagged_size == 0 or dl.size_bytes < untagged_size):
+                            untagged_size = dl.size_bytes
+                        continue
+                    prev = by_height.get(dl.height)
+                    if prev is None or (dl.size_bytes > 0 and (prev.estimated_bytes == 0 or dl.size_bytes < prev.estimated_bytes)):
+                        by_height[dl.height] = UrlQualityOption(
+                            format_id=dl.url,
+                            height=dl.height,
+                            label=f"{dl.height}p",
+                            estimated_bytes=dl.size_bytes,
+                        )
+                qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
+                has_mmkv_sources = bool(qualities or mmkv_post.downloads or mmkv_post.episodes)
+                return UrlProbeResult(
+                    url=mmkv_post.url,
+                    title=mmkv_post.title or "Mega-MKV",
+                    duration=float(mmkv_post.runtime_min * 60) if mmkv_post.runtime_min > 0 else 0.0,
+                    extractor_key="mega_mkv",
+                    media_id=str(mmkv_post.post_id),
+                    qualities=qualities,
+                    direct_size=untagged_size if not qualities else 0,
+                    rescued_by_playwright=has_mmkv_sources,
+                    poster_url=getattr(mmkv_post, "poster_url", "") or "",
+                    overview=getattr(mmkv_post, "overview", "") or "",
+                    year=getattr(mmkv_post, "year", "") or "",
+                    original_title=getattr(mmkv_post, "original_title", "") or "",
+                    rating=getattr(mmkv_post, "rating", "") or "",
+                    genres=list(getattr(mmkv_post, "genres", None) or []),
+                    languages=list(getattr(mmkv_post, "languages", None) or []),
+                    servers=list(getattr(mmkv_post, "servers", None) or []),
+                    server_candidates=list_mega_mkv_server_candidates(mmkv_post, sort_health=False),
+                    ccv_post=mmkv_post,
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado Mega-MKV falló (%s): %s", url[:60], exc)
+
     if is_animeyt_url(url):
         try:
             ayt_post = await fetch_animeyt_post(url)
@@ -2769,12 +2856,24 @@ async def _run_ytdlp_download(
     impersonate: bool = False,
     on_progress: DownloadProgressCb | None = None,
     audio_lang: str | None = None,
+    audio_only: bool = False,
 ) -> tuple[int, Path | None, str]:
     url = _validate_external_url(url)
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", audio_lang or "")
     h_filt = f"[height<={max_height}]" if max_height else ""
     base_filt = f"[format_id!^=?timeline][format_note!=?Timeline]{h_filt}"
-    if safe_lang:
+    if audio_only:
+        if safe_lang:
+            fmt_arg = (
+                f"ba[language^={safe_lang}]/ba/bestaudio/"
+                "best[format_id!^=?timeline][format_note!=?Timeline]"
+            )
+        else:
+            fmt_arg = (
+                "ba/bestaudio/"
+                "best[format_id!^=?timeline][format_note!=?Timeline]"
+            )
+    elif safe_lang:
         fmt_arg = (
             f"bv*{base_filt}+ba[language^={safe_lang}]/"
             f"bv*{base_filt}+ba/"
@@ -2796,9 +2895,12 @@ async def _run_ytdlp_download(
         cmd = [
             *_split_ytdlp_cmd(ytdlp),
             "-f", fmt_arg,
-            "-S", "res,fps,vcodec:vp9",
-            "--merge-output-format", "webm/mp4",
         ]
+        if not audio_only:
+            cmd.extend([
+                "-S", "res,fps,vcodec:vp9",
+                "--merge-output-format", "webm/mp4",
+            ])
         if use_fast_flags:
             cmd.extend(["--concurrent-fragments", "8"])
             if not is_segmented:
@@ -3406,6 +3508,7 @@ async def download_from_url(
     on_stage: Callable[[str], Awaitable[None]] | None = None,
     request_archive_password: Callable[[str, int, int, bool], Awaitable[str | None]] | None = None,
     resolution_report: dict[str, Any] | None = None,
+    audio_only: bool = False,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
     url = _validate_external_url(url)
@@ -3719,9 +3822,20 @@ async def download_from_url(
                 )
             raise gf_exc
 
-    if is_compucalitv_url(url):
-        ccv_post = await fetch_compucalitv_post(url)
+    if is_compucalitv_url(url) or (is_mega_mkv_url(url) and fetch_mega_mkv_post is not None):
+        is_mmkv_source = is_mega_mkv_url(url)
+        ccv_post = await (fetch_mega_mkv_post(url) if is_mmkv_source else fetch_compucalitv_post(url))
         if ccv_post is not None:
+            if (
+                is_mmkv_source
+                and (getattr(ccv_post, "turnstile_only", False) or getattr(ccv_post, "vip_only", False))
+                and not ccv_post.downloads
+                and not ccv_post.episodes
+            ):
+                raise RuntimeError(
+                    getattr(ccv_post, "protected_notice", "")
+                    or f"'{ccv_post.title}' requiere verificación Cloudflare Turnstile o cuenta VIP."
+                )
             if (
                 ccv_post.post_type in {"tvshows", "animes"}
                 and ccv_post.episodes
@@ -3734,11 +3848,19 @@ async def download_from_url(
                 )
             filename_hint = filename_hint or f"{ccv_post.title}.mp4"
             excluded_set = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
-            embeds, host_urls, magnet_urls = rank_compucalitv_sources(ccv_post, max_height=max_height)
+            embeds, host_urls, magnet_urls = (
+                rank_mega_mkv_sources(ccv_post, max_height=max_height)
+                if is_mmkv_source
+                else rank_compucalitv_sources(ccv_post, max_height=max_height)
+            )
             embeds = [u for u in embeds if u not in excluded_set]
             host_urls = [u for u in host_urls if u not in excluded_set]
             magnet_urls = [u for u in magnet_urls if u not in excluded_set]
-            host_urls = sort_compucalitv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
+            host_urls = (
+                sort_mega_mkv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
+                if is_mmkv_source
+                else sort_compucalitv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
+            )
 
             grouped_dls = group_compucalitv_host_sources(ccv_post.downloads)
             part_groups: dict[str, list[str]] = {}
@@ -4057,13 +4179,17 @@ async def download_from_url(
                     _cleanup_all()
                     return None, last_arc_err or "archivo comprimido sin video válido"
 
-                # Paso 3: Reunir contraseñas de ficha CompucaliTV, .txt de carpeta, página HTML y dominios habituales
+                # Paso 3: Reunir contraseñas de ficha (CompucaliTV/Mega-MKV), .txt de carpeta, HTML y dominios
                 nonlocal page_passwords_fetched
                 if not page_passwords_fetched and ccv_post.url and not getattr(ccv_post, "passwords", None):
                     page_passwords_fetched = True
                     await _emit_stage("Buscando contraseña en la ficha...")
                     with contextlib.suppress(Exception):
-                        scraped_pw = await fetch_compucalitv_page_passwords(ccv_post.url)
+                        scraped_pw = await (
+                            fetch_mega_mkv_page_passwords(ccv_post.url)
+                            if is_mmkv_source
+                            else fetch_compucalitv_page_passwords(ccv_post.url)
+                        )
                         if scraped_pw:
                             ccv_post.passwords = list(dict.fromkeys([*(ccv_post.passwords or []), *scraped_pw]))
 
@@ -4080,7 +4206,7 @@ async def download_from_url(
                     _push_pw(pw)
                 for pw in folder_passwords:
                     _push_pw(pw)
-                for pw in COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS:
+                for pw in (MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS if is_mmkv_source else COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS):
                     _push_pw(pw)
                 post_host = (urlparse(ccv_post.url or "").hostname or "").strip().lower()
                 if post_host:
@@ -4113,7 +4239,11 @@ async def download_from_url(
                     page_passwords_fetched = True
                     await _emit_stage("Revisando página por si hay contraseña...")
                     with contextlib.suppress(Exception):
-                        extra_scraped = await fetch_compucalitv_page_passwords(ccv_post.url)
+                        extra_scraped = await (
+                            fetch_mega_mkv_page_passwords(ccv_post.url)
+                            if is_mmkv_source
+                            else fetch_compucalitv_page_passwords(ccv_post.url)
+                        )
                         for pwd in extra_scraped:
                             if pwd in seen_cands:
                                 continue
@@ -4485,7 +4615,8 @@ async def download_from_url(
                 tail_ccv = f"sin fuentes disponibles en {max_height}p"
             else:
                 tail_ccv = "sin fuentes disponibles"
-            ccv_exc = RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
+            site_err_name = "Mega-MKV" if is_mmkv_source else "CompucaliTV"
+            ccv_exc = RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde {site_err_name} ({tail_ccv}).")
             ccv_exc.attempted_urls = sorted(attempted_urls)  # type: ignore[attr-defined]
             raise ccv_exc
 
@@ -5411,6 +5542,7 @@ async def download_from_url(
             impersonate=False,
             on_progress=on_progress,
             audio_lang=audio_lang,
+            audio_only=audio_only,
         )
         if rc == 0 and file_out is not None:
             return file_out
@@ -5430,6 +5562,7 @@ async def download_from_url(
                 impersonate=True,
                 on_progress=on_progress,
                 audio_lang=audio_lang,
+                audio_only=audio_only,
             )
             if rc_imp == 0 and file_imp is not None:
                 return file_imp
@@ -5474,6 +5607,7 @@ async def download_from_url(
                 impersonate=False,
                 on_progress=on_progress,
                 audio_lang=audio_lang,
+                audio_only=audio_only,
             )
             if rc_pw == 0 and file_pw is not None:
                 return file_pw
@@ -5491,6 +5625,7 @@ async def download_from_url(
                     impersonate=True,
                     on_progress=on_progress,
                     audio_lang=audio_lang,
+                    audio_only=audio_only,
                 )
                 if rc_pw2 == 0 and file_pw2 is not None:
                     return file_pw2

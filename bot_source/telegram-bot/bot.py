@@ -110,6 +110,7 @@ from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
 from sites.dodi_site import DodiRepacksHandler
 from sites.gamezfull_site import GamezfullHandler
+from sites.mega_mkv import MegaMkvHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
 from sites.xiansear import XiansearHandler
@@ -123,12 +124,13 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar en CompucaliTV, AnimeYT, AnimeFLV y Donghuas"),
+    BotCommand("buscar", "Buscar en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y Donghuas"),
+    BotCommand("youtube", "Buscar videos en YouTube (calidad o MP3)"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
     BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull y DODI)"),
     BotCommand("libros", "Buscar y descargar libros legales en español"),
-    BotCommand("estrenos", "Ver estrenos de películas, series y animes"),
+    BotCommand("estrenos", "Ver estrenos de CompucaliTV y Mega-MKV"),
     BotCommand("ranking", "Ver ranking y tendencias de CompucaliTV"),
     BotCommand("help", "Guía de uso y lista de comandos"),
     BotCommand("leech", "Modo Leech o /leech <url> (bajar sin comprimir)"),
@@ -437,6 +439,7 @@ async def main() -> None:
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
+    register_site_handler(MegaMkvHandler())
     register_site_handler(AnimeYTHandler())
     register_site_handler(AnimeFLVHandler())
     register_site_handler(GamezfullHandler())

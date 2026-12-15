@@ -1185,6 +1185,28 @@ async def extract_series_catalog(
         ayt_cat.overview = getattr(ayt_post, "overview", "") or ""
         return ayt_cat
 
+    from core.mega_mkv import (
+        clear_mega_mkv_cache,
+        extract_mega_mkv_series_catalog,
+        is_mega_mkv_url,
+    )
+
+    if is_mega_mkv_url(url):
+        if force_playwright:
+            clear_mega_mkv_cache()
+        try:
+            return await asyncio.wait_for(
+                extract_mega_mkv_series_catalog(url),
+                timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "extract_series_catalog agotó %.1fs en Mega-MKV (%s).",
+                _EXTRACT_CATALOG_TIMEOUT_SEC,
+                url[:60],
+            )
+            return None
+
     state: dict[str, Any] = {
         "disp_title": "",
         "series_url": url,

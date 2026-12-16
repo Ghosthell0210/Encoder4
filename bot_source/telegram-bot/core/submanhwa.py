@@ -8,8 +8,11 @@ from dataclasses import dataclass, field
 import html as html_lib
 import logging
 from pathlib import Path
+import os
 import random
 import re
+import shutil
+import subprocess
 import time
 from typing import Any
 import unicodedata
@@ -26,9 +29,12 @@ from core import net_guard
 from core.ffmpeg_bootstrap import (
     _register_local_site_packages,
     build_disk_safe_env,
+    ensure_patchright_full_chromium,
+    find_full_chromium_executable,
     find_missing_shared_libs,
     find_playwright_chromium_executable,
     has_curl_cffi,
+    is_patchright_available,
 )
 from core.web_sniffer import _validate_external_url, is_playwright_available
 
@@ -43,6 +49,8 @@ _UA = (
 )
 _ACTIVE_UA: str = _UA
 _CHROMIUM_UA_CACHED: str = ""
+_PATCHRIGHT_INIT_LOCK: asyncio.Lock | None = None
+_PATCHRIGHT_INIT_ATTEMPTED: bool = False
 
 _CF_CHALLENGE_MARKERS = (
     "just a moment...",
@@ -548,166 +556,295 @@ async def _try_click_cf_turnstile(page: Any) -> bool:
     return False
 
 
+def _has_browser_runtime() -> bool:
+    return bool(is_patchright_available() or is_playwright_available())
+
+
+async def _ensure_patchright_ready_once(base: Path) -> tuple[bool, Path | None]:
+    """Garantiza bajo un solo intento lazy que Patchright + Chromium completo estén disponibles."""
+    global _PATCHRIGHT_INIT_LOCK, _PATCHRIGHT_INIT_ATTEMPTED
+    bin_dir = base / "bin"
+    _register_local_site_packages(base)
+    has_pr = is_patchright_available(bin_dir)
+    full_exe = find_full_chromium_executable(bin_dir)
+    if has_pr and full_exe is not None:
+        return True, full_exe
+    if _PATCHRIGHT_INIT_ATTEMPTED:
+        return has_pr, full_exe
+    if _PATCHRIGHT_INIT_LOCK is None:
+        _PATCHRIGHT_INIT_LOCK = asyncio.Lock()
+    async with _PATCHRIGHT_INIT_LOCK:
+        if not _PATCHRIGHT_INIT_ATTEMPTED:
+            _PATCHRIGHT_INIT_ATTEMPTED = True
+            has_pr = is_patchright_available(bin_dir)
+            full_exe = find_full_chromium_executable(bin_dir)
+            if not (has_pr and full_exe is not None):
+                try:
+                    ok, msg = await asyncio.to_thread(ensure_patchright_full_chromium, bin_dir)
+                    logger.info("Bootstrap lazy Patchright: ok=%s | %s", ok, msg)
+                except Exception as exc:
+                    logger.warning("No se pudo preparar Patchright + Chromium completo: %s", exc)
+        has_pr = is_patchright_available(bin_dir)
+        full_exe = find_full_chromium_executable(bin_dir)
+        return has_pr, full_exe
+
+
+def _select_browser_engine(
+    base: Path,
+    safe_env: dict[str, str],
+    *,
+    prefer_patchright: bool = True,
+) -> tuple[str, Path | None, bool]:
+    """Elige el motor ('patchright' o 'playwright'), ejecutable y si es Chromium completo."""
+    bin_dir = base / "bin"
+    _register_local_site_packages(base)
+    full_exe = find_full_chromium_executable(bin_dir)
+    shell_exe = find_playwright_chromium_executable(bin_dir)
+
+    candidates: list[tuple[str, Path | None]] = []
+    if prefer_patchright and is_patchright_available(bin_dir):
+        candidates.append(("patchright", full_exe or shell_exe))
+    if is_playwright_available():
+        candidates.append(("playwright", full_exe or shell_exe))
+    if not prefer_patchright and is_patchright_available(bin_dir):
+        candidates.append(("patchright", full_exe or shell_exe))
+
+    for engine, exe_path in candidates:
+        if exe_path is not None and find_missing_shared_libs(exe_path, safe_env):
+            alt_exe = shell_exe if (shell_exe is not None and shell_exe != exe_path) else None
+            if alt_exe is not None and not find_missing_shared_libs(alt_exe, safe_env):
+                exe_path = alt_exe
+            else:
+                continue
+        is_full = bool(
+            (exe_path is not None and "headless_shell" not in str(exe_path).lower())
+            or (exe_path is None and engine == "patchright")
+        )
+        return engine, exe_path, is_full
+    return "", None, False
+
+
+def _start_ephemeral_xvfb(safe_env: dict[str, str]) -> tuple[subprocess.Popen[bytes] | None, str]:
+    """Arranca un servidor Xvfb efímero si existe en el sistema y no hay DISPLAY activo."""
+    if os.environ.get("DISPLAY"):
+        return None, os.environ["DISPLAY"]
+    xvfb_bin = shutil.which("Xvfb")
+    if not xvfb_bin:
+        return None, ""
+    disp_num = random.randint(91, 149)
+    disp = f":{disp_num}"
+    try:
+        proc = subprocess.Popen(
+            [xvfb_bin, disp, "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
+            env=safe_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.35)
+        if proc.poll() is None:
+            return proc, disp
+    except Exception as exc:
+        logger.debug("No se pudo iniciar Xvfb %s: %s", disp, exc)
+    return None, ""
+
+
 async def _fetch_via_chromium_and_cookies(
     url: str,
     *,
     timeout_sec: float = 34.0,
 ) -> str:
-    """Resuelve desafío Cloudflare con Chromium persistente stealth y guarda cookies + UA real."""
+    """Resuelve desafío Cloudflare con Patchright/Chromium completo y guarda cookies + UA real."""
     global _ACTIVE_UA, _CHROMIUM_UA_CACHED
-    if not is_playwright_available():
-        return ""
     base = _disk_base_dir()
     _register_local_site_packages(base)
-    import os
-
     safe_env = build_disk_safe_env(base / "bin")
     os.environ.update(safe_env)
-    exe_path = find_playwright_chromium_executable(base)
-    if exe_path and find_missing_shared_libs(exe_path, safe_env):
+
+    await _ensure_patchright_ready_once(base)
+    engine, exe_path, is_full_chrome = _select_browser_engine(base, safe_env, prefer_patchright=True)
+    if not engine:
         return ""
 
-    from playwright.async_api import async_playwright  # type: ignore
+    if engine == "patchright":
+        from patchright.async_api import async_playwright  # type: ignore
+        profile_name = "pr_submanhwa_profile"
+    else:
+        from playwright.async_api import async_playwright  # type: ignore
+        profile_name = "pw_submanhwa_profile"
 
-    user_data_dir = Path(safe_env["TMPDIR"]) / "pw_submanhwa_profile"
+    user_data_dir = Path(safe_env["TMPDIR"]) / profile_name
     user_data_dir.mkdir(parents=True, exist_ok=True)
     proxy_cfg = net_guard.playwright_proxy_config(net_guard.get_active_proxy(url))
 
-    async with async_playwright() as p:
-        launch_kw: dict[str, Any] = {
-            "headless": True,
-            "env": safe_env,
-            "locale": "es-ES",
-            "viewport": {"width": 1280, "height": 720},
-            "ignore_https_errors": True,
-            "args": [
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--window-size=1280,720",
-                "--disable-blink-features=AutomationControlled",
-                "--dns-result-order=ipv4first",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-        }
-        if exe_path:
-            launch_kw["executable_path"] = str(exe_path)
-        if proxy_cfg:
-            launch_kw["proxy"] = proxy_cfg
+    xvfb_proc: subprocess.Popen[bytes] | None = None
+    launch_env = dict(safe_env)
+    use_headless = True
+    if is_full_chrome:
+        xvfb_proc, active_disp = _start_ephemeral_xvfb(launch_env)
+        if active_disp:
+            launch_env["DISPLAY"] = active_disp
+            use_headless = False
 
-        if not _CHROMIUM_UA_CACHED:
-            probe_ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
-            try:
-                probe_page = probe_ctx.pages[0] if probe_ctx.pages else await probe_ctx.new_page()
-                raw_ua = str(await probe_page.evaluate("navigator.userAgent") or "")
-                if raw_ua:
-                    _CHROMIUM_UA_CACHED = raw_ua.replace("HeadlessChrome/", "Chrome/")
+    chrome_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--window-size=1280,720",
+        "--dns-result-order=ipv4first",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if use_headless and is_full_chrome:
+        chrome_args.append("--headless=new")
+    if engine != "patchright":
+        chrome_args.append("--disable-blink-features=AutomationControlled")
+
+    try:
+        async with async_playwright() as p:
+            launch_kw: dict[str, Any] = {
+                "headless": use_headless,
+                "env": launch_env,
+                "locale": "es-ES",
+                "viewport": {"width": 1280, "height": 720},
+                "ignore_https_errors": True,
+                "args": chrome_args,
+            }
+            if exe_path is not None:
+                launch_kw["executable_path"] = str(exe_path)
+            if proxy_cfg:
+                launch_kw["proxy"] = proxy_cfg
+
+            if engine != "patchright":
+                if not _CHROMIUM_UA_CACHED:
+                    probe_ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
+                    try:
+                        probe_page = probe_ctx.pages[0] if probe_ctx.pages else await probe_ctx.new_page()
+                        raw_ua = str(await probe_page.evaluate("navigator.userAgent") or "")
+                        if raw_ua:
+                            _CHROMIUM_UA_CACHED = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                            _ACTIVE_UA = _CHROMIUM_UA_CACHED
+                    except Exception as ua_exc:
+                        logger.debug("No se pudo detectar UA real de Chromium: %s", ua_exc)
+                    finally:
+                        try:
+                            await probe_ctx.close()
+                        except Exception as close_exc:
+                            logger.debug("Error cerrando sonda UA Chromium: %s", close_exc)
+                if _CHROMIUM_UA_CACHED:
+                    launch_kw["user_agent"] = _CHROMIUM_UA_CACHED
                     _ACTIVE_UA = _CHROMIUM_UA_CACHED
-            except Exception as ua_exc:
-                logger.debug("No se pudo detectar UA real de Chromium: %s", ua_exc)
+
+            ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
+            try:
+                if engine != "patchright":
+                    await ctx.add_init_script(_STEALTH_INIT_JS)
+
+                saved_cookies = net_guard.get_cookie_list_for_url(url)
+                if saved_cookies:
+                    pw_cookies = []
+                    for ck in saved_cookies:
+                        if ck.get("name") and ck.get("value") is not None:
+                            pw_cookies.append({
+                                "name": str(ck["name"]),
+                                "value": str(ck["value"]),
+                                "domain": str(ck.get("domain") or "submanhwa.com"),
+                                "path": str(ck.get("path") or "/"),
+                            })
+                    if pw_cookies:
+                        try:
+                            await ctx.add_cookies(pw_cookies)
+                        except Exception as exc:
+                            logger.warning("No se pudieron inyectar cookies en %s SubManhwa: %s", engine, exc)
+
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                if engine != "patchright":
+                    await _apply_cdp_user_agent(ctx, page, _ACTIVE_UA)
+                await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                started_at = time.monotonic()
+                deadline = started_at + max(20.0, timeout_sec - 4.0)
+                turnstile_clicks = 0
+                last_click_ts = 0.0
+                cleared = False
+                final_html = ""
+                last_content_len = 0
+                while time.monotonic() < deadline:
+                    try:
+                        content = await page.content()
+                    except Exception as nav_exc:
+                        logger.debug("Lectura DOM durante redirección Cloudflare: %s", nav_exc)
+                        await asyncio.sleep(0.8)
+                        continue
+                    last_content_len = len(content or "")
+                    if content and not _is_cf_challenge(200, content):
+                        final_html = content
+                        cleared = True
+                        break
+                    elapsed = time.monotonic() - started_at
+                    if (
+                        elapsed >= 2.2
+                        and turnstile_clicks < 3
+                        and (time.monotonic() - last_click_ts) >= 4.0
+                    ):
+                        if await _try_click_cf_turnstile(page):
+                            turnstile_clicks += 1
+                            last_click_ts = time.monotonic()
+                    await asyncio.sleep(1.1)
+
+                if cleared:
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=2500)
+                    except Exception as exc:
+                        logger.debug("Espera breve networkidle SubManhwa: %s", exc)
+                    try:
+                        final_html = await page.content()
+                    except Exception as exc:
+                        logger.debug("Relectura final DOM SubManhwa falló: %s", exc)
+                    try:
+                        real_ua = str(await page.evaluate("navigator.userAgent") or "")
+                        if real_ua:
+                            clean_real_ua = real_ua.replace("HeadlessChrome/", "Chrome/")
+                            _CHROMIUM_UA_CACHED = clean_real_ua
+                            _ACTIVE_UA = clean_real_ua
+                    except Exception as ua_exc:
+                        logger.debug("Lectura navigator.userAgent tras Cloudflare opcional: %s", ua_exc)
+                else:
+                    diag_title = ""
+                    try:
+                        diag_title = str(await page.title() or "")[:60]
+                    except Exception as t_exc:
+                        logger.debug("No se pudo leer título diagnóstico SubManhwa: %s", t_exc)
+                    parsed_diag = urlparse(url)
+                    safe_path = f"{parsed_diag.scheme}://{parsed_diag.netloc}{parsed_diag.path}"
+                    logger.warning(
+                        "%s SubManhwa no superó Cloudflare (%s): title=%r, frames=%d, clics=%d, html_len=%d",
+                        engine.capitalize(),
+                        safe_path[:80],
+                        diag_title,
+                        len(getattr(page, "frames", [])),
+                        turnstile_clicks,
+                        last_content_len,
+                    )
+
+                try:
+                    ck_list = await ctx.cookies()
+                    if ck_list:
+                        net_guard.update_cookies(url, ck_list)
+                except Exception as exc:
+                    logger.warning("No se pudieron leer cookies %s SubManhwa: %s", engine, exc)
+                return final_html or ""
             finally:
                 try:
-                    await probe_ctx.close()
-                except Exception as close_exc:
-                    logger.debug("Error cerrando sonda UA Chromium: %s", close_exc)
-
-        if _CHROMIUM_UA_CACHED:
-            launch_kw["user_agent"] = _CHROMIUM_UA_CACHED
-            _ACTIVE_UA = _CHROMIUM_UA_CACHED
-
-        ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
-        try:
-            await ctx.add_init_script(_STEALTH_INIT_JS)
-            saved_cookies = net_guard.get_cookie_list_for_url(url)
-            if saved_cookies:
-                pw_cookies = []
-                for ck in saved_cookies:
-                    if ck.get("name") and ck.get("value") is not None:
-                        pw_cookies.append({
-                            "name": str(ck["name"]),
-                            "value": str(ck["value"]),
-                            "domain": str(ck.get("domain") or "submanhwa.com"),
-                            "path": str(ck.get("path") or "/"),
-                        })
-                if pw_cookies:
-                    try:
-                        await ctx.add_cookies(pw_cookies)
-                    except Exception as exc:
-                        logger.warning("No se pudieron inyectar cookies en Playwright SubManhwa: %s", exc)
-
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await _apply_cdp_user_agent(ctx, page, _ACTIVE_UA)
-            await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-            started_at = time.monotonic()
-            deadline = started_at + max(20.0, timeout_sec - 4.0)
-            turnstile_clicks = 0
-            last_click_ts = 0.0
-            cleared = False
-            final_html = ""
-            last_content_len = 0
-            while time.monotonic() < deadline:
-                try:
-                    content = await page.content()
-                except Exception as nav_exc:
-                    logger.debug("Lectura DOM durante redirección Cloudflare: %s", nav_exc)
-                    await asyncio.sleep(0.8)
-                    continue
-                last_content_len = len(content or "")
-                if content and not _is_cf_challenge(200, content):
-                    final_html = content
-                    cleared = True
-                    break
-                elapsed = time.monotonic() - started_at
-                if (
-                    elapsed >= 2.2
-                    and turnstile_clicks < 3
-                    and (time.monotonic() - last_click_ts) >= 4.0
-                ):
-                    if await _try_click_cf_turnstile(page):
-                        turnstile_clicks += 1
-                        last_click_ts = time.monotonic()
-                await asyncio.sleep(1.1)
-
-            if cleared:
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=2500)
+                    await ctx.close()
                 except Exception as exc:
-                    logger.debug("Espera breve networkidle SubManhwa: %s", exc)
-                try:
-                    final_html = await page.content()
-                except Exception as exc:
-                    logger.debug("Relectura final DOM SubManhwa falló: %s", exc)
-            else:
-                diag_title = ""
-                try:
-                    diag_title = str(await page.title() or "")[:60]
-                except Exception as t_exc:
-                    logger.debug("No se pudo leer título diagnóstico SubManhwa: %s", t_exc)
-                parsed_diag = urlparse(url)
-                safe_path = f"{parsed_diag.scheme}://{parsed_diag.netloc}{parsed_diag.path}"
-                logger.warning(
-                    "Playwright SubManhwa no superó Cloudflare (%s): title=%r, frames=%d, clics=%d, html_len=%d",
-                    safe_path[:80],
-                    diag_title,
-                    len(getattr(page, "frames", [])),
-                    turnstile_clicks,
-                    last_content_len,
-                )
-
+                    logger.warning("Error cerrando contexto %s SubManhwa: %s", engine, exc)
+    finally:
+        if xvfb_proc is not None and xvfb_proc.poll() is None:
             try:
-                ck_list = await ctx.cookies()
-                if ck_list:
-                    net_guard.update_cookies(url, ck_list)
-            except Exception as exc:
-                logger.warning("No se pudieron leer cookies Playwright SubManhwa: %s", exc)
-            return final_html or ""
-        finally:
-            try:
-                await ctx.close()
-            except Exception as exc:
-                logger.warning("Error cerrando contexto Playwright SubManhwa: %s", exc)
+                xvfb_proc.terminate()
+                xvfb_proc.wait(timeout=3)
+            except Exception as x_exc:
+                logger.debug("Cierre Xvfb SubManhwa: %s", x_exc)
 
 
 async def _fetch_binary_via_chromium(
@@ -716,43 +853,50 @@ async def _fetch_binary_via_chromium(
     referer: str = SUBMANHWA_BASE,
     timeout_sec: float = 25.0,
 ) -> tuple[bytes, str] | None:
-    """Descarga una imagen usando la sesión persistente de Chromium si Cloudflare bloquea HTTP directo."""
-    if not is_playwright_available():
-        return None
+    """Descarga una imagen usando la sesión persistente de Patchright/Chromium si Cloudflare bloquea HTTP directo."""
     base = _disk_base_dir()
     _register_local_site_packages(base)
-    import os
-
     safe_env = build_disk_safe_env(base / "bin")
     os.environ.update(safe_env)
-    exe_path = find_playwright_chromium_executable(base)
-    if exe_path and find_missing_shared_libs(exe_path, safe_env):
+
+    engine, exe_path, is_full_chrome = _select_browser_engine(base, safe_env, prefer_patchright=True)
+    if not engine:
         return None
 
-    from playwright.async_api import async_playwright  # type: ignore
+    if engine == "patchright":
+        from patchright.async_api import async_playwright  # type: ignore
+        profile_name = "pr_submanhwa_profile"
+    else:
+        from playwright.async_api import async_playwright  # type: ignore
+        profile_name = "pw_submanhwa_profile"
 
-    user_data_dir = Path(safe_env["TMPDIR"]) / "pw_submanhwa_profile"
+    user_data_dir = Path(safe_env["TMPDIR"]) / profile_name
     user_data_dir.mkdir(parents=True, exist_ok=True)
     proxy_cfg = net_guard.playwright_proxy_config(net_guard.get_active_proxy(url))
+
+    chrome_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+    ]
+    if is_full_chrome:
+        chrome_args.append("--headless=new")
+    if engine != "patchright":
+        chrome_args.append("--disable-blink-features=AutomationControlled")
 
     async with async_playwright() as p:
         launch_kw: dict[str, Any] = {
             "headless": True,
             "env": safe_env,
             "ignore_https_errors": True,
-            "args": [
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-blink-features=AutomationControlled",
-            ],
+            "args": chrome_args,
         }
-        if exe_path:
+        if exe_path is not None:
             launch_kw["executable_path"] = str(exe_path)
         if proxy_cfg:
             launch_kw["proxy"] = proxy_cfg
-        if _CHROMIUM_UA_CACHED:
+        if engine != "patchright" and _CHROMIUM_UA_CACHED:
             launch_kw["user_agent"] = _CHROMIUM_UA_CACHED
         ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
         try:
@@ -767,12 +911,12 @@ async def _fetch_binary_via_chromium(
                 if detect_image_extension(data, url, ctype):
                     return data, ctype
         except Exception as exc:
-            logger.debug("Playwright binary GET %s falló: %s", url[:80], exc)
+            logger.debug("%s binary GET %s falló: %s", engine, url[:80], exc)
         finally:
             try:
                 await ctx.close()
             except Exception as exc:
-                logger.warning("Error cerrando contexto binario Playwright SubManhwa: %s", exc)
+                logger.warning("Error cerrando contexto binario %s SubManhwa: %s", engine, exc)
     return None
 
 
@@ -850,14 +994,14 @@ async def _fetch_submanhwa_html(
     except Exception as exc:
         logger.debug("aiohttp GET %s falló: %s", safe_u[:80], exc)
 
-    if allow_playwright and is_playwright_available():
+    if allow_playwright and _has_browser_runtime():
         try:
             pw_html = await _fetch_via_chromium_and_cookies(safe_u, timeout_sec=min(34.0, timeout_sec + 12.0))
             if pw_html and not _is_cf_challenge(200, pw_html):
                 net_guard.report_domain_success(safe_u)
                 return pw_html
         except Exception as exc:
-            logger.warning("Playwright SubManhwa falló (%s): %s", safe_u[:80], exc)
+            logger.warning("Navegador anti-detección SubManhwa falló (%s): %s", safe_u[:80], exc)
 
     if report_block and status_code in {403, 429, 503}:
         net_guard.report_domain_block(safe_u, status_code=status_code, reason="SubManhwa HTTP block")
@@ -1000,7 +1144,7 @@ async def _fetch_submanhwa_binary(
     except Exception as exc:
         logger.debug("aiohttp bin %s falló: %s", safe_u[:80], exc)
 
-    if is_playwright_available():
+    if _has_browser_runtime():
         pw_bin = await _fetch_binary_via_chromium(safe_u, referer=referer, timeout_sec=timeout_sec)
         if pw_bin is not None:
             return pw_bin
@@ -1011,12 +1155,16 @@ async def _fetch_submanhwa_binary(
 
 
 async def download_submanhwa_poster(poster_url: str, dest_path: Path) -> Path | None:
-    """Descarga la portada de un manga usando cookies/headers de SubManhwa."""
+    """Descarga la portada de un manga usando cookies/headers adecuados según la fuente."""
     clean_u = (poster_url or "").strip()
     if not clean_u.startswith(("http://", "https://")):
         return None
+    referer = SUBMANHWA_BASE
+    host = (urlparse(clean_u).hostname or "").lower()
+    if "olympus" in host or "imolbl" in host:
+        referer = "https://olympusbiblioteca.com/"
     try:
-        data, ctype = await _fetch_submanhwa_binary(clean_u, referer=SUBMANHWA_BASE, timeout_sec=18.0)
+        data, ctype = await _fetch_submanhwa_binary(clean_u, referer=referer, timeout_sec=18.0)
         ext = detect_image_extension(data, clean_u, ctype)
         if not ext:
             return None
@@ -1024,7 +1172,7 @@ async def download_submanhwa_poster(poster_url: str, dest_path: Path) -> Path | 
         dest_path.write_bytes(data)
         return dest_path
     except Exception as exc:
-        logger.debug("No se pudo descargar portada SubManhwa (%s): %s", clean_u[:80], exc)
+        logger.debug("No se pudo descargar portada manga (%s): %s", clean_u[:80], exc)
         return None
 
 
@@ -1981,7 +2129,16 @@ async def download_chapter_to_cbz(
         raise asyncio.CancelledError("Descarga cancelada por el usuario.")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    ch_data = await fetch_submanhwa_chapter_images(chapter.url)
+    host_low = (urlparse(chapter.url).hostname or "").lower()
+    is_olympus_ch = host_low in {"olympusbiblioteca.com", "www.olympusbiblioteca.com", "olympusxyz.com", "www.olympusxyz.com"}
+    if is_olympus_ch:
+        from core.olympus_manga import fetch_olympus_chapter_images
+
+        ch_data = await fetch_olympus_chapter_images(chapter.url)
+        img_referer = chapter.url
+    else:
+        ch_data = await fetch_submanhwa_chapter_images(chapter.url)
+        img_referer = chapter.url
     if not ch_data.images:
         raise RuntimeError(f"El capítulo {chapter.label} no devolvió imágenes legibles.")
 
@@ -2006,7 +2163,7 @@ async def download_chapter_to_cbz(
                 try:
                     raw_bytes, ctype = await _fetch_submanhwa_binary(
                         img_url,
-                        referer=chapter.url,
+                        referer=img_referer,
                         timeout_sec=28.0,
                     )
                     ext = detect_image_extension(raw_bytes, img_url, ctype)
@@ -2021,12 +2178,12 @@ async def download_chapter_to_cbz(
                     return
                 except Exception as exc:
                     last_exc = exc
-                    if attempt == 0 and is_playwright_available():
+                    if not is_olympus_ch and attempt == 0 and _has_browser_runtime():
                         async with cf_refresh_lock:
                             try:
                                 await _fetch_via_chromium_and_cookies(chapter.url, timeout_sec=24.0)
                             except Exception as cf_exc:
-                                logger.debug("Refresco Cloudflare Playwright falló (%s): %s", chapter.url[:60], cf_exc)
+                                logger.debug("Refresco Cloudflare navegador falló (%s): %s", chapter.url[:60], cf_exc)
                     await asyncio.sleep(0.8 * (attempt + 1))
 
             raise RuntimeError(f"Error descargando página {page_idx + 1} de {chapter.label}: {last_exc}")

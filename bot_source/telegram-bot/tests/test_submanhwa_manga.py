@@ -692,6 +692,83 @@ class TestSubmanhwaManga(unittest.TestCase):
         self.assertIn("403", str(ctx_err.exception))
         self.assertEqual(fetch_mock.await_count, 3)
 
+    def test_olympus_manga_client_and_search(self) -> None:
+        from core import olympus_manga
+
+        self.assertTrue(olympus_manga.is_olympus_url("https://olympusbiblioteca.com/series/comic-solo-leveling"))
+        self.assertTrue(olympus_manga.is_olympus_series_url("https://olympusbiblioteca.com/series/comic-solo-leveling"))
+        self.assertTrue(olympus_manga.is_olympus_chapter_url("https://olympusbiblioteca.com/series/comic-solo-leveling/capitulo/1"))
+
+        mock_series_json = {
+            "data": {
+                "series": {
+                    "current_page": 1,
+                    "last_page": 1,
+                    "data": [
+                        {
+                            "id": 11,
+                            "name": "Academia de la Ascension",
+                            "slug": "academia-de-la-ascension",
+                            "cover": "/img/240/academia.jpg",
+                            "chapter_count": 50,
+                            "status": {"id": 1, "name": "Activo"},
+                        }
+                    ],
+                }
+            }
+        }
+        mock_chapters_json = {
+            "data": [
+                {"name": "1", "id": 101, "published_at": "2023-06-16T16:12:46.000000Z"},
+                {"name": "2", "id": 102, "published_at": "2023-06-17T16:12:46.000000Z"},
+            ],
+            "meta": {"current_page": 1, "last_page": 1},
+        }
+
+        async def _fake_olympus_json(url: str, **_kw):
+            if "/api/series?" in url:
+                return mock_series_json
+            if "/api/series/" in url and "/chapters" in url:
+                return mock_chapters_json
+            return None
+
+        async def _fake_olympus_html(url: str):
+            return """
+            <html><head><meta property="og:title" content="Academia de la Ascension - Capítulo 2" /></head>
+            <body>
+              <img src="https://img.imolbl1.site/comics/11/102/01.webp" />
+              <img src="https://img.imolbl1.site/comics/11/102/02.jpg" />
+            </body></html>
+            """
+
+        with (
+            patch.object(olympus_manga, "_fetch_olympus_json", side_effect=_fake_olympus_json),
+            patch.object(olympus_manga, "_fetch_olympus_html", side_effect=_fake_olympus_html),
+        ):
+            results = asyncio.run(olympus_manga.search_olympus("academia"))
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].title, "Academia de la Ascension")
+            self.assertEqual(results[0].source_site, "olympus")
+
+            manga = asyncio.run(olympus_manga.fetch_olympus_manga("https://olympusbiblioteca.com/series/comic-academia-de-la-ascension"))
+            self.assertEqual(manga.title, "Academia de la Ascension")
+            self.assertEqual(len(manga.chapters), 2)
+            self.assertEqual(manga.chapters[0].chapter_num, 1.0)
+            self.assertEqual(manga.chapters[1].chapter_num, 2.0)
+
+            ch_imgs = asyncio.run(olympus_manga.fetch_olympus_chapter_images("https://olympusbiblioteca.com/series/comic-academia-de-la-ascension/capitulo/2"))
+            self.assertEqual(ch_imgs.chapter_num, 2.0)
+            self.assertEqual(len(ch_imgs.images), 2)
+            self.assertIn("01.webp", ch_imgs.images[0])
+
+    def test_patchright_bootstrap_helpers(self) -> None:
+        from core import ffmpeg_bootstrap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            self.assertFalse(ffmpeg_bootstrap.is_patchright_available(tmp_p / "bin"))
+            self.assertIsNone(ffmpeg_bootstrap.find_full_chromium_executable(tmp_p / "bin"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,15 +19,15 @@ export npm_config_cache="$(pwd)/.cache/npm"
 rm -rf "$TMPDIR"/pip-* "$TMPDIR"/playwright* "$TMPDIR"/pw_* "$TMPDIR"/*.zip || true
 
 python3 -m pip install --no-cache-dir --upgrade --prefix .local -r requirements.txt \
-  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0' || \
+  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0' 'patchright>=1.50.0' || \
 python3 -m pip install --no-cache-dir --upgrade --user -r requirements.txt \
-  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0' || \
+  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0' 'patchright>=1.50.0' || \
 python3 -m pip install --no-cache-dir --upgrade -r requirements.txt \
-  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0'
+  'curl-cffi>=0.7.0' 'libtorrent>=2.0.9' 'playwright>=1.48.0' 'patchright>=1.50.0'
 
-# Instalar Chromium Headless Shell usando disco persistente (nunca /tmp)
+# Instalar Chromium completo + Patchright fuera de /tmp
 export PYTHONPATH="$(pwd)/.local/lib/python$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/site-packages:${PYTHONPATH:-}"
-python3 -m playwright install chromium --only-shell || \
+python3 -m patchright install chromium || \
 python3 -m playwright install chromium || true
 
 rm -rf "$TMPDIR"/pip-* "$TMPDIR"/playwright* "$TMPDIR"/pw_* "$TMPDIR"/*.zip || true

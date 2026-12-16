@@ -128,10 +128,13 @@ except ImportError:
 
 try:
     from core.submanhwa import is_submanhwa_url
+    from core.olympus_manga import is_olympus_url
     from handlers.manga_handlers import open_submanhwa_url
 except ImportError:
     open_submanhwa_url = None  # type: ignore
     def is_submanhwa_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_olympus_url(url: str) -> bool:  # type: ignore
         return False
 
 try:
@@ -1772,8 +1775,9 @@ def register_user_handlers(
             )
             return
 
-        if is_submanhwa_url(url) and open_submanhwa_url is not None:
-            wait_manga = wait_msg or await anchor_msg.reply_text("📖 **Cargando manga desde SubManhwa...**")
+        if (is_submanhwa_url(url) or is_olympus_url(url)) and open_submanhwa_url is not None:
+            site_lbl = "Olympus" if is_olympus_url(url) else "SubManhwa"
+            wait_manga = wait_msg or await anchor_msg.reply_text(f"📖 **Cargando manga desde {site_lbl}...**")
             await open_submanhwa_url(
                 anchor_msg,
                 user_id,
@@ -1790,6 +1794,7 @@ def register_user_handlers(
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
             and not is_submanhwa_url(url)
+            and not is_olympus_url(url)
             and not is_non_video_file("", url)
         )
         if wait_msg is None:

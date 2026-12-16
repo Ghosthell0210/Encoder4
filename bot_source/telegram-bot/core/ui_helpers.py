@@ -1317,6 +1317,7 @@ def build_unified_search_keyboard(
             InlineKeyboardButton(_src_lbl("mega_mkv", "Mega-MKV"), callback_data=f"uni:flt:{search_id}:mega_mkv"),
             InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
             InlineKeyboardButton(_src_lbl("submanhwa", "📖 SubManhwa"), callback_data=f"uni:flt:{search_id}:submanhwa"),
+            InlineKeyboardButton(_src_lbl("olympus", "📚 Olympus"), callback_data=f"uni:flt:{search_id}:olympus"),
         ],
         [
             InlineKeyboardButton(

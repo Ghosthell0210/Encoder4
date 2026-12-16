@@ -84,6 +84,7 @@ from core.ffmpeg_bootstrap import (
     ensure_ffmpeg,
     ensure_libtorrent,
     ensure_mega_crypto,
+    ensure_patchright_full_chromium,
     ensure_playwright_chromium,
     ensure_tgcrypto,
     ensure_ytdlp,
@@ -268,6 +269,15 @@ async def _bootstrap_heavy_packages(config: BotConfig) -> None:
             logger.warning("Playwright/Chromium pendiente (se reintentará bajo demanda): %s", pw_msg)
     except Exception as exc:
         logger.warning("Error preparando Playwright/Chromium en segundo plano: %s", exc)
+
+    try:
+        pr_ok, pr_msg = await asyncio.to_thread(ensure_patchright_full_chromium, config.bin_dir)
+        if pr_ok:
+            logger.info("Anti-detección Patchright listo: %s", pr_msg)
+        else:
+            logger.warning("Patchright/Chromium completo pendiente: %s", pr_msg)
+    except Exception as exc:
+        logger.warning("Error preparando Patchright en segundo plano: %s", exc)
 
 
 async def main() -> None:

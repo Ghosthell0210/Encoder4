@@ -499,6 +499,35 @@ def find_playwright_chromium_executable(bin_dir: Path | None = None) -> Path | N
     return None
 
 
+def find_full_chromium_executable(bin_dir: Path | None = None) -> Path | None:
+    """Localiza el binario completo de Chromium (no headless-shell) en PLAYWRIGHT_BROWSERS_PATH."""
+    env = build_disk_safe_env(bin_dir)
+    pw_root = Path(env["PLAYWRIGHT_BROWSERS_PATH"])
+    if not pw_root.exists():
+        return None
+    patterns = (
+        "chromium-*/chrome-linux/chrome",
+        "chromium-*/chrome-linux64/chrome",
+        "chromium-*/chrome-linux-arm64/chrome",
+    )
+    for pat in patterns:
+        for cand in sorted(pw_root.glob(pat), reverse=True):
+            if cand.is_file():
+                return cand
+    for cand in sorted(pw_root.rglob("chrome"), reverse=True):
+        if "headless_shell" in str(cand).lower():
+            continue
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def is_patchright_available(bin_dir: Path | None = None) -> bool:
+    """Comprueba si patchright está importable en el entorno actual o .local."""
+    _register_local_site_packages(_disk_base_dir(bin_dir))
+    return importlib.util.find_spec("patchright") is not None
+
+
 def verify_playwright_readiness(bin_dir: Path | None = None) -> tuple[bool, Path | None, Path, bool]:
     """Comprueba paquete playwright, ejecutable Chromium real y que no resida en /tmp."""
     base = _disk_base_dir(bin_dir)
@@ -952,3 +981,116 @@ def ensure_playwright_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:
         return False, f"Chromium en {existing} falló al arrancar: {smoke_msg}"
 
     return True, f"Chromium listo en {existing} ({libs_msg})"
+
+
+def ensure_patchright_full_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:
+    """Instala patchright + Chromium completo fuera de /tmp para evadir Cloudflare Turnstile."""
+    import tempfile
+
+    env = build_disk_safe_env(bin_dir)
+    for key in (
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "PIP_CACHE_DIR",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "PLAYWRIGHT_SKIP_BROWSER_GC",
+        "npm_config_cache",
+    ):
+        os.environ[key] = env[key]
+    if env.get("LD_LIBRARY_PATH"):
+        os.environ["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH"]
+    tempfile.tempdir = env["TMPDIR"]
+
+    base = _disk_base_dir(bin_dir)
+    _register_local_site_packages(base)
+    disk_tmp = Path(env["TMPDIR"])
+
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    local_site = str(base / ".local" / "lib" / py_ver / "site-packages")
+    if env.get("PYTHONPATH"):
+        if local_site not in env["PYTHONPATH"]:
+            env["PYTHONPATH"] = f"{local_site}{os.pathsep}{env['PYTHONPATH']}"
+    else:
+        env["PYTHONPATH"] = local_site
+
+    if importlib.util.find_spec("patchright") is None:
+        installed_pkg = False
+        last_pip_err = ""
+        logger.info("Instalando 'patchright' fuera de /tmp (TMPDIR=%s)...", env["TMPDIR"])
+        for extra in (["--prefix", str(base / ".local")], ["--user"], []):
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-cache-dir",
+                "--progress-bar",
+                "off",
+                *extra,
+                "patchright>=1.50.0",
+            ]
+            try:
+                rc, tail = _run_streamed_cmd(cmd, env=env, label="pip-patchright", timeout=300)
+                if rc == 0:
+                    _register_local_site_packages(base)
+                    installed_pkg = importlib.util.find_spec("patchright") is not None
+                    if installed_pkg:
+                        break
+                last_pip_err = tail[-220:]
+            except Exception as exc:
+                last_pip_err = str(exc)
+        if not installed_pkg and importlib.util.find_spec("patchright") is None:
+            return False, f"No se pudo instalar 'patchright' (TMPDIR={env['TMPDIR']}): {last_pip_err}"
+
+    full_exe = find_full_chromium_executable(bin_dir)
+    if full_exe is None:
+        for stale in disk_tmp.glob("playwright*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        for stale in disk_tmp.glob("patchright*"):
+            shutil.rmtree(stale, ignore_errors=True)
+
+        install_cmds = [
+            [sys.executable, "-m", "patchright", "install", "chromium"],
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+        ]
+        last_err = ""
+        try:
+            for cmd in install_cmds:
+                try:
+                    logger.info(
+                        "Instalando Chromium completo fuera de /tmp (PLAYWRIGHT_BROWSERS_PATH=%s)...",
+                        env["PLAYWRIGHT_BROWSERS_PATH"],
+                    )
+                    rc, tail = _run_streamed_cmd(cmd, env=env, label="patchright-chromium", timeout=480)
+                    if rc == 0:
+                        full_exe = find_full_chromium_executable(bin_dir)
+                        if full_exe is not None:
+                            break
+                    last_err = tail[-300:]
+                except Exception as exc:
+                    last_err = str(exc)
+        finally:
+            for stale in disk_tmp.glob("playwright*"):
+                shutil.rmtree(stale, ignore_errors=True)
+            for stale in disk_tmp.glob("patchright*"):
+                shutil.rmtree(stale, ignore_errors=True)
+            for stale_zip in disk_tmp.glob("*.zip"):
+                stale_zip.unlink(missing_ok=True)
+
+        if full_exe is None:
+            return False, f"Fallo instalando Chromium completo: {last_err or 'error desconocido'}"
+
+    libs_ok, libs_msg = _ensure_chromium_shared_libs(full_exe, bin_dir=bin_dir)
+    refreshed_env = build_disk_safe_env(bin_dir)
+    if not libs_ok:
+        return False, f"Chromium completo en {full_exe}, pero faltan librerías: {libs_msg}"
+
+    smoke_ok, smoke_msg = _smoke_test_chromium(full_exe, refreshed_env)
+    if not smoke_ok:
+        return False, f"Chromium completo en {full_exe} falló al arrancar: {smoke_msg}"
+
+    return True, f"Patchright + Chromium completo listos en {full_exe} ({libs_msg})"

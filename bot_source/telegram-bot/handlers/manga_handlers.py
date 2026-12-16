@@ -19,6 +19,12 @@ from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardM
 from core.database import make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import CompressionJob
+from core.olympus_manga import (
+    fetch_olympus_chapter_images,
+    fetch_olympus_manga,
+    is_olympus_chapter_url,
+    is_olympus_url,
+)
 from core.submanhwa import (
     SubmanhwaChapter,
     SubmanhwaManga,
@@ -550,24 +556,27 @@ async def open_submanhwa_url(
     wait_msg: Message | None = None,
     search_id: str = "",
 ) -> bool:
-    """Abre la ficha de una obra o capítulo de SubManhwa con selector CBZ/ZIP."""
+    """Abre la ficha de una obra o capítulo de SubManhwa u Olympus con selector CBZ/ZIP."""
     _cleanup_manga_caches()
+    is_oly = is_olympus_url(url)
+    source_label = "Olympus Scanlation" if is_oly else "SubManhwa"
     status_msg = wait_msg or await anchor_msg.reply_text(
-        "📖 <b>Cargando ficha y capítulos de SubManhwa...</b>",
+        f"📖 <b>Cargando ficha y capítulos de {source_label}...</b>",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
 
-    direct_ch_url = url if is_submanhwa_chapter_url(url) else ""
+    direct_ch_url = url if (is_olympus_chapter_url(url) if is_oly else is_submanhwa_chapter_url(url)) else ""
     try:
-        manga = await fetch_submanhwa_manga(url)
+        manga = await (fetch_olympus_manga(url) if is_oly else fetch_submanhwa_manga(url))
     except Exception as exc:
         if direct_ch_url:
             try:
-                ch_info = await fetch_submanhwa_chapter_images(direct_ch_url)
+                ch_info = await (fetch_olympus_chapter_images(direct_ch_url) if is_oly else fetch_submanhwa_chapter_images(direct_ch_url))
                 manga = SubmanhwaManga(
                     title=ch_info.manga_title,
                     url=ch_info.manga_url or direct_ch_url,
+                    source_site="olympus" if is_oly else "submanhwa",
                     chapters=[
                         SubmanhwaChapter(
                             index=1,
@@ -581,19 +590,19 @@ async def open_submanhwa_url(
             except Exception as inner_exc:
                 await _safe_edit_panel(
                     status_msg,
-                    f"⚠️ No se pudo abrir el enlace de SubManhwa: <code>{html.escape(str(inner_exc)[:180])}</code>",
+                    f"⚠️ No se pudo abrir el enlace de {source_label}: <code>{html.escape(str(inner_exc)[:180])}</code>",
                 )
                 return False
         else:
             await _safe_edit_panel(
                 status_msg,
-                f"⚠️ Error cargando obra de SubManhwa: <code>{html.escape(str(exc)[:180])}</code>",
+                f"⚠️ Error cargando obra de {source_label}: <code>{html.escape(str(exc)[:180])}</code>",
             )
             return False
 
     if not manga.chapters and direct_ch_url:
         try:
-            ch_info = await fetch_submanhwa_chapter_images(direct_ch_url)
+            ch_info = await (fetch_olympus_chapter_images(direct_ch_url) if is_oly else fetch_submanhwa_chapter_images(direct_ch_url))
             manga.chapters = [
                 SubmanhwaChapter(
                     index=1,

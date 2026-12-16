@@ -127,7 +127,10 @@ class TestSubmanhwaManga(unittest.TestCase):
         async def _fake_fetch(url: str, **_kw) -> str:
             return page2 if "/page/2/" in url else page1
 
-        with patch.object(submanhwa, "_fetch_submanhwa_html", side_effect=_fake_fetch):
+        with (
+            patch.object(submanhwa, "_fetch_sitemap_xml", AsyncMock(return_value="")),
+            patch.object(submanhwa, "_fetch_submanhwa_html", side_effect=_fake_fetch),
+        ):
             results = asyncio.run(submanhwa.search_submanhwa("solo", limit=0))
 
         self.assertEqual(len(results), 9)
@@ -178,11 +181,108 @@ class TestSubmanhwaManga(unittest.TestCase):
         </ul>
         """
         with (
+            patch.object(submanhwa, "_fetch_sitemap_xml", AsyncMock(return_value="")),
             patch.object(submanhwa, "_fetch_submanhwa_html", AsyncMock(return_value=empty_html)),
             patch.object(submanhwa, "_post_submanhwa_form", AsyncMock(return_value=ajax_ul)),
         ):
             ajax_manga = asyncio.run(submanhwa.fetch_submanhwa_manga("https://submanhwa.com/serie/manga-ajax/"))
         self.assertEqual([c.chapter_num for c in ajax_manga.chapters], [1.0, 2.0])
+
+    def test_sitemap_catalog_search_and_no_cf_fallback(self) -> None:
+        index_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex>
+          <sitemap><loc>https://submanhwa.com/manga_page_1/sitemap.xml</loc></sitemap>
+          <sitemap><loc>https://submanhwa.com/manga_page_2/sitemap.xml</loc></sitemap>
+        </sitemapindex>"""
+        page1_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex>
+          <sitemap><loc>https://submanhwa.com/el-amigo-de-la-infancia/sitemap.xml</loc><lastmod>2026-12-10</lastmod></sitemap>
+          <sitemap><loc>https://submanhwa.com/juego-de-dinero/sitemap.xml</loc><lastmod>2026-12-14</lastmod></sitemap>
+        </sitemapindex>"""
+        page2_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex>
+          <sitemap><loc>https://submanhwa.com/lookism-big-deal/sitemap.xml</loc><lastmod>2026-12-15</lastmod></sitemap>
+        </sitemapindex>"""
+
+        async def _fake_sitemap(url: str, **_kw) -> str:
+            if url.endswith("/manga_page_1/sitemap.xml"):
+                return page1_xml
+            if url.endswith("/manga_page_2/sitemap.xml"):
+                return page2_xml
+            if url.endswith("/sitemap.xml"):
+                return index_xml
+            return ""
+
+        html_spy = AsyncMock(side_effect=AssertionError("No debe invocar HTML/Playwright si sitemap cargó"))
+        with (
+            patch.object(submanhwa, "_fetch_sitemap_xml", side_effect=_fake_sitemap),
+            patch.object(submanhwa, "_fetch_submanhwa_html", html_spy),
+        ):
+            hits = asyncio.run(submanhwa.search_submanhwa("juego de dinero"))
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0].url, "https://submanhwa.com/serie/juego-de-dinero")
+            self.assertEqual(hits[0].title, "Juego De Dinero")
+
+            hits_infancia = asyncio.run(submanhwa.search_submanhwa("amigo de la infancia"))
+            self.assertEqual(len(hits_infancia), 1)
+            self.assertEqual(hits_infancia[0].slug, "el-amigo-de-la-infancia")
+
+            # Consulta inexistente en el catálogo cargado: debe devolver [] sin caer en Cloudflare /?s=
+            empty_hits = asyncio.run(submanhwa.search_submanhwa("zenith"))
+            self.assertEqual(empty_hits, [])
+        html_spy.assert_not_called()
+
+    def test_sitemap_chapters_skip_playwright_and_parse_laravel_reader(self) -> None:
+        series_sitemap = """<?xml version="1.0" encoding="UTF-8"?>
+        <urlset>
+          <url><loc>https://submanhwa.com/serie/lookism-big-deal</loc><lastmod>2026-12-15</lastmod></url>
+          <url><loc>https://submanhwa.com/serie/lookism-big-deal/10</loc><lastmod>2026-12-15</lastmod></url>
+          <url><loc>https://submanhwa.com/serie/lookism-big-deal/2-5</loc><lastmod>2026-12-12</lastmod></url>
+          <url><loc>https://submanhwa.com/serie/lookism-big-deal/1</loc><lastmod>2026-12-10</lastmod></url>
+        </urlset>"""
+
+        seen_calls: list[dict] = []
+
+        async def _blocked_fast_html(url: str, **kwargs) -> str:
+            seen_calls.append({"url": url, **kwargs})
+            raise RuntimeError("SubManhwa devolvió HTTP 403")
+
+        with (
+            patch.object(submanhwa, "_fetch_sitemap_xml", AsyncMock(return_value=series_sitemap)),
+            patch.object(submanhwa, "_fetch_submanhwa_html", side_effect=_blocked_fast_html),
+        ):
+            manga = asyncio.run(submanhwa.fetch_submanhwa_manga("https://submanhwa.com/serie/lookism-big-deal/"))
+
+        self.assertEqual(manga.url, "https://submanhwa.com/serie/lookism-big-deal")
+        self.assertEqual([c.chapter_num for c in manga.chapters], [1.0, 2.5, 10.0])
+        self.assertEqual(manga.chapters[1].label, "Capítulo 2.5")
+        self.assertEqual(len(seen_calls), 1)
+        self.assertIs(seen_calls[0].get("allow_playwright"), False)
+        self.assertIs(seen_calls[0].get("report_block"), False)
+
+        # Selector ampliado para lector Laravel (.reader-content / #chapter-images)
+        laravel_reader_html = """
+        <html><body>
+          <h1>Lookism Big Deal - Capítulo 2.5</h1>
+          <div id="chapter-images">
+            <img src="https://submanhwa.com/images/logo.png" />
+            <img src="https://cdn.submanhwa.com/lookism/2-5/001.webp" />
+            <img data-src="https://cdn.submanhwa.com/lookism/2-5/002.jpg" />
+          </div>
+        </body></html>
+        """
+        parsed_ch = submanhwa.parse_submanhwa_chapter_html(
+            laravel_reader_html,
+            "https://submanhwa.com/serie/lookism-big-deal/2-5",
+        )
+        self.assertEqual(parsed_ch.chapter_num, 2.5)
+        self.assertEqual(
+            parsed_ch.images,
+            [
+                "https://cdn.submanhwa.com/lookism/2-5/001.webp",
+                "https://cdn.submanhwa.com/lookism/2-5/002.jpg",
+            ],
+        )
 
     def test_chapter_images_parsing_and_binary_validation(self) -> None:
         chap_html = """

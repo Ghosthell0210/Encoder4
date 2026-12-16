@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-import contextlib
 from dataclasses import dataclass, field
 import html as html_lib
 import logging
@@ -13,6 +12,7 @@ import random
 import re
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import quote_plus, unquote, urljoin, urlparse
 import weakref
 from xml.sax.saxutils import escape as xml_escape
@@ -24,6 +24,7 @@ import aiohttp
 
 from core import net_guard
 from core.ffmpeg_bootstrap import (
+    _register_local_site_packages,
     build_disk_safe_env,
     find_missing_shared_libs,
     find_playwright_chromium_executable,
@@ -40,6 +41,8 @@ _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+_ACTIVE_UA: str = _UA
+_CHROMIUM_UA_CACHED: str = ""
 
 _CF_CHALLENGE_MARKERS = (
     "just a moment...",
@@ -93,6 +96,8 @@ _NON_PAGE_IMG_TOKENS = (
 
 _SEARCH_CACHE: dict[str, tuple[float, list[SubmanhwaSearchResult]]] = {}
 _MANGA_CACHE: dict[str, tuple[float, SubmanhwaManga]] = {}
+_SITEMAP_CATALOG_CACHE: tuple[float, list[tuple[str, str]]] | None = None
+_SITEMAP_CATALOG_TTL_SEC = 900.0
 _SEARCH_TTL_SEC = 180.0
 _MANGA_TTL_SEC = 450.0
 _MAX_CACHE_ENTRIES = 64
@@ -173,8 +178,10 @@ class SubmanhwaPackResult:
 
 
 def clear_submanhwa_cache() -> None:
+    global _SITEMAP_CATALOG_CACHE
     _SEARCH_CACHE.clear()
     _MANGA_CACHE.clear()
+    _SITEMAP_CATALOG_CACHE = None
 
 
 def _prune_cache(cache: dict[str, tuple[float, Any]], ttl_sec: float) -> None:
@@ -285,27 +292,31 @@ def _best_img_url(tag: Any, base_url: str = SUBMANHWA_BASE) -> str:
 
 
 def _parse_chapter_number(label: str, url: str = "") -> float | None:
-    """Extrae el número de capítulo (incluyendo decimales como 12.5 o 10.1)."""
+    """Extrae el número de capítulo (incluyendo decimales como 12.5, 12-5 o 10.1)."""
     for candidate in (label, unquote(urlparse(url).path.strip("/").rsplit("/", 1)[-1]) if url else ""):
         txt = _clean_text(candidate)
         if not txt:
             continue
         m = re.search(
-            r"(?:cap(?:[íi]tulo)?|chapter|ch|ep(?:isodio)?)[.\s_-]*#?\s*(\d+(?:[.,]\d+)?)",
+            r"(?:cap(?:[íi]tulo)?|chapter|ch|ep(?:isodio)?)[.\s_-]*#?\s*(\d+(?:[.,-]\d+)?)",
             txt,
             re.IGNORECASE,
         )
         if m:
-            try:
-                return float(m.group(1).replace(",", "."))
-            except ValueError:
-                pass
-        m2 = re.match(r"^\s*#?\s*(\d+(?:[.,]\d+)?)\b", txt)
+            raw_num = m.group(1).replace(",", ".").replace("-", ".")
+            if raw_num.count(".") <= 1:
+                try:
+                    return float(raw_num)
+                except ValueError:
+                    pass
+        m2 = re.match(r"^\s*#?\s*(\d+(?:[.,-]\d+)?)(?:\s|$)", txt)
         if m2:
-            try:
-                return float(m2.group(1).replace(",", "."))
-            except ValueError:
-                pass
+            raw_num = m2.group(1).replace(",", ".").replace("-", ".")
+            if raw_num.count(".") <= 1:
+                try:
+                    return float(raw_num)
+                except ValueError:
+                    pass
     return None
 
 
@@ -419,9 +430,14 @@ async def _get_shared_curl_session() -> Any | None:
         return sess
     from curl_cffi.requests import AsyncSession  # type: ignore
 
-    sess = AsyncSession(impersonate="chrome124", timeout=22)
-    _SHARED_CURL_SESSIONS[loop] = sess
-    return sess
+    for imp in ("chrome", "chrome124"):
+        try:
+            sess = AsyncSession(impersonate=imp, timeout=22)
+            _SHARED_CURL_SESSIONS[loop] = sess
+            return sess
+        except Exception as exc:
+            logger.debug("curl_cffi impersonate=%s falló: %s", imp, exc)
+    return None
 
 
 async def close_shared_submanhwa_sessions() -> None:
@@ -441,28 +457,76 @@ async def close_shared_submanhwa_sessions() -> None:
                 logger.warning("Error cerrando sesión curl_cffi de SubManhwa: %s", exc)
 
 
-async def _fetch_via_chromium_and_cookies(url: str, *, timeout_sec: float = 28.0) -> str:
-    """Resuelve desafío Cloudflare con Playwright Chromium y guarda cookies en net_guard."""
+_STEALTH_INIT_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+window.chrome = window.chrome || { runtime: {} };
+Object.defineProperty(navigator, 'languages', {get: () => ['es-ES', 'es', 'en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+"""
+
+
+async def _try_click_cf_turnstile(page: Any) -> None:
+    """Intenta interactuar suavemente con el iframe de Cloudflare Turnstile si está presente."""
+    try:
+        for frame in getattr(page, "frames", []):
+            f_url = str(getattr(frame, "url", "") or "").lower()
+            if "challenges.cloudflare.com" not in f_url and "turnstile" not in f_url:
+                continue
+            frame_el = await frame.frame_element()
+            box = await frame_el.bounding_box() if frame_el else None
+            if box and box.get("width", 0) > 20 and box.get("height", 0) > 20:
+                cx = box["x"] + min(34.0, box["width"] * 0.2)
+                cy = box["y"] + box["height"] * 0.5
+                await page.mouse.move(cx - 12, cy + 5)
+                await asyncio.sleep(0.15)
+                await page.mouse.move(cx, cy)
+                await page.mouse.click(cx, cy)
+                return
+    except Exception as exc:
+        logger.debug("Interacción Turnstile opcional falló: %s", exc)
+
+
+async def _fetch_via_chromium_and_cookies(
+    url: str,
+    *,
+    timeout_sec: float = 32.0,
+) -> str:
+    """Resuelve desafío Cloudflare con Chromium persistente stealth y guarda cookies + UA real."""
+    global _ACTIVE_UA, _CHROMIUM_UA_CACHED
     if not is_playwright_available():
         return ""
     base = _disk_base_dir()
+    _register_local_site_packages(base)
     import os
 
-    os.environ.update(build_disk_safe_env(base / "bin"))
+    safe_env = build_disk_safe_env(base / "bin")
+    os.environ.update(safe_env)
     exe_path = find_playwright_chromium_executable(base)
-    if exe_path and find_missing_shared_libs(exe_path):
+    if exe_path and find_missing_shared_libs(exe_path, safe_env):
         return ""
 
     from playwright.async_api import async_playwright  # type: ignore
 
+    user_data_dir = Path(safe_env["TMPDIR"]) / "pw_submanhwa_profile"
+    user_data_dir.mkdir(parents=True, exist_ok=True)
     proxy_cfg = net_guard.playwright_proxy_config(net_guard.get_active_proxy(url))
+
     async with async_playwright() as p:
         launch_kw: dict[str, Any] = {
             "headless": True,
+            "env": safe_env,
+            "locale": "es-ES",
+            "viewport": {"width": 1280, "height": 720},
+            "ignore_https_errors": True,
+            "extra_http_headers": {
+                "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
             "args": [
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--window-size=1280,720",
                 "--disable-blink-features=AutomationControlled",
             ],
         }
@@ -470,9 +534,30 @@ async def _fetch_via_chromium_and_cookies(url: str, *, timeout_sec: float = 28.0
             launch_kw["executable_path"] = str(exe_path)
         if proxy_cfg:
             launch_kw["proxy"] = proxy_cfg
-        browser = await p.chromium.launch(**launch_kw)
+
+        if not _CHROMIUM_UA_CACHED:
+            probe_ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
+            try:
+                probe_page = probe_ctx.pages[0] if probe_ctx.pages else await probe_ctx.new_page()
+                raw_ua = str(await probe_page.evaluate("navigator.userAgent") or "")
+                if raw_ua:
+                    _CHROMIUM_UA_CACHED = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                    _ACTIVE_UA = _CHROMIUM_UA_CACHED
+            except Exception as ua_exc:
+                logger.debug("No se pudo detectar UA real de Chromium: %s", ua_exc)
+            finally:
+                try:
+                    await probe_ctx.close()
+                except Exception as close_exc:
+                    logger.debug("Error cerrando sonda UA Chromium: %s", close_exc)
+
+        if _CHROMIUM_UA_CACHED:
+            launch_kw["user_agent"] = _CHROMIUM_UA_CACHED
+            _ACTIVE_UA = _CHROMIUM_UA_CACHED
+
+        ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
         try:
-            ctx = await browser.new_context(user_agent=_UA, locale="es-ES")
+            await ctx.add_init_script(_STEALTH_INIT_JS)
             saved_cookies = net_guard.get_cookie_list_for_url(url)
             if saved_cookies:
                 pw_cookies = []
@@ -490,18 +575,38 @@ async def _fetch_via_chromium_and_cookies(url: str, *, timeout_sec: float = 28.0
                     except Exception as exc:
                         logger.warning("No se pudieron inyectar cookies en Playwright SubManhwa: %s", exc)
 
-            page = await ctx.new_page()
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-            for _ in range(8):
-                content = await page.content()
+            deadline = time.monotonic() + max(16.0, timeout_sec - 4.0)
+            clicked_turnstile = False
+            cleared = False
+            final_html = ""
+            while time.monotonic() < deadline:
+                try:
+                    content = await page.content()
+                except Exception as nav_exc:
+                    logger.debug("Lectura DOM durante redirección Cloudflare: %s", nav_exc)
+                    await asyncio.sleep(0.8)
+                    continue
                 if content and not _is_cf_challenge(200, content):
+                    final_html = content
+                    cleared = True
                     break
-                await asyncio.sleep(1.5)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
-            except Exception as exc:
-                logger.warning("Espera networkidle Playwright SubManhwa expiró: %s", exc)
-            final_html = await page.content()
+                if not clicked_turnstile and time.monotonic() + 12.0 < deadline:
+                    await _try_click_cf_turnstile(page)
+                    clicked_turnstile = True
+                await asyncio.sleep(1.2)
+
+            if cleared:
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=2500)
+                except Exception as exc:
+                    logger.debug("Espera breve networkidle SubManhwa: %s", exc)
+                try:
+                    final_html = await page.content()
+                except Exception as exc:
+                    logger.debug("Relectura final DOM SubManhwa falló: %s", exc)
+
             try:
                 ck_list = await ctx.cookies()
                 if ck_list:
@@ -511,9 +616,75 @@ async def _fetch_via_chromium_and_cookies(url: str, *, timeout_sec: float = 28.0
             return final_html or ""
         finally:
             try:
-                await browser.close()
+                await ctx.close()
             except Exception as exc:
-                logger.warning("Error cerrando navegador Playwright SubManhwa: %s", exc)
+                logger.warning("Error cerrando contexto Playwright SubManhwa: %s", exc)
+
+
+async def _fetch_binary_via_chromium(
+    url: str,
+    *,
+    referer: str = SUBMANHWA_BASE,
+    timeout_sec: float = 25.0,
+) -> tuple[bytes, str] | None:
+    """Descarga una imagen usando la sesión persistente de Chromium si Cloudflare bloquea HTTP directo."""
+    if not is_playwright_available():
+        return None
+    base = _disk_base_dir()
+    _register_local_site_packages(base)
+    import os
+
+    safe_env = build_disk_safe_env(base / "bin")
+    os.environ.update(safe_env)
+    exe_path = find_playwright_chromium_executable(base)
+    if exe_path and find_missing_shared_libs(exe_path, safe_env):
+        return None
+
+    from playwright.async_api import async_playwright  # type: ignore
+
+    user_data_dir = Path(safe_env["TMPDIR"]) / "pw_submanhwa_profile"
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    proxy_cfg = net_guard.playwright_proxy_config(net_guard.get_active_proxy(url))
+
+    async with async_playwright() as p:
+        launch_kw: dict[str, Any] = {
+            "headless": True,
+            "env": safe_env,
+            "ignore_https_errors": True,
+            "args": [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        }
+        if exe_path:
+            launch_kw["executable_path"] = str(exe_path)
+        if proxy_cfg:
+            launch_kw["proxy"] = proxy_cfg
+        if _CHROMIUM_UA_CACHED:
+            launch_kw["user_agent"] = _CHROMIUM_UA_CACHED
+        ctx = await p.chromium.launch_persistent_context(str(user_data_dir), **launch_kw)
+        try:
+            resp = await ctx.request.get(
+                url,
+                headers={"Referer": referer or SUBMANHWA_BASE, "User-Agent": _ACTIVE_UA},
+                timeout=int(timeout_sec * 1000),
+            )
+            if resp.status < 400:
+                data = await resp.body()
+                ctype = str((resp.headers or {}).get("content-type") or "")
+                if detect_image_extension(data, url, ctype):
+                    return data, ctype
+        except Exception as exc:
+            logger.debug("Playwright binary GET %s falló: %s", url[:80], exc)
+        finally:
+            try:
+                await ctx.close()
+            except Exception as exc:
+                logger.warning("Error cerrando contexto binario Playwright SubManhwa: %s", exc)
+    return None
 
 
 def _cookie_header(url: str) -> str:
@@ -526,12 +697,14 @@ async def _fetch_submanhwa_html(
     *,
     referer: str = SUBMANHWA_BASE,
     timeout_sec: float = 20.0,
+    allow_playwright: bool = True,
+    report_block: bool = True,
 ) -> str:
     safe_u = _validate_external_url(url)
     await net_guard.acquire_domain_slot(safe_u, min_delay_override=0.35)
     proxy_u = net_guard.get_active_proxy(safe_u)
     hdrs = {
-        "User-Agent": _UA,
+        "User-Agent": _ACTIVE_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "Referer": referer or SUBMANHWA_BASE,
@@ -588,16 +761,16 @@ async def _fetch_submanhwa_html(
     except Exception as exc:
         logger.debug("aiohttp GET %s falló: %s", safe_u[:80], exc)
 
-    if is_playwright_available():
+    if allow_playwright and is_playwright_available():
         try:
-            pw_html = await _fetch_via_chromium_and_cookies(safe_u, timeout_sec=min(30.0, timeout_sec + 10.0))
+            pw_html = await _fetch_via_chromium_and_cookies(safe_u, timeout_sec=min(34.0, timeout_sec + 12.0))
             if pw_html and not _is_cf_challenge(200, pw_html):
                 net_guard.report_domain_success(safe_u)
                 return pw_html
         except Exception as exc:
             logger.warning("Playwright SubManhwa falló (%s): %s", safe_u[:80], exc)
 
-    if status_code in {403, 429, 503}:
+    if report_block and status_code in {403, 429, 503}:
         net_guard.report_domain_block(safe_u, status_code=status_code, reason="SubManhwa HTTP block")
         if proxy_u:
             net_guard.rotate_proxy(proxy_u, reason=f"HTTP {status_code}")
@@ -620,7 +793,7 @@ async def _post_submanhwa_form(
     await net_guard.acquire_domain_slot(safe_u, min_delay_override=0.3)
     proxy_u = net_guard.get_active_proxy(safe_u)
     hdrs = {
-        "User-Agent": _UA,
+        "User-Agent": _ACTIVE_UA,
         "Accept": "*/*",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "Referer": referer or SUBMANHWA_BASE,
@@ -683,7 +856,7 @@ async def _fetch_submanhwa_binary(
     safe_u = _validate_external_url(url)
     proxy_u = net_guard.get_active_proxy(safe_u)
     hdrs = {
-        "User-Agent": _UA,
+        "User-Agent": _ACTIVE_UA,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "Referer": referer or SUBMANHWA_BASE,
@@ -715,6 +888,7 @@ async def _fetch_submanhwa_binary(
     get_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
     if proxy_u:
         get_kw["proxy"] = proxy_u
+    blocked_status = 0
     try:
         if shared_sess is not None:
             async with shared_sess.get(safe_u, **get_kw) as resp:
@@ -723,7 +897,7 @@ async def _fetch_submanhwa_binary(
                 if resp.status < 400 and detect_image_extension(data, safe_u, ctype):
                     return data, ctype
                 if resp.status in {403, 503}:
-                    raise RuntimeError(f"HTTP {resp.status} descargando imagen")
+                    blocked_status = resp.status
         else:
             timeout = aiohttp.ClientTimeout(total=timeout_sec)
             async with aiohttp.ClientSession(timeout=timeout) as sess:
@@ -733,11 +907,17 @@ async def _fetch_submanhwa_binary(
                     if resp.status < 400 and detect_image_extension(data, safe_u, ctype):
                         return data, ctype
                     if resp.status in {403, 503}:
-                        raise RuntimeError(f"HTTP {resp.status} descargando imagen")
-    except RuntimeError:
-        raise
+                        blocked_status = resp.status
     except Exception as exc:
         logger.debug("aiohttp bin %s falló: %s", safe_u[:80], exc)
+
+    if is_playwright_available():
+        pw_bin = await _fetch_binary_via_chromium(safe_u, referer=referer, timeout_sec=timeout_sec)
+        if pw_bin is not None:
+            return pw_bin
+
+    if blocked_status:
+        raise RuntimeError(f"HTTP {blocked_status} descargando imagen")
     raise RuntimeError(f"No se pudo descargar imagen válida desde {safe_u[:80]}")
 
 
@@ -1025,8 +1205,238 @@ def _has_next_search_page(html_text: str, current_page: int) -> bool:
     return False
 
 
+_SPANISH_STOPWORDS: frozenset[str] = frozenset({
+    "de", "del", "la", "el", "los", "las", "un", "una", "unos", "unas",
+    "y", "e", "o", "u", "a", "en", "con", "por", "para", "al", "lo", "su",
+})
+
+
+def _norm_ascii_tokens(raw: str) -> list[str]:
+    norm = unicodedata.normalize("NFD", raw or "")
+    stripped = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
+    return [tok for tok in re.split(r"[^a-z0-9]+", stripped.lower()) if tok]
+
+
+def _slug_to_display_title(slug: str) -> str:
+    words = [w for w in (slug or "").split("-") if w]
+    if not words:
+        return "Manga SubManhwa"
+    return " ".join(w if w.isdigit() else w.capitalize() for w in words)
+
+
+async def _fetch_sitemap_xml(url: str, *, timeout_sec: float = 12.0) -> str:
+    """Descarga sitemaps XML de SubManhwa vía HTTP directo sin disparar cooldown anti-bloqueo."""
+    safe_u = _validate_external_url(url)
+    hdrs = {
+        "User-Agent": _ACTIVE_UA,
+        "Accept": "application/xml,text/xml,*/*;q=0.8",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    }
+    proxy_u = net_guard.get_active_proxy(safe_u)
+    shared_sess = await _get_shared_aiohttp_session()
+    get_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+    if proxy_u:
+        get_kw["proxy"] = proxy_u
+    try:
+        if shared_sess is not None:
+            async with shared_sess.get(safe_u, **get_kw) as resp:
+                if resp.status == 200:
+                    txt = (await resp.read()).decode("utf-8", errors="replace")
+                    if "<sitemap" in txt or "<urlset" in txt:
+                        return txt
+        else:
+            timeout = aiohttp.ClientTimeout(total=timeout_sec)
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(safe_u, **get_kw) as resp:
+                    if resp.status == 200:
+                        txt = (await resp.read()).decode("utf-8", errors="replace")
+                        if "<sitemap" in txt or "<urlset" in txt:
+                            return txt
+    except Exception as exc:
+        logger.debug("Sitemap GET %s falló: %s", safe_u[:80], exc)
+    return ""
+
+
+async def _get_sitemap_catalog() -> list[tuple[str, str]]:
+    """Obtiene y cachea el catálogo completo de mangas desde sitemap.xml (sin Cloudflare)."""
+    global _SITEMAP_CATALOG_CACHE
+    now = time.monotonic()
+    if _SITEMAP_CATALOG_CACHE is not None and now - _SITEMAP_CATALOG_CACHE[0] < _SITEMAP_CATALOG_TTL_SEC:
+        return _SITEMAP_CATALOG_CACHE[1]
+
+    idx_xml = await _fetch_sitemap_xml(f"{SUBMANHWA_BASE}/sitemap.xml")
+    if not idx_xml:
+        return []
+    sub_urls = re.findall(
+        r"<loc>(https://submanhwa\.com/manga_page_\d+/sitemap\.xml)</loc>",
+        idx_xml,
+        re.IGNORECASE,
+    )
+    if not sub_urls:
+        return []
+
+    sem = asyncio.Semaphore(8)
+
+    async def _fetch_sub(sm_url: str) -> str:
+        async with sem:
+            return await _fetch_sitemap_xml(sm_url)
+
+    pages_xml = await asyncio.gather(*(_fetch_sub(u) for u in sub_urls), return_exceptions=True)
+    catalog: list[tuple[str, str]] = []
+    seen_slugs: set[str] = set()
+    entry_re = re.compile(
+        r"<sitemap>\s*<loc>https://submanhwa\.com/([^<]+)/sitemap\.xml</loc>(?:\s*<lastmod>([^<]*)</lastmod>)?",
+        re.IGNORECASE,
+    )
+    for page_res in pages_xml:
+        if not isinstance(page_res, str) or not page_res:
+            continue
+        for slug, lastmod in entry_re.findall(page_res):
+            clean_slug = slug.strip().strip("/")
+            if not clean_slug or "/" in clean_slug or clean_slug in seen_slugs:
+                continue
+            seen_slugs.add(clean_slug)
+            catalog.append((clean_slug, (lastmod or "").strip()))
+
+    if catalog:
+        _SITEMAP_CATALOG_CACHE = (time.monotonic(), catalog)
+    return catalog
+
+
+def _score_sitemap_match(
+    q_slug_phrase: str,
+    content_tokens: list[str],
+    slug: str,
+) -> tuple[int, int, int, int] | None:
+    slug_low = slug.lower()
+    slug_tokens = _norm_ascii_tokens(slug_low)
+    if not slug_tokens:
+        return None
+    slug_set = set(slug_tokens)
+
+    exact_phrase = 1 if (q_slug_phrase and q_slug_phrase in slug_low) else 0
+    matched = 0
+    stem_hits = 0
+    for tok in content_tokens:
+        if tok in slug_set:
+            matched += 1
+        elif len(tok) >= 4 and any(st == tok or st.startswith(tok[:-1]) for st in slug_tokens):
+            stem_hits += 1
+
+    effective_hits = matched + (0.85 * stem_hits)
+    if effective_hits <= 0 and not exact_phrase:
+        return None
+
+    total_ct = len(content_tokens)
+    if total_ct == 1:
+        if matched == 0 and stem_hits == 0:
+            return None
+    elif total_ct >= 2:
+        min_needed = 2 if total_ct <= 3 else max(2, (total_ct + 1) // 2)
+        if not exact_phrase and (matched + stem_hits) < min_needed:
+            return None
+
+    all_matched = 1 if (matched == total_ct and total_ct > 0) else 0
+    return (
+        exact_phrase,
+        all_matched,
+        int(round(effective_hits * 100)),
+        -len(slug_tokens),
+    )
+
+
+async def _search_submanhwa_via_sitemap(
+    clean_q: str, *, limit: int = 0
+) -> tuple[bool, list[SubmanhwaSearchResult]]:
+    catalog = await _get_sitemap_catalog()
+    if not catalog:
+        return False, []
+
+    all_q_tokens = _norm_ascii_tokens(clean_q)
+    if not all_q_tokens:
+        return True, []
+    content_tokens = [t for t in all_q_tokens if t not in _SPANISH_STOPWORDS] or all_q_tokens
+    q_slug_phrase = "-".join(all_q_tokens)
+
+    scored: list[tuple[tuple[int, int, int, int, str], SubmanhwaSearchResult]] = []
+    for slug, lastmod in catalog:
+        sc = _score_sitemap_match(q_slug_phrase, content_tokens, slug)
+        if sc is None:
+            continue
+        item = SubmanhwaSearchResult(
+            title=_slug_to_display_title(slug),
+            url=f"{SUBMANHWA_BASE}/serie/{slug}",
+            slug=slug,
+            status=f"Act. {lastmod[:10]}" if lastmod else "",
+        )
+        scored.append(((*sc, lastmod), item))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    results = [item for _, item in scored]
+    if limit > 0:
+        return True, results[:limit]
+    return True, results
+
+
+async def _fetch_manga_chapters_from_sitemap(slug: str) -> tuple[str, list[SubmanhwaChapter]]:
+    """Extrae la URL de serie y todos sus capítulos desde https://submanhwa.com/<slug>/sitemap.xml."""
+    clean_slug = (slug or "").strip().strip("/")
+    if not clean_slug or "/" in clean_slug:
+        return "", []
+    xml_txt = await _fetch_sitemap_xml(f"{SUBMANHWA_BASE}/{clean_slug}/sitemap.xml")
+    if not xml_txt:
+        return "", []
+
+    entries = re.findall(
+        r"<url>\s*<loc>(https://submanhwa\.com/[^<]+)</loc>(?:.*?<lastmod>([^<]*)</lastmod>)?",
+        xml_txt,
+        re.IGNORECASE | re.DOTALL,
+    )
+    series_url = f"{SUBMANHWA_BASE}/serie/{clean_slug}"
+    raw_chaps: list[tuple[float, int, str, str, float | None, str]] = []
+    seen_u: set[str] = set()
+    for order_idx, (loc_u, lastmod) in enumerate(entries):
+        u_clean = loc_u.strip().rstrip("/")
+        if not u_clean:
+            continue
+        if u_clean.lower().endswith(f"/serie/{clean_slug.lower()}"):
+            series_url = u_clean
+            continue
+        nu = u_clean.lower()
+        if nu in seen_u:
+            continue
+        seen_u.add(nu)
+        tail = unquote(urlparse(u_clean).path.strip("/").rsplit("/", 1)[-1])
+        ch_num = _parse_chapter_number(tail, u_clean)
+        lbl = (
+            f"Capítulo {int(round(ch_num))}"
+            if (ch_num is not None and abs(ch_num - round(ch_num)) < 1e-6)
+            else (f"Capítulo {ch_num:g}" if ch_num is not None else tail)
+        )
+        rel_date = (lastmod or "").strip()[:10]
+        sort_num = ch_num if ch_num is not None else float(100000 + order_idx)
+        raw_chaps.append((sort_num, -order_idx, lbl, u_clean, ch_num, rel_date))
+
+    if not raw_chaps:
+        return series_url, []
+
+    raw_chaps.sort(key=lambda t: (t[0], t[1]))
+    chapters = [
+        SubmanhwaChapter(
+            index=idx,
+            label=lbl,
+            url=u_clean,
+            chapter_num=ch_num,
+            title=lbl,
+            release_date=rel_date,
+        )
+        for idx, (_sn, _oi, lbl, u_clean, ch_num, rel_date) in enumerate(raw_chaps, start=1)
+    ]
+    return series_url, chapters
+
+
 async def search_submanhwa(query: str, *, limit: int = 0) -> list[SubmanhwaSearchResult]:
-    """Busca mangas/manhwas en SubManhwa recorriendo todas las páginas disponibles."""
+    """Busca mangas/manhwas en SubManhwa (vía catálogo sitemap sin Cloudflare + fallback HTML)."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
@@ -1037,8 +1447,13 @@ async def search_submanhwa(query: str, *, limit: int = 0) -> list[SubmanhwaSearc
     if cached is not None:
         return list(cached[1])
 
-    q_enc = quote_plus(clean_q)
     max_results = int(limit or 0)
+    catalog_loaded, sitemap_results = await _search_submanhwa_via_sitemap(clean_q, limit=max_results)
+    if catalog_loaded:
+        _SEARCH_CACHE[cache_key] = (time.monotonic(), list(sitemap_results))
+        return sitemap_results
+
+    q_enc = quote_plus(clean_q)
     all_results: list[SubmanhwaSearchResult] = []
     seen_urls: set[str] = set()
 
@@ -1210,7 +1625,7 @@ def _extract_madara_manga_id(html_text: str) -> str:
 
 
 async def fetch_submanhwa_manga(url: str) -> SubmanhwaManga:
-    """Obtiene la ficha de una obra de SubManhwa con todos sus capítulos (HTML o AJAX Madara)."""
+    """Obtiene la ficha de una obra de SubManhwa con todos sus capítulos (sitemap + HTML/AJAX)."""
     safe_u = _validate_external_url(url)
     cache_key = safe_u.rstrip("/").lower()
     _prune_cache(_MANGA_CACHE, _MANGA_TTL_SEC)
@@ -1218,17 +1633,53 @@ async def fetch_submanhwa_manga(url: str) -> SubmanhwaManga:
     if cached is not None:
         return cached[1]
 
-    # Si pasaron la URL de un capítulo directamente, primero intentamos subir a la serie padre
+    slug = _extract_slug_from_url(safe_u)
     target_url = safe_u
     if is_submanhwa_chapter_url(safe_u):
-        ch_info = await fetch_submanhwa_chapter_images(safe_u)
-        if ch_info.manga_url and not is_submanhwa_chapter_url(ch_info.manga_url):
-            target_url = ch_info.manga_url
+        parsed_u = urlparse(safe_u)
+        segs = [s for s in parsed_u.path.strip("/").split("/") if s]
+        if len(segs) >= 3 and segs[0].lower() in {"serie", "manga", "webtoon", "manhwa", "comic"}:
+            target_url = f"{parsed_u.scheme}://{parsed_u.netloc}/{segs[0]}/{segs[1]}"
+        else:
+            ch_info = await fetch_submanhwa_chapter_images(safe_u)
+            if ch_info.manga_url and not is_submanhwa_chapter_url(ch_info.manga_url):
+                target_url = ch_info.manga_url
+                slug = _extract_slug_from_url(target_url)
 
-    html_text = await _fetch_submanhwa_html(target_url, referer=SUBMANHWA_BASE)
-    manga = parse_submanhwa_manga_html(html_text, target_url)
+    sm_series_url, sm_chapters = await _fetch_manga_chapters_from_sitemap(slug)
+    if sm_series_url and not is_submanhwa_chapter_url(sm_series_url):
+        target_url = sm_series_url
 
-    if not manga.chapters:
+    html_text = ""
+    html_exc: Exception | None = None
+    try:
+        if sm_chapters:
+            html_text = await _fetch_submanhwa_html(
+                target_url,
+                referer=SUBMANHWA_BASE,
+                timeout_sec=8.0,
+                allow_playwright=False,
+                report_block=False,
+            )
+        else:
+            html_text = await _fetch_submanhwa_html(target_url, referer=SUBMANHWA_BASE)
+    except Exception as exc:
+        html_exc = exc
+        if not sm_chapters:
+            raise
+        logger.debug("Enriquecimiento HTML omitido para %s (usando sitemap): %s", target_url[:70], exc)
+
+    if html_text:
+        manga = parse_submanhwa_manga_html(html_text, target_url)
+    else:
+        manga = SubmanhwaManga(
+            title=_slug_to_display_title(slug),
+            url=target_url,
+            slug=slug,
+            chapters=sm_chapters,
+        )
+
+    if not manga.chapters and html_text:
         # Fallback AJAX típico de Madara: POST <serie>/ajax/chapters/ o admin-ajax.php
         ajax_html = await _post_submanhwa_form(
             f"{target_url.rstrip('/')}/ajax/chapters/",
@@ -1249,6 +1700,11 @@ async def fetch_submanhwa_manga(url: str) -> SubmanhwaManga:
                     manga.chapters = _extract_chapters_from_soup(
                         _parse_html_tree(ajax_html2), target_url
                     )
+
+    if not manga.chapters and sm_chapters:
+        manga.chapters = sm_chapters
+    elif not manga.chapters and html_exc is not None:
+        raise html_exc
 
     if manga.chapters:
         _MANGA_CACHE[cache_key] = (time.monotonic(), manga)
@@ -1293,8 +1749,12 @@ def parse_submanhwa_chapter_html(html_text: str, chapter_url: str) -> SubmanhwaC
     ch_num = _parse_chapter_number(ch_label, chapter_url)
 
     img_tags = soup.select(
-        ".reading-content img, .page-break img, #readerarea img, img.wp-manga-chapter-img"
+        ".reading-content img, .page-break img, #readerarea img, img.wp-manga-chapter-img, "
+        ".reader-content img, #reader img, .chapter-content img, #chapter-images img, "
+        ".chapter-images img, .container-reader img, main img"
     )
+    if not img_tags:
+        img_tags = soup.select("img")
     images: list[str] = []
     seen_imgs: set[str] = set()
     for img in img_tags:
@@ -1616,10 +2076,14 @@ async def download_chapters_to_zip_pack(
 
     await asyncio.to_thread(_pack_zip)
     for cp in cbz_paths:
-        with contextlib.suppress(OSError):
+        try:
             cp.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
+        except OSError as exc:
+            logger.debug("No se pudo borrar CBZ temporal %s: %s", cp.name, exc)
+    try:
         cbz_stage_dir.rmdir()
+    except OSError as exc:
+        logger.debug("No se pudo limpiar carpeta temporal %s: %s", cbz_stage_dir.name, exc)
 
     return SubmanhwaPackResult(
         output_path=zip_path,

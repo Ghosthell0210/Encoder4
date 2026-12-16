@@ -12,6 +12,7 @@ from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.donghua_search import DonghuaSearchResult, search_donghuas
 from core.mega_mkv import MegaMkvSearchResult, search_mega_mkv
+from core.submanhwa import SubmanhwaSearchResult, search_submanhwa
 
 logger = logging.getLogger("hydrocompress.unified_search")
 
@@ -25,6 +26,7 @@ _SITE_BADGES: dict[str, str] = {
     "seriesdonghua": "🐉",
     "donghualife": "🐲",
     "xiansear": "⚔️",
+    "submanhwa": "📖",
 }
 
 _SITE_LABELS: dict[str, str] = {
@@ -35,6 +37,7 @@ _SITE_LABELS: dict[str, str] = {
     "seriesdonghua": "SeriesDonghua",
     "donghualife": "DonghuaLife",
     "xiansear": "Xiansear",
+    "submanhwa": "SubManhwa",
 }
 
 _SITE_ID_PREFIX: dict[str, str] = {
@@ -114,6 +117,7 @@ async def search_unified(
     want_ayt = source in {"all", "animeyt"}
     want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
+    want_smh = source in {"all", "submanhwa"}
     dgh_site = source if source in DONGHUA_SITES else "all"
 
     ccv_task = search_compucalitv(clean_q, limit=0) if want_ccv else asyncio.sleep(0, result=[])
@@ -125,13 +129,15 @@ async def search_unified(
         if want_dgh
         else asyncio.sleep(0, result=[])
     )
+    smh_task = search_submanhwa(clean_q, limit=0) if want_smh else asyncio.sleep(0, result=[])
 
-    ccv_res, mmkv_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
+    ccv_res, mmkv_res, ayt_res, afv_res, dgh_res, smh_res = await asyncio.gather(
         ccv_task,
         mmkv_task,
         ayt_task,
         afv_task,
         dgh_task,
+        smh_task,
         return_exceptions=True,
     )
 
@@ -245,6 +251,27 @@ async def search_unified(
     elif isinstance(dgh_res, Exception):
         logger.debug("Error buscando en donghuas (%s): %s", clean_q, dgh_res)
 
+    smh_items: list[UnifiedSearchItem] = []
+    if isinstance(smh_res, list):
+        for idx_sm, r in enumerate(smh_res, start=1):
+            if not isinstance(r, SubmanhwaSearchResult):
+                continue
+            ov_txt = f"Último: {r.latest_chapter}" if r.latest_chapter else r.status
+            smh_items.append(
+                UnifiedSearchItem(
+                    source_site="submanhwa",
+                    item_id=f"sm_{idx_sm}",
+                    title=r.title,
+                    url=r.url,
+                    post_type="manga",
+                    rating=r.rating,
+                    overview=ov_txt,
+                    poster_url=r.poster_url,
+                )
+            )
+    elif isinstance(smh_res, Exception):
+        logger.debug("Error buscando en SubManhwa (%s): %s", clean_q, smh_res)
+
     # Intercalar por relevancia y diversidad de fuente para que todos los catálogos brillen arriba
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
@@ -254,6 +281,7 @@ async def search_unified(
         dgh_buckets["seriesdonghua"],
         dgh_buckets["donghualife"],
         dgh_buckets["xiansear"],
+        smh_items,
     ]
     for bucket in all_buckets:
         bucket.sort(key=lambda it: _relevance_score(clean_q, it.title, it.source_site), reverse=True)

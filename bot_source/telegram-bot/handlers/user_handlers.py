@@ -127,6 +127,14 @@ except ImportError:
         return "", ""
 
 try:
+    from core.submanhwa import is_submanhwa_url
+    from handlers.manga_handlers import open_submanhwa_url
+except ImportError:
+    open_submanhwa_url = None  # type: ignore
+    def is_submanhwa_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
     from core.apk_stores import (
         ApkAppDetails,
         ApkSearchResult,
@@ -384,9 +392,10 @@ def register_user_handlers(
             f"`{DIVIDER}`\n"
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
-            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas**\n"
+            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas + SubManhwa**\n"
             "• `/youtube <consulta>` o `@bot <consulta>` → Buscar en **YouTube** (calidad o Audio MP3)\n"
             "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
+            "• `/manga <nombre>` → Buscar manga/manhwa en **SubManhwa** y bajar capítulos en `.cbz` o `.zip`\n"
             "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
             "• `/pcgames <nombre>` → Buscar y descargar juegos PC de **Gamezfull** (con ficha y servidores)\n"
             "• `/libros <consulta>` → Buscar y bajar libros legales en español (`titulo:`, `autor:`, `tema:`)\n"
@@ -1763,11 +1772,24 @@ def register_user_handlers(
             )
             return
 
+        if is_submanhwa_url(url) and open_submanhwa_url is not None:
+            wait_manga = wait_msg or await anchor_msg.reply_text("📖 **Cargando manga desde SubManhwa...**")
+            await open_submanhwa_url(
+                anchor_msg,
+                user_id,
+                user_label,
+                chat_id,
+                url,
+                wait_msg=wait_manga,
+            )
+            return
+
         likely_series = (
             (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url))
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
+            and not is_submanhwa_url(url)
             and not is_non_video_file("", url)
         )
         if wait_msg is None:
@@ -2430,11 +2452,12 @@ def register_user_handlers(
         start = safe_page * per_page
         page_items = filtered[start : start + per_page]
         src_lbl = {
-            "all": "Todo (Cine, Series, Anime y Donghuas)",
+            "all": "Todo (Cine, Series, Anime, Donghuas y Manga)",
             "compucalitv": "CompucaliTV",
             "mega_mkv": "Mega-MKV",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
+            "submanhwa": "SubManhwa",
             "donghuas": "Donghuas (3 webs)",
             "seriesdonghua": "SeriesDonghua",
             "donghualife": "DonghuaLife",
@@ -2464,13 +2487,13 @@ def register_user_handlers(
             return
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y Donghuas...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas y SubManhwa...**",
         )
         items = await search_unified(clean_q, source="all", limit=0)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV ni Donghuas.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas ni SubManhwa.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -2504,9 +2527,9 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + Mega-MKV + AnimeYT + AnimeFLV + Donghuas)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + Mega-MKV + AnimeYT + AnimeFLV + Donghuas + SubManhwa)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
+                "Envíame ahora el **nombre de la película, serie, anime, donghua o manga** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
             )
             return
@@ -2938,7 +2961,7 @@ def register_user_handlers(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
-                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "estrenos", "novedades",
+                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "manga", "manhwa", "submanhwa", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",

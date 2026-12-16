@@ -93,6 +93,7 @@ from core.ffmpeg_bootstrap import (
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.books_search import close_shared_books_sessions
+from core.submanhwa import close_shared_submanhwa_sessions
 from core.job_log_capture import install_job_log_handler
 from core.live_monitor import LiveChannelMonitor
 from core.logger_setup import setup_logging
@@ -103,6 +104,7 @@ from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.books_handlers import register_books_handlers
+from handlers.manga_handlers import register_manga_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
@@ -124,9 +126,10 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV y Donghuas"),
+    BotCommand("buscar", "Buscar en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas y SubManhwa"),
     BotCommand("youtube", "Buscar videos en YouTube (calidad o MP3)"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
+    BotCommand("manga", "Buscar manga/manhwa en SubManhwa y bajar en CBZ/ZIP"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
     BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull y DODI)"),
     BotCommand("libros", "Buscar y descargar libros legales en español"),
@@ -436,6 +439,7 @@ async def main() -> None:
     )
     register_pcgames_handlers(app, config, db, queue_mgr)
     register_books_handlers(app, config, db, queue_mgr)
+    register_manga_handlers(app, config, db, queue_mgr)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
@@ -502,6 +506,7 @@ async def main() -> None:
         await user_session.stop()
         await app.stop()
         await close_shared_books_sessions()
+        await close_shared_submanhwa_sessions()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

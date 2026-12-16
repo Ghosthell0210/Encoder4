@@ -1316,6 +1316,9 @@ def build_unified_search_keyboard(
         [
             InlineKeyboardButton(_src_lbl("mega_mkv", "Mega-MKV"), callback_data=f"uni:flt:{search_id}:mega_mkv"),
             InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
+            InlineKeyboardButton(_src_lbl("submanhwa", "📖 SubManhwa"), callback_data=f"uni:flt:{search_id}:submanhwa"),
+        ],
+        [
             InlineKeyboardButton(
                 f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
                 callback_data=f"uni:flt:{search_id}:donghuas",

@@ -76,6 +76,17 @@ except ImportError:
     list_mega_mkv_server_candidates = None  # type: ignore
     def is_mega_mkv_url(url: str) -> bool:  # type: ignore
         return False
+
+try:
+    from core.submanhwa import (
+        SubmanhwaChapter,
+        download_chapters_to_zip_pack,
+        download_submanhwa_poster,
+    )
+except ImportError:
+    SubmanhwaChapter = None  # type: ignore
+    download_chapters_to_zip_pack = None  # type: ignore
+    download_submanhwa_poster = None  # type: ignore
 from core.ui_helpers import (
     DIVIDER,
     ProgressUpdater,
@@ -438,6 +449,33 @@ def _build_delivery_caption(
             rem = 1010 - len(cand_cap)
             if rem > 48:
                 lines.append(f"• **Descripción:** {safe_code_words(overview, min(380, rem - 18))}")
+        return "\n".join(lines)[:1020]
+
+    is_manga_job = (
+        str(meta.get("category") or "").strip().lower() == "manga"
+        or output_path.suffix.lower() in {".cbz", ".cbr"}
+    )
+    if is_manga_job:
+        manga_title = title_raw or Path(job.filename).stem or "Manga"
+        ch_lbl = str(meta.get("manga_selection_label") or "").strip()
+        ch_packed = int(meta.get("manga_chapters_packed") or 1)
+        tot_pages = int(meta.get("manga_total_pages") or 0)
+        fmt_lbl = (
+            f"ZIP ({ch_packed} .cbz adentro)"
+            if output_path.suffix.lower() == ".zip"
+            else "CBZ"
+        )
+        lines = [f"📖 **{safe_code_words(manga_title, 85)}**"]
+        if ch_lbl:
+            lines.append(f"• **Capítulos:** `{safe_code_words(ch_lbl, 64)}`")
+        if job.filename:
+            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 90)}`")
+        fmt_line = f"• **Formato:** `{fmt_lbl}`"
+        if tot_pages > 0:
+            fmt_line += f" · **Páginas:** `{tot_pages}`"
+        lines.append(fmt_line)
+        lines.append("• **Fuente:** `SubManhwa`")
+        lines.append(f"• **Peso:** `{human_size(out_size)}` · **Tiempo:** `{human_duration(elapsed)}`")
         return "\n".join(lines)[:1020]
 
     if title_raw:
@@ -1613,7 +1651,98 @@ class QueueManager:
                 )
             elif job.source_url:
                 res_lbl = self._job_res_label(job)
-                if job.try_dvr:
+                job_meta = job.media_meta if isinstance(job.media_meta, dict) else {}
+                if (
+                    str(job_meta.get("category") or "").strip().lower() == "manga"
+                    and isinstance(job_meta.get("manga_chapters"), list)
+                    and download_chapters_to_zip_pack is not None
+                    and SubmanhwaChapter is not None
+                ):
+                    raw_chaps = job_meta["manga_chapters"]
+                    ch_objs = [
+                        SubmanhwaChapter(
+                            index=int(c.get("index") or i),
+                            label=str(c.get("label") or f"Cap. {i}"),
+                            url=str(c.get("url") or job.source_url),
+                            chapter_num=c.get("chapter_num"),
+                            title=str(c.get("title") or ""),
+                            release_date=str(c.get("release_date") or ""),
+                        )
+                        for i, c in enumerate(raw_chaps, start=1)
+                        if isinstance(c, dict)
+                    ]
+                    manga_title = str(job_meta.get("title") or Path(job.filename).stem or "Manga")
+                    sel_label = str(job_meta.get("manga_selection_label") or "")
+                    job.stage = "Descargando páginas de manga"
+                    await updater.update(
+                        format_progress_card(
+                            title="📖 **Descargando Manga SubManhwa...**",
+                            filename=job.filename,
+                            percent=0.0,
+                            speed_text="Extrayendo capítulos...",
+                            resolution=f"{len(ch_objs)} cap(s)",
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
+                        reply_markup=build_job_cancel_keyboard(job.job_id),
+                        force=True,
+                    )
+
+                    async def _manga_prog(
+                        ch_lbl: str,
+                        done_ch: int,
+                        tot_ch: int,
+                        done_p: int,
+                        tot_p: int,
+                        bytes_done: int,
+                    ) -> None:
+                        if tot_ch > 1:
+                            ch_frac = (done_p / tot_p) if tot_p > 0 else 0.0
+                            pct = min(99.5, ((done_ch + ch_frac) / tot_ch) * 100.0)
+                            extra_s = f"**Capítulo:** `{safe_code(ch_lbl, 28)}` (`{min(done_ch + 1, tot_ch)}/{tot_ch}` · `{done_p}/{tot_p} págs`)"
+                        else:
+                            pct = min(99.5, (done_p / tot_p * 100.0)) if tot_p > 0 else 0.0
+                            extra_s = f"**Capítulo:** `{safe_code(ch_lbl, 28)}` · `{done_p}/{tot_p} págs`"
+                        await updater.update(
+                            format_progress_card(
+                                title="📖 **Empaquetando Manga (CBZ/ZIP)...**",
+                                filename=job.filename,
+                                percent=pct,
+                                done_bytes=bytes_done,
+                                speed_text=f"{done_p}/{tot_p} pág",
+                                resolution="ZIP (.cbz)" if tot_ch > 1 else "CBZ",
+                                extra_line=extra_s,
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
+                            reply_markup=build_job_cancel_keyboard(job.job_id),
+                        )
+
+                    try:
+                        pack_res = await download_chapters_to_zip_pack(
+                            manga_title,
+                            ch_objs,
+                            job_dir / "manga_pack",
+                            selection_label=sel_label,
+                            cancel_event=job.cancel_event,
+                            on_progress=_manga_prog,
+                        )
+                    except asyncio.CancelledError as exc:
+                        raise JobCancelledError("Descarga de manga cancelada por el usuario.") from exc
+
+                    input_path = pack_res.output_path
+                    job.filename = input_path.name
+                    job_meta["manga_total_pages"] = pack_res.total_pages
+                    job_meta["manga_chapters_packed"] = pack_res.chapters_packed
+                    job_meta["manga_pack_mode"] = pack_res.mode
+                    if job.poster_url and download_submanhwa_poster is not None:
+                        dl_p = await download_submanhwa_poster(
+                            job.poster_url, job_dir / "poster_thumb_raw.jpg"
+                        )
+                        if dl_p is not None and dl_p.is_file():
+                            job._poster_card_path = dl_p
+                            (job_dir / "poster_thumb.jpg").write_bytes(dl_p.read_bytes())
+                elif job.try_dvr:
                     job.stage = "Grabando Directo (DVR)"
                     await updater.update(
                         format_progress_card(
@@ -2221,6 +2350,8 @@ class QueueManager:
                         )
                         if dl_thumb:
                             thumb_path = Path(dl_thumb)
+                if thumb_path is None and (job_dir / "poster_thumb.jpg").is_file():
+                    thumb_path = job_dir / "poster_thumb.jpg"
                 if thumb_path is None and job.poster_url:
                     thumb_path = await _download_poster_thumb(job.poster_url, job_dir / "poster_thumb.jpg")
                 if thumb_path is None and output_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:

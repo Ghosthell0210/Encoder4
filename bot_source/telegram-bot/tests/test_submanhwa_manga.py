@@ -620,6 +620,78 @@ class TestSubmanhwaManga(unittest.TestCase):
                 asyncio.run(on_text(MagicMock(), msg))
             mock_open.assert_awaited_once()
 
+    def test_cdp_ua_override_and_turnstile_click(self) -> None:
+        cdp_calls: list[tuple[str, dict]] = []
+
+        class _FakeCDP:
+            async def send(self, method: str, params: dict) -> None:
+                cdp_calls.append((method, params))
+
+        class _FakeCtx:
+            async def new_cdp_session(self, _page) -> _FakeCDP:
+                return _FakeCDP()
+
+        ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/146.0.7680.15 Safari/537.36"
+        )
+        asyncio.run(submanhwa._apply_cdp_user_agent(_FakeCtx(), MagicMock(), ua))
+        self.assertEqual(len(cdp_calls), 1)
+        method, params = cdp_calls[0]
+        self.assertEqual(method, "Emulation.setUserAgentOverride")
+        brands = [b["brand"] for b in params["userAgentMetadata"]["brands"]]
+        self.assertIn("Google Chrome", brands)
+        self.assertNotIn("HeadlessChrome", str(params))
+        self.assertEqual(params["userAgentMetadata"]["brands"][0]["version"], "146")
+
+        # Sin iframe Turnstile -> devuelve False
+        empty_page = MagicMock()
+        empty_page.frames = [MagicMock(url="https://submanhwa.com/serie/x/1")]
+        self.assertFalse(asyncio.run(submanhwa._try_click_cf_turnstile(empty_page)))
+
+        # Con iframe Turnstile visible -> mueve ratón y hace clic, devuelve True
+        cf_el = MagicMock()
+        cf_el.scroll_into_view_if_needed = AsyncMock()
+        cf_el.bounding_box = AsyncMock(return_value={"x": 100.0, "y": 200.0, "width": 300.0, "height": 65.0})
+        cf_frame = MagicMock(url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile")
+        cf_frame.frame_element = AsyncMock(return_value=cf_el)
+
+        cf_page = MagicMock()
+        cf_page.frames = [cf_frame]
+        cf_page.mouse = MagicMock()
+        cf_page.mouse.move = AsyncMock()
+        cf_page.mouse.click = AsyncMock()
+
+        self.assertTrue(asyncio.run(submanhwa._try_click_cf_turnstile(cf_page)))
+        cf_page.mouse.click.assert_awaited_once()
+        cx, cy = cf_page.mouse.click.call_args.args
+        self.assertGreater(cx, 100.0)
+        self.assertLess(cx, 145.0)
+        self.assertAlmostEqual(cy, 232.5, places=1)
+
+    def test_zip_pack_aborts_early_on_consecutive_cf_403(self) -> None:
+        chapters = [
+            submanhwa.SubmanhwaChapter(
+                index=i,
+                label=f"Capítulo {i}",
+                url=f"https://submanhwa.com/serie/obra/{i}",
+                chapter_num=float(i),
+            )
+            for i in range(1, 7)
+        ]
+        fetch_mock = AsyncMock(
+            side_effect=RuntimeError("SubManhwa devolvió HTTP 403 (bloqueo o protección Cloudflare activa).")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(submanhwa, "fetch_submanhwa_chapter_images", fetch_mock),
+                patch.object(submanhwa.asyncio, "sleep", AsyncMock()),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_err:
+                    asyncio.run(submanhwa.download_chapters_to_zip_pack("Obra", chapters, Path(tmp)))
+        self.assertIn("403", str(ctx_err.exception))
+        self.assertEqual(fetch_mock.await_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

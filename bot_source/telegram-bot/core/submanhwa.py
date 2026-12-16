@@ -432,7 +432,10 @@ async def _get_shared_curl_session() -> Any | None:
 
     for imp in ("chrome", "chrome124"):
         try:
-            sess = AsyncSession(impersonate=imp, timeout=22)
+            try:
+                sess = AsyncSession(impersonate=imp, timeout=22, default_headers=False)
+            except TypeError:
+                sess = AsyncSession(impersonate=imp, timeout=22)
             _SHARED_CURL_SESSIONS[loop] = sess
             return sess
         except Exception as exc:
@@ -458,38 +461,97 @@ async def close_shared_submanhwa_sessions() -> None:
 
 
 _STEALTH_INIT_JS = """
-Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-window.chrome = window.chrome || { runtime: {} };
-Object.defineProperty(navigator, 'languages', {get: () => ['es-ES', 'es', 'en-US', 'en']});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+(() => {
+  try {
+    if (navigator.webdriver === true) {
+      Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
+    }
+    if (!window.chrome) {
+      window.chrome = { runtime: {} };
+    }
+    if (!navigator.languages || !navigator.languages.length) {
+      Object.defineProperty(Navigator.prototype, 'languages', {
+        get: () => ['es-ES', 'es', 'en-US', 'en'],
+        configurable: true,
+      });
+    }
+  } catch (_) {}
+})();
 """
 
 
-async def _try_click_cf_turnstile(page: Any) -> None:
-    """Intenta interactuar suavemente con el iframe de Cloudflare Turnstile si está presente."""
+async def _apply_cdp_user_agent(ctx: Any, page: Any, clean_ua: str) -> None:
+    """Alinea User-Agent, Sec-CH-UA y navigator.userAgentData vía CDP sin rastro de HeadlessChrome."""
+    m = re.search(r"Chrome/(\d+)(?:\.([\d.]+))?", clean_ua or "")
+    major_ver = m.group(1) if m else "131"
+    full_ver = f"{major_ver}.{m.group(2)}" if (m and m.group(2)) else f"{major_ver}.0.0.0"
+    try:
+        cdp = await ctx.new_cdp_session(page)
+        await cdp.send(
+            "Emulation.setUserAgentOverride",
+            {
+                "userAgent": clean_ua,
+                "acceptLanguage": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
+                "platform": "Linux x86_64",
+                "userAgentMetadata": {
+                    "brands": [
+                        {"brand": "Chromium", "version": major_ver},
+                        {"brand": "Google Chrome", "version": major_ver},
+                        {"brand": "Not_A Brand", "version": "24"},
+                    ],
+                    "fullVersionList": [
+                        {"brand": "Chromium", "version": full_ver},
+                        {"brand": "Google Chrome", "version": full_ver},
+                        {"brand": "Not_A Brand", "version": "24.0.0.0"},
+                    ],
+                    "platform": "Linux",
+                    "platformVersion": "6.1.0",
+                    "architecture": "x86",
+                    "model": "",
+                    "mobile": False,
+                    "bitness": "64",
+                    "wow64": False,
+                },
+            },
+        )
+    except Exception as exc:
+        logger.debug("Emulation.setUserAgentOverride opcional falló: %s", exc)
+
+
+async def _try_click_cf_turnstile(page: Any) -> bool:
+    """Busca un iframe visible de Cloudflare Turnstile, mueve el cursor y hace clic en el checkbox."""
     try:
         for frame in getattr(page, "frames", []):
             f_url = str(getattr(frame, "url", "") or "").lower()
             if "challenges.cloudflare.com" not in f_url and "turnstile" not in f_url:
                 continue
             frame_el = await frame.frame_element()
-            box = await frame_el.bounding_box() if frame_el else None
-            if box and box.get("width", 0) > 20 and box.get("height", 0) > 20:
-                cx = box["x"] + min(34.0, box["width"] * 0.2)
+            if not frame_el:
+                continue
+            try:
+                await frame_el.scroll_into_view_if_needed(timeout=1500)
+            except Exception as scroll_exc:
+                logger.debug("Scroll Turnstile opcional: %s", scroll_exc)
+            box = await frame_el.bounding_box()
+            if box and box.get("width", 0) >= 60 and box.get("height", 0) >= 30:
+                cx = box["x"] + min(30.0, max(16.0, box["width"] * 0.14))
                 cy = box["y"] + box["height"] * 0.5
-                await page.mouse.move(cx - 12, cy + 5)
-                await asyncio.sleep(0.15)
-                await page.mouse.move(cx, cy)
+                await page.mouse.move(cx - 18, cy + 7, steps=6)
+                await asyncio.sleep(0.18)
+                await page.mouse.move(cx, cy, steps=8)
+                await asyncio.sleep(0.08)
                 await page.mouse.click(cx, cy)
-                return
+                logger.debug("Clic aplicado en iframe Turnstile (%.0fx%.0f)", box["width"], box["height"])
+                return True
     except Exception as exc:
         logger.debug("Interacción Turnstile opcional falló: %s", exc)
+    return False
 
 
 async def _fetch_via_chromium_and_cookies(
     url: str,
     *,
-    timeout_sec: float = 32.0,
+    timeout_sec: float = 34.0,
 ) -> str:
     """Resuelve desafío Cloudflare con Chromium persistente stealth y guarda cookies + UA real."""
     global _ACTIVE_UA, _CHROMIUM_UA_CACHED
@@ -518,9 +580,6 @@ async def _fetch_via_chromium_and_cookies(
             "locale": "es-ES",
             "viewport": {"width": 1280, "height": 720},
             "ignore_https_errors": True,
-            "extra_http_headers": {
-                "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
-            },
             "args": [
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
@@ -528,6 +587,9 @@ async def _fetch_via_chromium_and_cookies(
                 "--disable-gpu",
                 "--window-size=1280,720",
                 "--disable-blink-features=AutomationControlled",
+                "--dns-result-order=ipv4first",
+                "--no-first-run",
+                "--no-default-browser-check",
             ],
         }
         if exe_path:
@@ -576,11 +638,15 @@ async def _fetch_via_chromium_and_cookies(
                         logger.warning("No se pudieron inyectar cookies en Playwright SubManhwa: %s", exc)
 
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await _apply_cdp_user_agent(ctx, page, _ACTIVE_UA)
             await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-            deadline = time.monotonic() + max(16.0, timeout_sec - 4.0)
-            clicked_turnstile = False
+            started_at = time.monotonic()
+            deadline = started_at + max(20.0, timeout_sec - 4.0)
+            turnstile_clicks = 0
+            last_click_ts = 0.0
             cleared = False
             final_html = ""
+            last_content_len = 0
             while time.monotonic() < deadline:
                 try:
                     content = await page.content()
@@ -588,14 +654,21 @@ async def _fetch_via_chromium_and_cookies(
                     logger.debug("Lectura DOM durante redirección Cloudflare: %s", nav_exc)
                     await asyncio.sleep(0.8)
                     continue
+                last_content_len = len(content or "")
                 if content and not _is_cf_challenge(200, content):
                     final_html = content
                     cleared = True
                     break
-                if not clicked_turnstile and time.monotonic() + 12.0 < deadline:
-                    await _try_click_cf_turnstile(page)
-                    clicked_turnstile = True
-                await asyncio.sleep(1.2)
+                elapsed = time.monotonic() - started_at
+                if (
+                    elapsed >= 2.2
+                    and turnstile_clicks < 3
+                    and (time.monotonic() - last_click_ts) >= 4.0
+                ):
+                    if await _try_click_cf_turnstile(page):
+                        turnstile_clicks += 1
+                        last_click_ts = time.monotonic()
+                await asyncio.sleep(1.1)
 
             if cleared:
                 try:
@@ -606,6 +679,22 @@ async def _fetch_via_chromium_and_cookies(
                     final_html = await page.content()
                 except Exception as exc:
                     logger.debug("Relectura final DOM SubManhwa falló: %s", exc)
+            else:
+                diag_title = ""
+                try:
+                    diag_title = str(await page.title() or "")[:60]
+                except Exception as t_exc:
+                    logger.debug("No se pudo leer título diagnóstico SubManhwa: %s", t_exc)
+                parsed_diag = urlparse(url)
+                safe_path = f"{parsed_diag.scheme}://{parsed_diag.netloc}{parsed_diag.path}"
+                logger.warning(
+                    "Playwright SubManhwa no superó Cloudflare (%s): title=%r, frames=%d, clics=%d, html_len=%d",
+                    safe_path[:80],
+                    diag_title,
+                    len(getattr(page, "frames", [])),
+                    turnstile_clicks,
+                    last_content_len,
+                )
 
             try:
                 ck_list = await ctx.cookies()
@@ -2017,6 +2106,8 @@ async def download_chapters_to_zip_pack(
     total_ch = len(chapters)
     cumulative_bytes = 0
 
+    consecutive_cf_blocks = 0
+
     for idx, ch in enumerate(chapters, start=1):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Descarga cancelada por el usuario.")
@@ -2037,6 +2128,7 @@ async def download_chapters_to_zip_pack(
                 cancel_event=cancel_event,
                 on_page_progress=_ch_prog,
             )
+            consecutive_cf_blocks = 0
             cbz_paths.append(cbz_file)
             total_pages += p_cnt
             cumulative_bytes += cbz_file.stat().st_size
@@ -2047,6 +2139,17 @@ async def download_chapters_to_zip_pack(
         except Exception as exc:
             logger.warning("Capítulo omitido en lote SubManhwa (%s): %s", ch.label, exc)
             skipped.append(ch.label)
+            low_err = str(exc).lower()
+            if "403" in low_err or "cloudflare" in low_err:
+                consecutive_cf_blocks += 1
+                if not cbz_paths and consecutive_cf_blocks >= 3:
+                    raise RuntimeError(
+                        "SubManhwa bloqueó 3 capítulos seguidos con Cloudflare HTTP 403. "
+                        "Si tu servidor usa una IP de datacenter bloqueada por Turnstile, "
+                        "configura un proxy residencial con /proxy."
+                    ) from exc
+            else:
+                consecutive_cf_blocks = 0
 
         if idx < total_ch:
             await asyncio.sleep(random.uniform(0.6, 1.2))

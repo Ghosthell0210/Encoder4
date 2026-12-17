@@ -31,6 +31,7 @@ from core.archive_tools import (
     extract_archive,
     is_archive_file,
     list_workspace_dir,
+    register_workspace_ttl,
     remove_workspace_ttl,
     resolve_workspace_path,
 )
@@ -1267,6 +1268,42 @@ def register_user_handlers(
                 await safe_edit_text(wait, f"❌ Error descomprimiendo `{safe_code(fname, 40)}`: `{safe_code(exc, 220)}`")
             return
 
+        if message.document and not is_video_file(Path(fname)):
+            assert message.from_user is not None
+            wait = await safe_reply_text(message, f"💾 **Guardando documento en `/ls`...** (`{safe_code(fname, 40)}`)")
+            dest_file = config.workspace_dir / fname
+            await app.download_media(message, file_name=str(dest_file))
+            expires_at = register_workspace_ttl(config.workspace_dir, config.data_dir, dest_file)
+            ws_tok, st_u, dl_u = "", "", ""
+            srv_p = int(getattr(config, "direct_link_port", 8080) or 8080)
+            if direct_store is not None and hasattr(direct_store, "register_workspace_file"):
+                with contextlib.suppress(Exception):
+                    if not direct_store.get_effective_base_url():
+                        await direct_store.auto_detect_public_url()
+                    rel_f = dest_file.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
+                    ws_tok, st_u, dl_u, _ = direct_store.register_workspace_file(
+                        rel_f,
+                        owner_id=message.from_user.id,
+                        expires_at=expires_at,
+                    )
+                    srv_p = int(direct_store.status_summary().get("port") or srv_p)
+            saved_msg = format_workspace_saved_card(
+                filename=dest_file.name,
+                size_bytes=fsize or dest_file.stat().st_size,
+                stream_url=st_u,
+                download_url=dl_u,
+                ttl_hours=DEFAULT_WORKSPACE_TTL_HOURS,
+                port=srv_p,
+                is_video=False,
+            )
+            saved_kb = (
+                build_workspace_saved_keyboard(ws_tok, st_u, dl_u, is_video=False)
+                if ws_tok
+                else None
+            )
+            await safe_edit_text(wait, saved_msg, reply_markup=saved_kb)
+            return
+
         await _present_video_menu(message, media, fname, fsize)
 
     def _series_home_payload(s_job_id: str, ctx: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
@@ -2381,25 +2418,51 @@ def register_user_handlers(
         }
 
         if is_non_video:
-            size_only_txt = human_size(probe.direct_size) if probe.direct_size > 0 else "N/D"
-            nv_text = (
-                f"📦 **Archivo Detectado**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Archivo:** `{safe_code(resolved_fname, 64, fallback='archivo')}`\n"
-                f"├ **Peso:** `{size_only_txt}` · **Envío:** `Documento`\n"
-                f"└ **Confirma la descarga directa (Leech) o guárdalo en `/ls`:**"
+            pending_urls.pop(job_id, None)
+            save_to_server = True
+            akind: ActionKind = "leech"
+            raw_name = str(probe.filename or probe.title or "archivo")
+            norm_raw_name = raw_name.replace(": ", " - ").replace(":", " -")
+            safe_title = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in norm_raw_name).strip(" .") or "archivo"
+            job_opts = CompressionOptions.from_saved_dict(
+                opts.to_dict(),
+                send_as_document=True,
             )
-            pending_urls[job_id]["card_text"] = nv_text
-            await safe_edit_panel(
+            job_filename = safe_title[:120]
+            job_source_url = chosen_url
+            if probe.extractor_key == "gofile" and "/d/" in str(url or "").lower():
+                job_source_url = str(url)
+            status_target = await safe_edit_text(
                 wait,
-                nv_text,
-                reply_markup=build_url_quality_keyboard(
-                    job_id,
-                    [],
-                    is_non_video=True,
-                    save_to_server=False,
-                    show_save_option=True,
-                ),
+                f"⏳ **Archivo no-video detectado. Descargando y guardando en `/ls`...**\n`{DIVIDER}`\n├ **Archivo:** `{safe_code(job_filename, 52)}`",
+            )
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=user_id,
+                user_label=user_label,
+                chat_id=chat_id,
+                status_message=status_target,
+                filename=job_filename,
+                preserve_filename=True,
+                options=job_opts,
+                source_url=job_source_url,
+                download_headers=headers,
+                download_cookies=cookies,
+                action_kind=akind,
+                save_to_server=save_to_server,
+                dedup_key=make_canonical_item_key(url, probe.media_id, probe.extractor_key),
+                poster_url=poster_val,
+                media_meta={
+                    "title": str(probe.title or safe_title),
+                    "audio_lang": "",
+                    "source_site": str(probe.extractor_key or ""),
+                    **dict(probe.extra_meta or {}),
+                },
+            )
+            pos = await queue_mgr.enqueue(job)
+            await safe_edit_text(
+                status_target,
+                f"⏳ **Encolado en `/ls` (`#{pos}`)** · `{safe_code(job_filename, 48)}` · 💾 Servidor (48h)",
             )
             return
 

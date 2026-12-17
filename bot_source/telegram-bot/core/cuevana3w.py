@@ -28,6 +28,7 @@ from core.ffmpeg_bootstrap import (
     _register_local_site_packages,
     build_disk_safe_env,
     has_curl_cffi,
+    is_patchright_available,
 )
 from core.host_extractors import identify_file_host, sort_urls_by_host_health
 from core.submanhwa import (
@@ -39,7 +40,7 @@ from core.submanhwa import (
     _start_ephemeral_xvfb,
     _try_click_cf_turnstile,
 )
-from core.web_sniffer import _validate_external_url
+from core.web_sniffer import _validate_external_url, is_playwright_available
 
 if TYPE_CHECKING:
     from core.series_extractor import SeriesCatalog
@@ -163,6 +164,52 @@ class CuevanaPost:
     servers: list[str] = field(default_factory=list)
     player_sources: list[CuevanaPlayerSource] = field(default_factory=list)
     episodes: list[CuevanaEpisodeInfo] = field(default_factory=list)
+
+
+class Cuevana3wBlockedError(RuntimeError):
+    """Error específico cuando Cloudflare / WAF bloquea el acceso a Cuevana3w (Access denied / 403)."""
+
+
+_HARD_WAF_MARKERS: tuple[str, ...] = (
+    "<title>access denied",
+    ">access denied<",
+    "access denied |",
+    "used cloudflare to restrict access",
+    "you have been blocked",
+    "sorry, you have been blocked",
+    "error 1020",
+    "error 1015",
+    "error 1009",
+    "cf-error-details",
+    "cf-wrapper",
+    "access to cuevana3w",
+)
+
+
+def is_cuevana3w_blocked_html(status: int, html_text: str) -> bool:
+    """Detecta desafíos Cloudflare o bloqueos WAF ('Access denied' / Error 1020 / HTTP 403)."""
+    if _is_cf_challenge(status, html_text):
+        return True
+    low = (html_text or "").lower()
+    if any(mk in low for mk in _HARD_WAF_MARKERS):
+        return True
+    if status in {403, 429, 503} and not any(
+        tok in low for tok in ("#cv-player", "tplayernv", "__next_data__", "class=\"tpost\"")
+    ):
+        return True
+    return False
+
+
+def _is_hard_waf_block_html(status: int, html_text: str) -> bool:
+    low = (html_text or "").lower()
+    if any(mk in low for mk in _HARD_WAF_MARKERS):
+        return not any(
+            js_mk in low
+            for js_mk in ("just a moment...", "cf-browser-verification", "cf_chl_opt", "challenge-platform")
+        )
+    return status == 403 and len(low.strip()) < 10000 and not any(
+        js_mk in low for js_mk in ("just a moment...", "cf_chl_opt", "challenge-platform", "iframe")
+    )
 
 
 def clear_cuevana3w_cache() -> None:
@@ -517,6 +564,8 @@ async def _fetch_via_patchright_cuevana(
                 if engine != "patchright":
                     await _apply_cdp_user_agent(ctx, page, _ACTIVE_UA)
 
+                nav_status = 200
+
                 async def _on_frame_nav(frame: Any) -> None:
                     try:
                         f_url = str(getattr(frame, "url", "") or "")
@@ -525,15 +574,35 @@ async def _fetch_via_patchright_cuevana(
                     except Exception as exc:
                         logger.debug("Lectura frame Cuevana3w opcional: %s", exc)
 
-                page.on("framenavigated", lambda fr: asyncio.create_task(_on_frame_nav(fr)))
+                def _on_response(resp: Any) -> None:
+                    nonlocal nav_status
+                    try:
+                        req = getattr(resp, "request", None)
+                        if req is not None and getattr(req, "resource_type", "") == "document":
+                            r_url = str(getattr(resp, "url", "") or "")
+                            if is_cuevana3w_url(r_url):
+                                st_r = int(getattr(resp, "status", 0) or 0)
+                                if st_r > 0:
+                                    nav_status = st_r
+                    except Exception as exc:
+                        logger.debug("Lectura status respuesta Cuevana3w: %s", exc)
 
-                await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                page.on("framenavigated", lambda fr: asyncio.create_task(_on_frame_nav(fr)))
+                page.on("response", _on_response)
+
+                nav_resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                if nav_resp is not None:
+                    st_init = int(getattr(nav_resp, "status", 0) or 0)
+                    if st_init > 0:
+                        nav_status = st_init
+
                 started_at = time.monotonic()
                 deadline = started_at + max(20.0, timeout_sec - 4.0)
                 turnstile_clicks = 0
                 last_click_ts = 0.0
                 cleared = False
                 final_html = ""
+                hard_waf_seen = False
 
                 while time.monotonic() < deadline:
                     try:
@@ -542,12 +611,20 @@ async def _fetch_via_patchright_cuevana(
                         logger.debug("Lectura DOM Cuevana3w durante espera Cloudflare: %s", nav_exc)
                         await asyncio.sleep(0.8)
                         continue
-                    if content and not _is_cf_challenge(200, content):
+                    if content and not is_cuevana3w_blocked_html(nav_status, content):
                         final_html = content
                         cleared = True
                         break
                     elapsed = time.monotonic() - started_at
-                    if (
+                    if content and _is_hard_waf_block_html(nav_status, content):
+                        hard_waf_seen = True
+                        if elapsed >= 3.2:
+                            logger.warning(
+                                "Cuevana3w devolvió bloqueo Cloudflare WAF (status=%s, 'Access denied') en navegador.",
+                                nav_status,
+                            )
+                            break
+                    elif (
                         elapsed >= 2.2
                         and turnstile_clicks < 3
                         and (time.monotonic() - last_click_ts) >= 4.0
@@ -607,20 +684,28 @@ async def _fetch_via_patchright_cuevana(
                         final_html = await page.content()
                     except Exception as exc:
                         logger.debug("Relectura DOM final Cuevana3w falló: %s", exc)
-                    try:
-                        real_ua = str(await page.evaluate("navigator.userAgent") or "")
-                        if real_ua:
-                            _ACTIVE_UA = real_ua.replace("HeadlessChrome/", "Chrome/")
-                    except Exception as ua_exc:
-                        logger.debug("Lectura navigator.userAgent Cuevana3w opcional: %s", ua_exc)
+                    if is_cuevana3w_blocked_html(nav_status, final_html):
+                        cleared = False
+                        final_html = ""
+                    else:
+                        try:
+                            real_ua = str(await page.evaluate("navigator.userAgent") or "")
+                            if real_ua:
+                                _ACTIVE_UA = real_ua.replace("HeadlessChrome/", "Chrome/")
+                        except Exception as ua_exc:
+                            logger.debug("Lectura navigator.userAgent Cuevana3w opcional: %s", ua_exc)
 
-                try:
-                    ck_list = await ctx.cookies()
-                    if ck_list:
-                        net_guard.update_cookies(url, ck_list)
-                except Exception as exc:
-                    logger.warning("No se pudieron leer cookies de Cuevana3w: %s", exc)
-                return final_html or "", captured_embeds
+                if cleared and final_html:
+                    try:
+                        ck_list = await ctx.cookies()
+                        if ck_list:
+                            net_guard.update_cookies(url, ck_list)
+                    except Exception as exc:
+                        logger.warning("No se pudieron leer cookies de Cuevana3w: %s", exc)
+                    return final_html, captured_embeds
+                if hard_waf_seen:
+                    return "", []
+                return "", []
             finally:
                 try:
                     await ctx.close()
@@ -657,61 +742,84 @@ async def _fetch_cuevana3w_html(
 
     active_proxy = net_guard.get_active_proxy(base_url)
     html_text = ""
+    blocked_seen = False
+    has_browser_fallback = is_patchright_available() or is_playwright_available()
 
-    if has_curl_cffi():
-        sess_c = await _get_shared_curl_session()
-        if sess_c is not None:
-            try:
-                kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
-                if active_proxy:
-                    kw["proxy"] = active_proxy
-                resp = await sess_c.get(base_url, **kw)
-                body = str(getattr(resp, "text", "") or "")
-                st = int(getattr(resp, "status_code", 0) or 0)
-                if 200 <= st < 400 and body and not _is_cf_challenge(st, body):
-                    net_guard.report_domain_success(base_url)
-                    html_text = body
-                elif st in {403, 429, 503} or _is_cf_challenge(st, body):
-                    net_guard.report_domain_block(base_url, status_code=st, reason="Cuevana3w CF/HTTP block")
-            except Exception as exc:
-                logger.debug("curl_cffi GET Cuevana3w falló (%s): %s", base_url[:60], exc)
-
-    if not html_text:
-        sess_a = await _get_shared_aiohttp_session()
-        if sess_a is not None:
-            try:
-                aiohttp_proxy = (
-                    active_proxy
-                    if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
-                    else None
-                )
-                kw_a: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
-                if aiohttp_proxy:
-                    kw_a["proxy"] = aiohttp_proxy
-                async with sess_a.get(base_url, **kw_a) as resp:
-                    body = await resp.text(errors="replace")
-                    if 200 <= resp.status < 400 and body and not _is_cf_challenge(resp.status, body):
+    # Evita quemar la reputación de la IP con dos 403 HTTP antes de lanzar Patchright cuando aún no hay cookies.
+    if cookie_map or not has_browser_fallback:
+        if has_curl_cffi():
+            sess_c = await _get_shared_curl_session()
+            if sess_c is not None:
+                try:
+                    kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                    if active_proxy:
+                        kw["proxy"] = active_proxy
+                    resp = await sess_c.get(base_url, **kw)
+                    body = str(getattr(resp, "text", "") or "")
+                    st = int(getattr(resp, "status_code", 0) or 0)
+                    if 200 <= st < 400 and body and not is_cuevana3w_blocked_html(st, body):
                         net_guard.report_domain_success(base_url)
                         html_text = body
-                    elif resp.status in {403, 429, 503} or _is_cf_challenge(resp.status, body):
-                        net_guard.report_domain_block(base_url, status_code=resp.status, reason="Cuevana3w HTTP block")
-            except Exception as exc:
-                logger.debug("aiohttp GET Cuevana3w falló (%s): %s", base_url[:60], exc)
+                    elif st in {403, 429, 503} or is_cuevana3w_blocked_html(st, body):
+                        blocked_seen = True
+                        net_guard.report_domain_block(base_url, status_code=st, reason="Cuevana3w CF/HTTP block")
+                except Exception as exc:
+                    logger.debug("curl_cffi GET Cuevana3w falló (%s): %s", base_url[:60], exc)
+
+        if not html_text and not blocked_seen:
+            sess_a = await _get_shared_aiohttp_session()
+            if sess_a is not None:
+                try:
+                    aiohttp_proxy = (
+                        active_proxy
+                        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+                        else None
+                    )
+                    kw_a: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                    if aiohttp_proxy:
+                        kw_a["proxy"] = aiohttp_proxy
+                    async with sess_a.get(base_url, **kw_a) as resp:
+                        body = await resp.text(errors="replace")
+                        if 200 <= resp.status < 400 and body and not is_cuevana3w_blocked_html(resp.status, body):
+                            net_guard.report_domain_success(base_url)
+                            html_text = body
+                        elif resp.status in {403, 429, 503} or is_cuevana3w_blocked_html(resp.status, body):
+                            blocked_seen = True
+                            net_guard.report_domain_block(base_url, status_code=resp.status, reason="Cuevana3w HTTP block")
+                except Exception as exc:
+                    logger.debug("aiohttp GET Cuevana3w falló (%s): %s", base_url[:60], exc)
 
     needs_browser = (not html_text) or (
         click_players
         and "#cv-player" in val_url.lower()
         and "iframe" not in html_text.lower()
     )
-    if needs_browser:
-        br_html, captured_embeds = await _fetch_via_patchright_cuevana(
-            val_url, click_players=click_players
+    if needs_browser and has_browser_fallback:
+        attempts = 2 if len(net_guard.list_proxies()) > 1 else 1
+        for attempt_idx in range(attempts):
+            br_html, captured_embeds = await _fetch_via_patchright_cuevana(
+                val_url, click_players=click_players
+            )
+            if br_html and not is_cuevana3w_blocked_html(200, br_html):
+                net_guard.report_domain_success(base_url)
+                return br_html, captured_embeds
+            if captured_embeds and html_text and not is_cuevana3w_blocked_html(200, html_text):
+                return html_text, captured_embeds
+            blocked_seen = True
+            if attempt_idx + 1 < attempts:
+                net_guard.rotate_proxy(active_proxy, reason="Cuevana3w Access denied")
+                active_proxy = net_guard.get_active_proxy(base_url)
+        if blocked_seen:
+            net_guard.report_domain_block(base_url, status_code=403, reason="Cuevana3w Access denied (WAF/Cloudflare)")
+            raise Cuevana3wBlockedError(
+                "Cuevana3w bloqueó la IP de este servidor con Cloudflare 'Access denied' (HTTP 403). "
+                "Configura un proxy residencial con /proxy o busca el título en /buscar (CompucaliTV / Mega-MKV)."
+            )
+    if blocked_seen and not html_text:
+        raise Cuevana3wBlockedError(
+            "Cuevana3w devolvió HTTP 403 ('Access denied'). Configura un proxy residencial con /proxy "
+            "o busca el título en /buscar."
         )
-        if br_html:
-            net_guard.report_domain_success(base_url)
-            return br_html, captured_embeds
-        if captured_embeds and html_text:
-            return html_text, captured_embeds
     return html_text, []
 
 
@@ -1454,11 +1562,25 @@ async def fetch_cuevana3w_post(url: str) -> CuevanaPost | None:
         val_url,
         click_players=(ptype != "tvshows"),
     )
+    if html_text and is_cuevana3w_blocked_html(200, html_text) and not captured_embeds:
+        raise Cuevana3wBlockedError(
+            "Cuevana3w bloqueó la IP de este servidor con Cloudflare 'Access denied' (HTTP 403). "
+            "Configura un proxy residencial con /proxy o busca el título en /buscar (CompucaliTV / Mega-MKV)."
+        )
     if not html_text and not captured_embeds:
         return None
 
     post = parse_cuevana3w_post_html(html_text, val_url, captured_embeds=captured_embeds)
-    if post.player_sources or post.episodes or post.title:
+    if (
+        (post.title or "").strip().lower() in {"access denied", "attention required! | cloudflare", "just a moment..."}
+        and not post.player_sources
+        and not post.episodes
+    ):
+        raise Cuevana3wBlockedError(
+            "Cuevana3w devolvió una página de bloqueo Cloudflare ('Access denied'). "
+            "Configura un proxy residencial con /proxy o busca el título en /buscar."
+        )
+    if post.player_sources or post.episodes:
         _POST_CACHE[cache_key] = (time.monotonic(), post)
     return post
 

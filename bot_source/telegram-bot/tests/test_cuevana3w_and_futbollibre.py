@@ -184,6 +184,27 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_cuevana3w_access_denied_detection_and_no_cache(self) -> None:
+        blocked_html = (
+            "<html><head><title>Access denied</title></head>"
+            "<body><h1>Error 1020</h1><p>You do not have access to cuevana3w.lat. "
+            "The site owner may have set restrictions that prevent you from accessing the site.</p>"
+            "<p>Cloudflare Ray ID: abc123</p></body></html>"
+        )
+        self.assertTrue(cuevana3w.is_cuevana3w_blocked_html(403, blocked_html))
+        self.assertTrue(cuevana3w.is_cuevana3w_blocked_html(200, blocked_html))
+
+        async def _run() -> None:
+            url = "https://cuevana3w.lat/peliculas/vengadores-doomsday"
+            with patch.object(cuevana3w, "_fetch_cuevana3w_html", AsyncMock(return_value=(blocked_html, []))):
+                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
+                    await cuevana3w.fetch_cuevana3w_post(url)
+                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
+                    await uploader.probe_url_info(url, Path("/tmp"))
+            self.assertEqual(len(cuevana3w._POST_CACHE), 0)
+
+        asyncio.run(_run())
+
     def test_cuevana3w_unified_search_and_keyboard(self) -> None:
         cv_item = cuevana3w.CuevanaSearchResult(
             post_id="1234",

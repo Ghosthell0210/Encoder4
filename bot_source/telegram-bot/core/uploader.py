@@ -145,12 +145,15 @@ except ImportError:
 
 try:
     from core.cuevana3w import (
+        Cuevana3wBlockedError,
         fetch_cuevana3w_post,
         is_cuevana3w_url,
         list_cuevana3w_server_candidates,
         plan_cuevana3w_download_candidates,
     )
 except ImportError:
+    class Cuevana3wBlockedError(RuntimeError):  # type: ignore
+        pass
     fetch_cuevana3w_post = None  # type: ignore
     def is_cuevana3w_url(url: str) -> bool:  # type: ignore
         return False
@@ -2232,7 +2235,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     server_candidates=list_cuevana3w_server_candidates(cv3_post, sort_health=False),
                     ccv_post=cv3_post,
                 )
-        except ValueError:
+        except (ValueError, Cuevana3wBlockedError):
             raise
         except Exception as exc:
             logger.debug("Probe dedicado Cuevana3w falló (%s): %s", url[:60], exc)
@@ -5085,6 +5088,10 @@ async def download_from_url(
 
     if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
         cv3_post = await fetch_cuevana3w_post(url)
+        if cv3_post is None:
+            raise Cuevana3wBlockedError(
+                "No se pudo abrir la ficha en Cuevana3w (posible bloqueo Cloudflare / HTTP 403)."
+            )
         if cv3_post is not None:
             if (
                 cv3_post.post_type == "tvshows"

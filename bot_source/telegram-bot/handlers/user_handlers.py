@@ -128,6 +128,7 @@ except ImportError:
 
 try:
     from core.cuevana3w import (
+        Cuevana3wBlockedError,
         CuevanaSearchResult,
         build_cuevana3w_series_catalog,
         fetch_cuevana3w_post,
@@ -138,6 +139,8 @@ try:
         search_cuevana3w,
     )
 except ImportError:
+    class Cuevana3wBlockedError(RuntimeError):  # type: ignore
+        pass
     CuevanaSearchResult = Any  # type: ignore
     build_cuevana3w_series_catalog = None  # type: ignore
     fetch_cuevana3w_post = None  # type: ignore
@@ -2143,69 +2146,81 @@ def register_user_handlers(
                     return
 
         if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
-            with contextlib.suppress(Exception):
+            try:
                 cv3_post = await fetch_cuevana3w_post(url)
-                if cv3_post is not None:
-                    if not meta_hint.get("poster_url") and getattr(cv3_post, "poster_url", ""):
-                        meta_hint["poster_url"] = cv3_post.poster_url
-                    if not meta_hint.get("overview") and getattr(cv3_post, "overview", ""):
-                        meta_hint["overview"] = cv3_post.overview
-                    if not meta_hint.get("year") and getattr(cv3_post, "year", ""):
-                        meta_hint["year"] = cv3_post.year
-                    if not meta_hint.get("rating") and getattr(cv3_post, "rating", ""):
-                        meta_hint["rating"] = cv3_post.rating
-                    if not meta_hint.get("genres") and getattr(cv3_post, "genres", None):
-                        meta_hint["genres"] = list(cv3_post.genres)
-                    if not meta_hint.get("languages") and getattr(cv3_post, "languages", None):
-                        meta_hint["languages"] = list(cv3_post.languages)
-                    if not meta_hint.get("servers") and getattr(cv3_post, "servers", None):
-                        meta_hint["servers"] = list(cv3_post.servers)
-                    if not meta_hint.get("parent_series_url") and getattr(cv3_post, "series_url", ""):
-                        meta_hint["parent_series_url"] = cv3_post.series_url
-                    meta_hint.setdefault("source_site", "cuevana3w")
-                if (
-                    cv3_post is not None
-                    and cv3_post.episodes
-                    and not cv3_post.player_sources
-                    and build_cuevana3w_series_catalog is not None
-                ):
-                    cv3_catalog = build_cuevana3w_series_catalog(cv3_post)
-                    if cv3_catalog and cv3_catalog.seasons:
-                        await _present_series_catalog(
-                            wait,
-                            user_id,
-                            user_label,
-                            chat_id,
-                            opts,
-                            cv3_catalog,
-                            source_url=url,
-                            poster_url=str(meta_hint.get("poster_url") or ""),
-                            overview=str(meta_hint.get("overview") or ""),
-                            year=str(meta_hint.get("year") or ""),
-                            rating=str(meta_hint.get("rating") or ""),
-                            source_site="cuevana3w",
-                            genres=list(meta_hint.get("genres") or []),
-                            languages=list(meta_hint.get("languages") or []),
-                            servers=list(meta_hint.get("servers") or []),
-                            anchor_msg=anchor_msg,
-                        )
-                        return
-
-                if (
-                    cv3_post is not None
-                    and cv3_post.post_type == "tvshows"
-                    and not cv3_post.episodes
-                    and not cv3_post.player_sources
-                ):
-                    await safe_edit_panel(
+            except Cuevana3wBlockedError as exc:
+                await safe_edit_panel(
+                    wait,
+                    f"🚫 **Cuevana3w bloqueó el acceso (Cloudflare 403)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Motivo:** `{safe_code(exc, 200)}`\n"
+                    f"└ **Qué hacer:** Configura un proxy residencial con `/proxy` o busca el título con `/buscar`.",
+                )
+                return
+            except Exception as exc:
+                logger.debug("Prelectura Cuevana3w opcional falló (%s): %s", url[:60], exc)
+                cv3_post = None
+            if cv3_post is not None:
+                if not meta_hint.get("poster_url") and getattr(cv3_post, "poster_url", ""):
+                    meta_hint["poster_url"] = cv3_post.poster_url
+                if not meta_hint.get("overview") and getattr(cv3_post, "overview", ""):
+                    meta_hint["overview"] = cv3_post.overview
+                if not meta_hint.get("year") and getattr(cv3_post, "year", ""):
+                    meta_hint["year"] = cv3_post.year
+                if not meta_hint.get("rating") and getattr(cv3_post, "rating", ""):
+                    meta_hint["rating"] = cv3_post.rating
+                if not meta_hint.get("genres") and getattr(cv3_post, "genres", None):
+                    meta_hint["genres"] = list(cv3_post.genres)
+                if not meta_hint.get("languages") and getattr(cv3_post, "languages", None):
+                    meta_hint["languages"] = list(cv3_post.languages)
+                if not meta_hint.get("servers") and getattr(cv3_post, "servers", None):
+                    meta_hint["servers"] = list(cv3_post.servers)
+                if not meta_hint.get("parent_series_url") and getattr(cv3_post, "series_url", ""):
+                    meta_hint["parent_series_url"] = cv3_post.series_url
+                meta_hint.setdefault("source_site", "cuevana3w")
+            if (
+                cv3_post is not None
+                and cv3_post.episodes
+                and not cv3_post.player_sources
+                and build_cuevana3w_series_catalog is not None
+            ):
+                cv3_catalog = build_cuevana3w_series_catalog(cv3_post)
+                if cv3_catalog and cv3_catalog.seasons:
+                    await _present_series_catalog(
                         wait,
-                        f"📺 **Serie sin capítulos ni enlaces en Cuevana3w**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Título:** `{safe_code(cv3_post.title, 56, fallback='Serie')}`\n"
-                        f"├ **Estado:** `Cuevana3w aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
-                        f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
+                        user_id,
+                        user_label,
+                        chat_id,
+                        opts,
+                        cv3_catalog,
+                        source_url=url,
+                        poster_url=str(meta_hint.get("poster_url") or ""),
+                        overview=str(meta_hint.get("overview") or ""),
+                        year=str(meta_hint.get("year") or ""),
+                        rating=str(meta_hint.get("rating") or ""),
+                        source_site="cuevana3w",
+                        genres=list(meta_hint.get("genres") or []),
+                        languages=list(meta_hint.get("languages") or []),
+                        servers=list(meta_hint.get("servers") or []),
+                        anchor_msg=anchor_msg,
                     )
                     return
+
+            if (
+                cv3_post is not None
+                and cv3_post.post_type == "tvshows"
+                and not cv3_post.episodes
+                and not cv3_post.player_sources
+            ):
+                await safe_edit_panel(
+                    wait,
+                    f"📺 **Serie sin capítulos ni enlaces en Cuevana3w**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Título:** `{safe_code(cv3_post.title, 56, fallback='Serie')}`\n"
+                    f"├ **Estado:** `Cuevana3w aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
+                    f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
+                )
+                return
 
         if is_apk_store_url(url) and fetch_apk_app_details is not None:
             shown_apk = await _show_apk_details(
@@ -2221,7 +2236,7 @@ def register_user_handlers(
 
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
-        except HostLinkError as exc:
+        except (HostLinkError, Cuevana3wBlockedError) as exc:
             await safe_edit_panel(wait, f"⚠️ {safe_code(exc, 240)}")
             return
         except ValueError as exc:

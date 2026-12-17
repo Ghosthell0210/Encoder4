@@ -127,6 +127,30 @@ except ImportError:
         return "", ""
 
 try:
+    from core.cuevana3w import (
+        CuevanaSearchResult,
+        build_cuevana3w_series_catalog,
+        fetch_cuevana3w_post,
+        is_cuevana3w_episode_url,
+        is_cuevana3w_series_url,
+        is_cuevana3w_url,
+        list_cuevana3w_server_candidates,
+        search_cuevana3w,
+    )
+except ImportError:
+    CuevanaSearchResult = Any  # type: ignore
+    build_cuevana3w_series_catalog = None  # type: ignore
+    fetch_cuevana3w_post = None  # type: ignore
+    list_cuevana3w_server_candidates = None  # type: ignore
+    search_cuevana3w = None  # type: ignore
+    def is_cuevana3w_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_cuevana3w_series_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_cuevana3w_episode_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
     from core.submanhwa import is_submanhwa_url
     from core.olympus_manga import is_olympus_url
     from handlers.manga_handlers import open_submanhwa_url
@@ -269,6 +293,7 @@ def register_user_handlers(
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
     awaiting_anime_search_users: set[int] = set()
+    awaiting_cuevana_search_users: set[int] = set()
     pending_apk_searches: dict[str, dict[str, Any]] = {}
     pending_apk_details: dict[str, dict[str, Any]] = {}
     awaiting_apk_search_users: set[int] = set()
@@ -395,10 +420,12 @@ def register_user_handlers(
             f"`{DIVIDER}`\n"
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
-            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas + SubManhwa**\n"
+            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + Cuevana3w + Anime + Donghuas + Manga**\n"
+            "• `/cuevana <nombre|url>` → Buscar o abrir películas y series en **Cuevana3w**\n"
+            "• `/futbol` → Agenda de partidos de **Fútbol Libre** y retransmisión en vivo RTMP / DVR\n"
             "• `/youtube <consulta>` o `@bot <consulta>` → Buscar en **YouTube** (calidad o Audio MP3)\n"
             "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
-            "• `/manga <nombre>` → Buscar manga/manhwa en **SubManhwa** y bajar capítulos en `.cbz` o `.zip`\n"
+            "• `/manga <nombre>` → Buscar manga/manhwa en **SubManhwa y Olympus** y bajar en `.cbz` o `.zip`\n"
             "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
             "• `/pcgames <nombre>` → Buscar y descargar juegos PC de **Gamezfull** (con ficha y servidores)\n"
             "• `/libros <consulta>` → Buscar y bajar libros legales en español (`titulo:`, `autor:`, `tema:`)\n"
@@ -625,12 +652,14 @@ def register_user_handlers(
         was_waiting_search = (
             message.from_user.id in awaiting_search_users
             or message.from_user.id in awaiting_anime_search_users
+            or message.from_user.id in awaiting_cuevana_search_users
             or message.from_user.id in awaiting_apk_search_users
             or message.from_user.id in awaiting_youtube_search_users
         )
         was_waiting_series = awaiting_series_selection.pop(message.from_user.id, None) is not None
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
+        awaiting_cuevana_search_users.discard(message.from_user.id)
         awaiting_apk_search_users.discard(message.from_user.id)
         awaiting_youtube_search_users.discard(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
@@ -1789,10 +1818,11 @@ def register_user_handlers(
             return
 
         likely_series = (
-            (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url))
+            (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url) or is_cuevana3w_series_url(url))
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
+            and not is_cuevana3w_episode_url(url)
             and not is_submanhwa_url(url)
             and not is_olympus_url(url)
             and not is_non_video_file("", url)
@@ -2112,6 +2142,71 @@ def register_user_handlers(
                     )
                     return
 
+        if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
+            with contextlib.suppress(Exception):
+                cv3_post = await fetch_cuevana3w_post(url)
+                if cv3_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(cv3_post, "poster_url", ""):
+                        meta_hint["poster_url"] = cv3_post.poster_url
+                    if not meta_hint.get("overview") and getattr(cv3_post, "overview", ""):
+                        meta_hint["overview"] = cv3_post.overview
+                    if not meta_hint.get("year") and getattr(cv3_post, "year", ""):
+                        meta_hint["year"] = cv3_post.year
+                    if not meta_hint.get("rating") and getattr(cv3_post, "rating", ""):
+                        meta_hint["rating"] = cv3_post.rating
+                    if not meta_hint.get("genres") and getattr(cv3_post, "genres", None):
+                        meta_hint["genres"] = list(cv3_post.genres)
+                    if not meta_hint.get("languages") and getattr(cv3_post, "languages", None):
+                        meta_hint["languages"] = list(cv3_post.languages)
+                    if not meta_hint.get("servers") and getattr(cv3_post, "servers", None):
+                        meta_hint["servers"] = list(cv3_post.servers)
+                    if not meta_hint.get("parent_series_url") and getattr(cv3_post, "series_url", ""):
+                        meta_hint["parent_series_url"] = cv3_post.series_url
+                    meta_hint.setdefault("source_site", "cuevana3w")
+                if (
+                    cv3_post is not None
+                    and cv3_post.episodes
+                    and not cv3_post.player_sources
+                    and build_cuevana3w_series_catalog is not None
+                ):
+                    cv3_catalog = build_cuevana3w_series_catalog(cv3_post)
+                    if cv3_catalog and cv3_catalog.seasons:
+                        await _present_series_catalog(
+                            wait,
+                            user_id,
+                            user_label,
+                            chat_id,
+                            opts,
+                            cv3_catalog,
+                            source_url=url,
+                            poster_url=str(meta_hint.get("poster_url") or ""),
+                            overview=str(meta_hint.get("overview") or ""),
+                            year=str(meta_hint.get("year") or ""),
+                            rating=str(meta_hint.get("rating") or ""),
+                            source_site="cuevana3w",
+                            genres=list(meta_hint.get("genres") or []),
+                            languages=list(meta_hint.get("languages") or []),
+                            servers=list(meta_hint.get("servers") or []),
+                            anchor_msg=anchor_msg,
+                        )
+                        return
+
+                if (
+                    cv3_post is not None
+                    and cv3_post.post_type == "tvshows"
+                    and not cv3_post.episodes
+                    and not cv3_post.player_sources
+                ):
+                    await safe_edit_panel(
+                        wait,
+                        f"📺 **Serie sin capítulos ni enlaces en Cuevana3w**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(cv3_post.title, 56, fallback='Serie')}`\n"
+                        f"├ **Estado:** `Cuevana3w aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
+                        f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
+                    )
+                    return
+
         if is_apk_store_url(url) and fetch_apk_app_details is not None:
             shown_apk = await _show_apk_details(
                 anchor_msg,
@@ -2164,6 +2259,7 @@ def register_user_handlers(
                 not likely_series
                 and not (is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"})
                 and not (is_animeflv_url(url) and parse_animeflv_url(url)[0] == "ver")
+                and not is_cuevana3w_url(url)
             ):
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
@@ -2219,6 +2315,9 @@ def register_user_handlers(
             if is_mega_mkv_url(url) and list_mega_mkv_server_candidates is not None:
                 with contextlib.suppress(Exception):
                     resolved_srv_cands = list_mega_mkv_server_candidates(resolved_ccv_post)
+            elif is_cuevana3w_url(url) and list_cuevana3w_server_candidates is not None:
+                with contextlib.suppress(Exception):
+                    resolved_srv_cands = list_cuevana3w_server_candidates(resolved_ccv_post)
             elif list_compucalitv_server_candidates is not None:
                 with contextlib.suppress(Exception):
                     resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
@@ -2310,6 +2409,7 @@ def register_user_handlers(
         show_ficha = (
             is_compucalitv_url(url)
             or is_mega_mkv_url(url)
+            or is_cuevana3w_url(url)
             or is_animeyt_url(url)
             or is_animeflv_url(url)
             or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
@@ -2460,9 +2560,11 @@ def register_user_handlers(
             "all": "Todo (Cine, Series, Anime, Donghuas y Manga)",
             "compucalitv": "CompucaliTV",
             "mega_mkv": "Mega-MKV",
+            "cuevana3w": "Cuevana3w",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
             "submanhwa": "SubManhwa",
+            "olympus": "Olympus",
             "donghuas": "Donghuas (3 webs)",
             "seriesdonghua": "SeriesDonghua",
             "donghualife": "DonghuaLife",
@@ -2484,21 +2586,31 @@ def register_user_handlers(
             lines.append(f"`{idx}.` {item.site_badge} `{safe_code(item.title, 48)}` ({' · '.join(meta_parts)})")
         return "\n".join(lines)
 
-    async def _run_unified_search(message: Message, query_text: str) -> None:
+    async def _run_unified_search(
+        message: Message,
+        query_text: str,
+        *,
+        initial_source: str = "all",
+    ) -> None:
         assert message.from_user is not None
         clean_q = " ".join(query_text.split()).strip()
         if len(clean_q) < 2:
             await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar.")
             return
+        src_desc = (
+            "Cuevana3w"
+            if initial_source == "cuevana3w"
+            else "CompucaliTV, Mega-MKV, Cuevana3w, AnimeYT, AnimeFLV, Donghuas y Manga"
+        )
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas y SubManhwa...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en {src_desc}...**",
         )
-        items = await search_unified(clean_q, source="all", limit=0)
+        items = await search_unified(clean_q, source=initial_source, limit=0)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas ni SubManhwa.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en {src_desc}.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -2512,13 +2624,13 @@ def register_user_handlers(
             "chat_id": message.chat.id,
             "query": clean_q,
             "items": items,
-            "source": "all",
+            "source": initial_source,
             "page": 0,
         }
         await safe_edit_text(
             wait,
-            _format_unified_search_summary(clean_q, items, "all", page=0),
-            reply_markup=build_unified_search_keyboard(search_id, items, active_source="all", page=0),
+            _format_unified_search_summary(clean_q, items, initial_source, page=0),
+            reply_markup=build_unified_search_keyboard(search_id, items, active_source=initial_source, page=0),
             disable_web_page_preview=True,
         )
 
@@ -2532,7 +2644,7 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + Mega-MKV + AnimeYT + AnimeFLV + Donghuas + SubManhwa)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + Mega-MKV + Cuevana3w + Anime + Donghuas + Manga)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie, anime, donghua o manga** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
@@ -2540,6 +2652,39 @@ def register_user_handlers(
             return
         awaiting_search_users.discard(message.from_user.id)
         await _run_unified_search(message, parts[1].strip())
+
+    @app.on_message(filters.command(["cuevana", "cuevana3", "cuevana3w"]))
+    async def cmd_cuevana(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if not arg:
+            awaiting_cuevana_search_users.add(message.from_user.id)
+            awaiting_search_users.discard(message.from_user.id)
+            await safe_reply_text(
+                message,
+                "🎥 **Cuevana3w (Películas y Series)**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **título a buscar** o un **enlace directo** de `cuevana3w.lat` "
+                "(o usa `/cuevana nombre`, `/cancel` para cancelar).",
+            )
+            return
+        awaiting_cuevana_search_users.discard(message.from_user.id)
+        m_u = URL_REGEX.search(arg)
+        if m_u and is_cuevana3w_url(m_u.group(0)):
+            opts = await _load_user_opts(message.from_user.id)
+            await _analyze_and_present_url(
+                message,
+                m_u.group(0),
+                message.from_user.id,
+                _user_label(message),
+                message.chat.id,
+                opts,
+            )
+            return
+        await _run_unified_search(message, arg, initial_source="cuevana3w")
 
     def _format_anime_search_summary(
         query_text: str,
@@ -2965,8 +3110,9 @@ def register_user_handlers(
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
-                "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
-                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "manga", "manhwa", "submanhwa", "estrenos", "novedades",
+                "buscar", "search", "compucali", "pelicula", "cuevana", "cuevana3", "cuevana3w",
+                "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
+                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
@@ -3087,6 +3233,10 @@ def register_user_handlers(
             if uid in awaiting_anime_search_users:
                 awaiting_anime_search_users.discard(uid)
                 await _run_anime_search(message, text)
+                return
+            if uid in awaiting_cuevana_search_users:
+                awaiting_cuevana_search_users.discard(uid)
+                await _run_unified_search(message, text, initial_source="cuevana3w")
                 return
             if uid in awaiting_search_users:
                 awaiting_search_users.discard(uid)
@@ -3936,7 +4086,7 @@ def register_user_handlers(
                 job_opts.preferred_audio_lang = selected_alang
             direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
             safe_ext = Path(safe_title).suffix.lower()
-            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "animeyt", "animeflv"}
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "cuevana3w", "animeyt", "animeflv"}
             preserve_name = is_non_video or is_curated_site
             if is_non_video:
                 max_h = None
@@ -4023,6 +4173,12 @@ def register_user_handlers(
             if ccv_post_ctx is not None:
                 if (ctx.get("extractor_key") == "mega_mkv" or is_mega_mkv_url(str(ctx.get("page_url") or ""))) and list_mega_mkv_server_candidates is not None:
                     step2_cands = list_mega_mkv_server_candidates(ccv_post_ctx, max_height=max_h)
+                elif (ctx.get("extractor_key") == "cuevana3w" or is_cuevana3w_url(str(ctx.get("page_url") or ""))) and list_cuevana3w_server_candidates is not None:
+                    step2_cands = list_cuevana3w_server_candidates(
+                        ccv_post_ctx,
+                        max_height=max_h,
+                        audio_lang=str(ctx.get("audio_lang") or ""),
+                    )
                 elif list_compucalitv_server_candidates is not None:
                     step2_cands = list_compucalitv_server_candidates(ccv_post_ctx, max_height=max_h)
                 else:
@@ -4152,7 +4308,7 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "animeyt", "animeflv"}
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "cuevana3w", "animeyt", "animeflv"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
             eff_h = None

@@ -144,6 +144,22 @@ except ImportError:
         return []
 
 try:
+    from core.cuevana3w import (
+        fetch_cuevana3w_post,
+        is_cuevana3w_url,
+        list_cuevana3w_server_candidates,
+        plan_cuevana3w_download_candidates,
+    )
+except ImportError:
+    fetch_cuevana3w_post = None  # type: ignore
+    def is_cuevana3w_url(url: str) -> bool:  # type: ignore
+        return False
+    def list_cuevana3w_server_candidates(*args: Any, **kwargs: Any) -> list[Any]:  # type: ignore
+        return []
+    def plan_cuevana3w_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
+        return []
+
+try:
     from core.apk_stores import (
         build_apk_filename,
         fetch_apk_app_details,
@@ -2176,6 +2192,50 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado AnimeFLV falló (%s): %s", url[:60], exc)
+
+    if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
+        try:
+            cv3_post = await fetch_cuevana3w_post(url)
+            if cv3_post is not None:
+                by_height_cv3: dict[int, UrlQualityOption] = {}
+                for ps in cv3_post.player_sources:
+                    h = int(ps.height or 1080)
+                    if h not in by_height_cv3:
+                        by_height_cv3[h] = UrlQualityOption(
+                            format_id=ps.url,
+                            height=h,
+                            label=f"{h}p",
+                        )
+                qualities_cv3 = sorted(by_height_cv3.values(), key=lambda q: q.height, reverse=True)[:6]
+                audio_opts_cv3 = [
+                    AudioTrackOption(lang_code=code, label=lbl)
+                    for code, lbl in (getattr(cv3_post, "audio_options", None) or [])
+                ]
+                has_cv3_sources = bool(qualities_cv3 or cv3_post.player_sources or cv3_post.episodes)
+                return UrlProbeResult(
+                    url=cv3_post.url,
+                    title=cv3_post.title or "Cuevana3w",
+                    duration=float(cv3_post.runtime_min * 60) if cv3_post.runtime_min > 0 else 0.0,
+                    extractor_key="cuevana3w",
+                    media_id=str(cv3_post.post_id),
+                    qualities=qualities_cv3,
+                    audio_tracks=audio_opts_cv3,
+                    rescued_by_playwright=has_cv3_sources,
+                    poster_url=getattr(cv3_post, "poster_url", "") or "",
+                    overview=getattr(cv3_post, "overview", "") or "",
+                    year=getattr(cv3_post, "year", "") or "",
+                    original_title=getattr(cv3_post, "original_title", "") or "",
+                    rating=getattr(cv3_post, "rating", "") or "",
+                    genres=list(getattr(cv3_post, "genres", None) or []),
+                    languages=list(getattr(cv3_post, "languages", None) or []),
+                    servers=list(getattr(cv3_post, "servers", None) or []),
+                    server_candidates=list_cuevana3w_server_candidates(cv3_post, sort_health=False),
+                    ccv_post=cv3_post,
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado Cuevana3w falló (%s): %s", url[:60], exc)
 
     if is_apk_store_url(url):
         try:
@@ -5022,6 +5082,156 @@ async def download_from_url(
 
             tail_afv = afv_errs[-1] if afv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{afv_post.title}' desde AnimeFLV ({tail_afv}).")
+
+    if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
+        cv3_post = await fetch_cuevana3w_post(url)
+        if cv3_post is not None:
+            if (
+                cv3_post.post_type == "tvshows"
+                and cv3_post.episodes
+                and not cv3_post.player_sources
+            ):
+                raise RuntimeError(
+                    f"'{cv3_post.title}' es una serie con {len(cv3_post.episodes)} episodio(s). "
+                    "Envía el enlace en el chat o ábrelo desde /cuevana o /buscar para elegir episodio."
+                )
+            filename_hint = filename_hint or f"{cv3_post.title}.mp4"
+            excluded_cv3 = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
+            planned_cv3 = [
+                (k, u)
+                for k, u in plan_cuevana3w_download_candidates(
+                    cv3_post,
+                    max_height=max_height,
+                    audio_lang=audio_lang,
+                )
+                if u.strip() not in excluded_cv3
+            ]
+            pref_u = (preferred_source_url or "").strip()
+            if pref_u and pref_u not in excluded_cv3:
+                pref_kind = "host" if identify_file_host(pref_u) in {"mega", "pixeldrain", "gofile", "mediafire", "gdrive"} else "embed"
+                planned_cv3 = [(pref_kind, pref_u)] + [(k, u) for k, u in planned_cv3 if u.strip() != pref_u]
+
+            ytdlp_cv3 = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+            cv3_errs: list[str] = []
+            attempted_cv3: list[str] = []
+
+            async def _try_cv3_sniff(target_u: str, referer_u: str) -> Path | None:
+                try:
+                    inner = await sniff_web_media(target_u, bin_dir=bin_dir, timeout_sec=30.0)
+                    inner_hdrs = {**extra_headers, **inner.headers}
+                    if not any(k.lower() == "referer" for k in inner.headers):
+                        inner_hdrs["Referer"] = referer_u
+                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_cv3.txt") if inner.cookies else None
+                    sorted_inner = await _sort_candidates_by_resolution_and_size(
+                        inner.media_urls, max_height=max_height, headers=inner_hdrs
+                    )
+                    non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
+                    if non_audio:
+                        sorted_inner = non_audio
+                    for m_u in sorted_inner[:4]:
+                        m_u = _validate_external_url(m_u)
+                        if ytdlp_cv3:
+                            rc_m, f_m, err_m = await _run_ytdlp_download(
+                                ytdlp_cv3,
+                                m_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                inner_hdrs,
+                                cookies_file=inner_ck,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_m == 0 and f_m is not None:
+                                return f_m
+                            if err_m:
+                                cv3_errs.append(err_m.splitlines()[-1][:120])
+                        resolved_m = _validate_external_url(
+                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                        )
+                        ff_m = await _ffmpeg_stream_copy_download(
+                            resolved_m,
+                            dest_dir / f"{Path(filename_hint).stem or 'cuevana3w'}.mp4",
+                            inner_hdrs,
+                            cancel_event,
+                        )
+                        if ff_m is not None:
+                            return ff_m
+                        if any(tok in resolved_m.lower() for tok in (".m3u8", "master.txt", "playlist")):
+                            hls_m = await _curl_cffi_hls_download(
+                                resolved_m,
+                                dest_dir / f"{Path(filename_hint).stem or 'cuevana3w'}.mp4",
+                                inner_hdrs,
+                                cancel_event,
+                                on_progress=on_progress,
+                            )
+                            if hls_m is not None:
+                                return hls_m
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    cv3_errs.append(str(exc)[:120])
+                return None
+
+            for cand_kind, cand_u in planned_cv3[:8]:
+                attempted_cv3.append(cand_u)
+                srv_lbl = format_compucali_provider_label("", cand_u)
+                await _emit_stage(f"Probando servidor {srv_lbl} (Cuevana3w)...")
+                if cand_kind == "host":
+                    try:
+                        if is_mega_url(cand_u):
+                            res = await download_mega_url(
+                                _validate_external_url(cand_u), dest_dir, cancel_event, on_progress, bin_dir
+                            )
+                        else:
+                            res = await _download_host_with_recovery(
+                                cand_u,
+                                host_hint=identify_file_host(cand_u),
+                                cur_headers={**extra_headers, "Referer": cv3_post.url},
+                                cur_filename_hint=filename_hint,
+                            )
+                        if res is not None:
+                            return _apply_curated_filename(res, cv3_post.title, filename_hint)
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        cv3_errs.append(f"{srv_lbl}: {str(exc)[:100]}")
+                        continue
+                else:
+                    emb_hdrs = {**extra_headers, "Referer": cv3_post.url}
+                    if ytdlp_cv3:
+                        for imp in (False, True) if has_curl_cffi() else (False,):
+                            rc_e, f_e, err_e = await _run_ytdlp_download(
+                                ytdlp_cv3,
+                                cand_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                emb_hdrs,
+                                impersonate=imp,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_e == 0 and f_e is not None:
+                                return _apply_curated_filename(f_e, cv3_post.title, filename_hint)
+                            if err_e:
+                                low_ee = err_e.lower()
+                                if "unsupported url" not in low_ee:
+                                    cv3_errs.append(err_e.splitlines()[-1][:120])
+                                if not imp and "unsupported url" in low_ee:
+                                    break
+                    res_s = await _try_cv3_sniff(cand_u, cv3_post.url)
+                    if res_s is not None:
+                        return _apply_curated_filename(res_s, cv3_post.title, filename_hint)
+
+            res_page = await _try_cv3_sniff(cv3_post.url, cv3_post.url)
+            if res_page is not None:
+                return _apply_curated_filename(res_page, cv3_post.title, filename_hint)
+
+            tail_cv3 = cv3_errs[-1] if cv3_errs else "sin reproductores accesibles"
+            err_obj = RuntimeError(f"No se pudo descargar '{cv3_post.title}' desde Cuevana3w ({tail_cv3}).")
+            setattr(err_obj, "attempted_urls", attempted_cv3)
+            raise err_obj
 
     if is_apk_store_url(url):
         await _emit_stage("Resolviendo paquete APK/XAPK en la tienda...")

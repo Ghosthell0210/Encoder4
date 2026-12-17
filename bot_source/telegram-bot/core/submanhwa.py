@@ -2302,8 +2302,8 @@ async def download_chapters_to_zip_pack(
                 if not cbz_paths and consecutive_cf_blocks >= 3:
                     raise RuntimeError(
                         "SubManhwa bloqueó 3 capítulos seguidos con Cloudflare HTTP 403. "
-                        "Si tu servidor usa una IP de datacenter bloqueada por Turnstile, "
-                        "configura un proxy residencial con /proxy."
+                        "Puedes elegir la misma obra desde 📚 Olympus Scanlation en /manga o /buscar (sin bloqueo), "
+                        "o configurar un proxy residencial con /proxy."
                     ) from exc
             else:
                 consecutive_cf_blocks = 0

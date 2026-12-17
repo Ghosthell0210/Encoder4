@@ -78,6 +78,18 @@ except ImportError:
         return False
 
 try:
+    from core.cuevana3w import (
+        fetch_cuevana3w_post,
+        is_cuevana3w_url,
+        list_cuevana3w_server_candidates,
+    )
+except ImportError:
+    fetch_cuevana3w_post = None  # type: ignore
+    list_cuevana3w_server_candidates = None  # type: ignore
+    def is_cuevana3w_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
     from core.submanhwa import (
         SubmanhwaChapter,
         download_chapters_to_zip_pack,
@@ -226,6 +238,7 @@ class CompressionJob:
     preferred_provider: str = ""
     excluded_source_urls: list[str] = field(default_factory=list)
     strict_resolution: bool = True
+    _poster_card_path: Path | None = None
 
 
 _AUDIO_LABELS = {
@@ -474,7 +487,9 @@ def _build_delivery_caption(
         if tot_pages > 0:
             fmt_line += f" · **Páginas:** `{tot_pages}`"
         lines.append(fmt_line)
-        lines.append("• **Fuente:** `SubManhwa`")
+        src_raw = str(meta.get("source_site") or "").strip().lower()
+        src_name = "Olympus Scanlation" if src_raw == "olympus" else "SubManhwa"
+        lines.append(f"• **Fuente:** `{src_name}`")
         lines.append(f"• **Peso:** `{human_size(out_size)}` · **Tiempo:** `{human_duration(elapsed)}`")
         return "\n".join(lines)[:1020]
 
@@ -1673,10 +1688,12 @@ class QueueManager:
                     ]
                     manga_title = str(job_meta.get("title") or Path(job.filename).stem or "Manga")
                     sel_label = str(job_meta.get("manga_selection_label") or "")
+                    src_raw = str(job_meta.get("source_site") or "").strip().lower()
+                    src_lbl = "Olympus" if src_raw == "olympus" else "SubManhwa"
                     job.stage = "Descargando páginas de manga"
                     await updater.update(
                         format_progress_card(
-                            title="📖 **Descargando Manga SubManhwa...**",
+                            title=f"📖 **Descargando Manga {src_lbl}...**",
                             filename=job.filename,
                             percent=0.0,
                             speed_text="Extrayendo capítulos...",
@@ -2659,18 +2676,27 @@ class QueueManager:
                 and fetch_mega_mkv_post is not None
                 and list_mega_mkv_server_candidates is not None
             )
-            if is_ccv_retry or is_mmkv_retry:
+            is_cv3_retry = bool(
+                not is_ccv_retry
+                and not is_mmkv_retry
+                and job.source_url
+                and is_cuevana3w_url(job.source_url)
+                and fetch_cuevana3w_post is not None
+                and list_cuevana3w_server_candidates is not None
+            )
+            if is_ccv_retry or is_mmkv_retry or is_cv3_retry:
                 ccv_post = None
                 with contextlib.suppress(Exception):
-                    ccv_post = await (
-                        fetch_mega_mkv_post(job.source_url)
-                        if is_mmkv_retry
-                        else fetch_compucalitv_post(job.source_url)
-                    )
+                    if is_mmkv_retry:
+                        ccv_post = await fetch_mega_mkv_post(job.source_url)
+                    elif is_cv3_retry:
+                        ccv_post = await fetch_cuevana3w_post(job.source_url)
+                    else:
+                        ccv_post = await fetch_compucalitv_post(job.source_url)
                 list_cands_fn = (
                     list_mega_mkv_server_candidates
                     if is_mmkv_retry
-                    else list_compucalitv_server_candidates
+                    else (list_cuevana3w_server_candidates if is_cv3_retry else list_compucalitv_server_candidates)
                 )
                 if ccv_post is not None and list_cands_fn is not None:
                     tried_urls: set[str] = {

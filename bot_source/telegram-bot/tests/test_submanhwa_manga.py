@@ -758,8 +758,124 @@ class TestSubmanhwaManga(unittest.TestCase):
 
             ch_imgs = asyncio.run(olympus_manga.fetch_olympus_chapter_images("https://olympusbiblioteca.com/series/comic-academia-de-la-ascension/capitulo/2"))
             self.assertEqual(ch_imgs.chapter_num, 2.0)
+            self.assertEqual(ch_imgs.manga_url, "https://olympusbiblioteca.com/series/comic-academia-de-la-ascension")
             self.assertEqual(len(ch_imgs.images), 2)
             self.assertIn("01.webp", ch_imgs.images[0])
+
+            manga_from_ch = asyncio.run(
+                olympus_manga.fetch_olympus_manga(
+                    "https://olympusbiblioteca.com/series/comic-academia-de-la-ascension/capitulo/2"
+                )
+            )
+            self.assertEqual(manga_from_ch.url, "https://olympusbiblioteca.com/series/comic-academia-de-la-ascension")
+            self.assertEqual(manga_from_ch.source_site, "olympus")
+
+    def test_manga_command_combines_olympus_and_preserves_source_site(self) -> None:
+        from core import olympus_manga
+
+        olympus_manga.clear_olympus_cache()
+        msg_handlers: list = []
+
+        class _FakeApp:
+            def on_message(self, *args, **kwargs):
+                def _dec(fn):
+                    msg_handlers.append(fn)
+                    return fn
+                return _dec
+
+            def on_callback_query(self, *args, **kwargs):
+                return lambda fn: fn
+
+        fake_db = MagicMock()
+        fake_db.is_authorized = AsyncMock(return_value=True)
+        fake_db.get_user = AsyncMock(return_value=None)
+        fake_db.get_default_options = AsyncMock(return_value={})
+        fake_qm = MagicMock()
+        fake_qm.enqueue = AsyncMock(return_value=1)
+
+        manga_handlers.register_manga_handlers(_FakeApp(), MagicMock(owner_id=1), fake_db, fake_qm)  # type: ignore[arg-type]
+        cmd_manga = next(fn for fn in msg_handlers if fn.__name__ == "cmd_manga")
+
+        smh_res = [
+            submanhwa.SubmanhwaSearchResult(
+                title="Solo Leveling SM",
+                url="https://submanhwa.com/serie/solo-leveling/",
+                source_site="submanhwa",
+            )
+        ]
+        oly_res = [
+            submanhwa.SubmanhwaSearchResult(
+                title="Solo Leveling OLY",
+                url="https://olympusbiblioteca.com/series/comic-solo-leveling",
+                source_site="olympus",
+            )
+        ]
+
+        status_msg = MagicMock()
+        status_msg.edit_text = AsyncMock()
+        msg = MagicMock()
+        msg.from_user = MagicMock(id=1, username="tester", first_name="Tester")
+        msg.chat = MagicMock(id=99)
+        msg.text = "/manga solo leveling"
+        msg.reply_text = AsyncMock(return_value=status_msg)
+
+        with (
+            patch.object(manga_handlers, "search_submanhwa", AsyncMock(return_value=smh_res)),
+            patch.object(manga_handlers, "search_olympus", AsyncMock(return_value=oly_res)),
+        ):
+            asyncio.run(cmd_manga(MagicMock(), msg))
+
+        self.assertEqual(len(manga_handlers.pending_manga_searches), 1)
+        stored = next(iter(manga_handlers.pending_manga_searches.values()))
+        self.assertEqual([r.source_site for r in stored["results"]], ["olympus", "submanhwa"])
+        summary_html = manga_handlers._format_manga_search_summary("solo leveling", stored["results"], page=0)
+        self.assertIn("Olympus", summary_html)
+        self.assertIn("SubManhwa", summary_html)
+
+        oly_manga = submanhwa.SubmanhwaManga(
+            title="Solo Leveling OLY",
+            url="https://olympusbiblioteca.com/series/comic-solo-leveling",
+            source_site="olympus",
+            chapters=[
+                submanhwa.SubmanhwaChapter(
+                    index=1,
+                    label="Capítulo 1",
+                    url="https://olympusbiblioteca.com/series/comic-solo-leveling/capitulo/1",
+                    chapter_num=1.0,
+                )
+            ],
+        )
+        anchor = MagicMock()
+        anchor.photo = None
+        anchor.caption = None
+        anchor.edit_text = AsyncMock()
+        anchor.reply_text = AsyncMock(return_value=status_msg)
+        asyncio.run(
+            manga_handlers._enqueue_manga_pack_job(
+                anchor_msg=anchor,
+                user_id=1,
+                user_label="@tester",
+                chat_id=99,
+                manga=oly_manga,
+                chapters=oly_manga.chapters,
+                save_to_server=False,
+                pack_as_zip=False,
+                db=fake_db,
+                queue_mgr=fake_qm,
+            )
+        )
+        enqueued_job = fake_qm.enqueue.call_args.args[0]
+        self.assertEqual(enqueued_job.media_meta["source_site"], "olympus")
+        cap_txt = _build_delivery_caption(
+            enqueued_job,
+            action_label="Descarga directa",
+            res_lbl="N/A",
+            in_size=1024,
+            out_size=1024,
+            elapsed=1.0,
+            output_path=Path("Solo Leveling OLY - Cap 001.cbz"),
+        )
+        self.assertIn("Olympus Scanlation", cap_txt)
 
     def test_patchright_bootstrap_helpers(self) -> None:
         from core import ffmpeg_bootstrap

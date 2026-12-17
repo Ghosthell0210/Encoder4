@@ -50,6 +50,16 @@ def clear_olympus_cache() -> None:
     _OLYMPUS_MANGA_CACHE.clear()
 
 
+async def close_shared_olympus_sessions() -> None:
+    for loop in list(_SHARED_AIOHTTP_SESSIONS.keys()):
+        sess = _SHARED_AIOHTTP_SESSIONS.pop(loop, None)
+        if sess is not None and not getattr(sess, "closed", True):
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión aiohttp de Olympus: %s", exc)
+
+
 def is_olympus_url(url: str) -> bool:
     clean = (url or "").strip()
     if not clean.startswith(("http://", "https://")):
@@ -253,12 +263,6 @@ async def search_olympus(query: str, *, limit: int = 0) -> list[SubmanhwaSearchR
 async def fetch_olympus_manga(url: str) -> SubmanhwaManga:
     """Obtiene la ficha completa y todos los capítulos ordenados de una obra en Olympus."""
     safe_u = _validate_external_url(url)
-    cache_key = safe_u.rstrip("/").lower()
-    _OLYMPUS_MANGA_CACHE.keys()
-    cached = _OLYMPUS_MANGA_CACHE.get(cache_key)
-    if cached is not None:
-        return cached[1]
-
     parsed = urlparse(safe_u)
     path = parsed.path.strip("/")
     slug = ""
@@ -270,7 +274,18 @@ async def fetch_olympus_manga(url: str) -> SubmanhwaManga:
         parts = [p for p in path.split("/") if p]
         slug = parts[-1] if parts else ""
 
-    html_text = await _fetch_olympus_html(safe_u)
+    api_slug = slug.removeprefix("comic-")
+    canonical_url = f"{OLYMPUS_BASE}/series/comic-{api_slug}" if (api_slug and is_olympus_chapter_url(safe_u)) else safe_u
+    cache_key = canonical_url.rstrip("/").lower()
+
+    now = time.monotonic()
+    for stale_k in [k for k, (ts, _) in _OLYMPUS_MANGA_CACHE.items() if now - ts >= _OLYMPUS_MANGA_TTL_SEC]:
+        _OLYMPUS_MANGA_CACHE.pop(stale_k, None)
+    cached = _OLYMPUS_MANGA_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _OLYMPUS_MANGA_TTL_SEC:
+        return cached[1]
+
+    html_text = await _fetch_olympus_html(canonical_url)
     title = ""
     overview = ""
     poster_url = ""
@@ -321,7 +336,7 @@ async def fetch_olympus_manga(url: str) -> SubmanhwaManga:
                     return list(d2 if isinstance(d2, list) else [])
                 return []
 
-        tasks = [_fetch_cp(p) for p in range(2, min(last_ch_page + 1, 25))]
+        tasks = [_fetch_cp(p) for p in range(2, min(last_ch_page + 1, 100))]
         res_list = await asyncio.gather(*tasks, return_exceptions=True)
         for r in res_list:
             if isinstance(r, list):
@@ -369,8 +384,8 @@ async def fetch_olympus_manga(url: str) -> SubmanhwaManga:
 
     manga = SubmanhwaManga(
         title=title,
-        url=safe_u,
-        slug=slug,
+        url=canonical_url,
+        slug=api_slug or slug,
         poster_url=poster_url,
         overview=overview,
         status=status or "En emisión",
@@ -419,9 +434,14 @@ async def fetch_olympus_chapter_images(chapter_url: str) -> SubmanhwaChapterImag
         except ValueError:
             pass
 
+    manga_url = ""
+    m_series = re.search(r"(https?://[^/]+/series/comic-[^/?#]+)", safe_u, re.IGNORECASE)
+    if m_series:
+        manga_url = m_series.group(1)
+
     return SubmanhwaChapterImages(
         manga_title=manga_title or "Manga Olympus",
-        manga_url="",
+        manga_url=manga_url,
         chapter_label=chapter_label or "Capítulo",
         chapter_url=safe_u,
         chapter_num=ch_num,

@@ -94,6 +94,10 @@ from core.ffmpeg_bootstrap import (
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.books_search import close_shared_books_sessions
+from core.cuevana3w import close_shared_cuevana3w_sessions
+from core.futbollibre import close_shared_futbol_sessions
+from core.olympus_manga import close_shared_olympus_sessions
+from core.rtmp_streamer import RtmpLiveManager
 from core.submanhwa import close_shared_submanhwa_sessions
 from core.job_log_capture import install_job_log_handler
 from core.live_monitor import LiveChannelMonitor
@@ -105,12 +109,14 @@ from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.books_handlers import register_books_handlers
+from handlers.futbol_handlers import register_futbol_handlers
 from handlers.manga_handlers import register_manga_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
+from sites.cuevana3w import Cuevana3wHandler
 from sites.dodi_site import DodiRepacksHandler
 from sites.gamezfull_site import GamezfullHandler
 from sites.mega_mkv import MegaMkvHandler
@@ -127,10 +133,12 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar en CompucaliTV, Mega-MKV, AnimeYT, AnimeFLV, Donghuas y SubManhwa"),
+    BotCommand("buscar", "Buscar en CompucaliTV, Cuevana3w, Anime, Donghuas y Manga"),
+    BotCommand("cuevana", "Buscar o abrir películas y series de Cuevana3w"),
+    BotCommand("futbol", "Partidos de Fútbol Libre y transmisión en vivo RTMP"),
     BotCommand("youtube", "Buscar videos en YouTube (calidad o MP3)"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
-    BotCommand("manga", "Buscar manga/manhwa en SubManhwa y bajar en CBZ/ZIP"),
+    BotCommand("manga", "Buscar manga/manhwa en SubManhwa y Olympus (CBZ/ZIP)"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
     BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull y DODI)"),
     BotCommand("libros", "Buscar y descargar libros legales en español"),
@@ -447,13 +455,16 @@ async def main() -> None:
         live_monitor=live_monitor,
         direct_store=direct_store,
     )
+    rtmp_manager = RtmpLiveManager(config.bin_dir)
     register_pcgames_handlers(app, config, db, queue_mgr)
     register_books_handlers(app, config, db, queue_mgr)
     register_manga_handlers(app, config, db, queue_mgr)
+    register_futbol_handlers(app, config, db, queue_mgr, rtmp_manager)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
     register_site_handler(MegaMkvHandler())
+    register_site_handler(Cuevana3wHandler())
     register_site_handler(AnimeYTHandler())
     register_site_handler(AnimeFLVHandler())
     register_site_handler(GamezfullHandler())
@@ -512,11 +523,15 @@ async def main() -> None:
         console_task.cancel()
         await self_healer.stop()
         await live_monitor.stop()
+        await rtmp_manager.stop()
         await queue_mgr.stop()
         await user_session.stop()
         await app.stop()
         await close_shared_books_sessions()
+        await close_shared_cuevana3w_sessions()
+        await close_shared_futbol_sessions()
         await close_shared_submanhwa_sessions()
+        await close_shared_olympus_sessions()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

@@ -1311,6 +1311,7 @@ def build_unified_search_keyboard(
         [
             InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
             InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
+            InlineKeyboardButton(_src_lbl("cuevana3w", "🎥 Cuevana3w"), callback_data=f"uni:flt:{search_id}:cuevana3w"),
             InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
         ],
         [

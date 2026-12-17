@@ -24,6 +24,7 @@ from core.olympus_manga import (
     fetch_olympus_manga,
     is_olympus_chapter_url,
     is_olympus_url,
+    search_olympus,
 )
 from core.submanhwa import (
     SubmanhwaChapter,
@@ -92,7 +93,7 @@ def _format_manga_search_summary(
     page_items = results[start_idx : start_idx + _SEARCH_PAGE_SIZE]
 
     lines = [
-        "📖 <b>Buscador SubManhwa</b>",
+        "📖 <b>Buscador de Manga / Manhwa</b>",
         f"🔎 Consulta: <code>{safe_q}</code> · Resultados: <b>{total}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
@@ -101,7 +102,10 @@ def _format_manga_search_summary(
         return "\n".join(lines)
 
     for idx, item in enumerate(page_items, start=start_idx + 1):
-        meta_bits: list[str] = []
+        is_oly = getattr(item, "source_site", "submanhwa") == "olympus"
+        badge = "📚" if is_oly else "📖"
+        src_name = "Olympus" if is_oly else "SubManhwa"
+        meta_bits: list[str] = [src_name]
         if item.latest_chapter:
             meta_bits.append(item.latest_chapter)
         if item.status:
@@ -109,7 +113,7 @@ def _format_manga_search_summary(
         if item.rating and item.rating != "0":
             meta_bits.append(f"⭐ {item.rating}")
         meta_s = f"\n    <i>{html.escape(' · '.join(meta_bits))}</i>" if meta_bits else ""
-        lines.append(f"<b>{idx}.</b> 📖 <b>{html.escape(item.title[:80])}</b>{meta_s}")
+        lines.append(f"<b>{idx}.</b> {badge} <b>{html.escape(item.title[:80])}</b>{meta_s}")
 
     lines.append(f"\n📄 Página {safe_page + 1} de {total_pages} · Elige una obra:")
     return "\n".join(lines)
@@ -129,10 +133,12 @@ def build_manga_search_keyboard(
 
     rows: list[list[InlineKeyboardButton]] = []
     for idx, item in enumerate(page_items, start=start_idx):
-        short_t = item.title[:36] + ("…" if len(item.title) > 36 else "")
+        is_oly = getattr(item, "source_site", "submanhwa") == "olympus"
+        badge = "📚" if is_oly else "📖"
+        short_t = item.title[:34] + ("…" if len(item.title) > 34 else "")
         rows.append([
             InlineKeyboardButton(
-                f"📖 {idx + 1}. {short_t}",
+                f"{badge} {idx + 1}. {short_t}",
                 callback_data=f"manga:sel:{search_id}:{idx}",
             )
         ])
@@ -167,10 +173,12 @@ def format_manga_ficha_caption(
     direct_chapter: SubmanhwaChapter | None = None,
 ) -> str:
     dest_lbl = "💾 Servidor (/ls · 48h)" if save_to_server else "📥 Telegram"
+    src_name = "Olympus Scanlation" if getattr(manga, "source_site", "") == "olympus" else "SubManhwa"
     lines = [
         f"📖 <b>{html.escape(manga.title)}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"📚 <b>Capítulos:</b> <code>{len(manga.chapters)}</code> · <b>Destino:</b> {dest_lbl}",
+        f"🌐 <b>Fuente:</b> {src_name} · 📚 <b>Capítulos:</b> <code>{len(manga.chapters)}</code>",
+        f"📂 <b>Destino:</b> {dest_lbl}",
     ]
     if manga.status:
         lines.append(f"📌 <b>Estado:</b> {html.escape(manga.status)}")
@@ -505,7 +513,8 @@ async def _enqueue_manga_pack_job(
             }
             for ch in ch_group
         ]
-        dedup_raw = f"submanhwa:{manga.url}:{sel_lbl}:{'zip' if len(ch_group) > 1 else 'cbz'}"
+        src_site = getattr(manga, "source_site", "") or ("olympus" if is_olympus_url(manga.url) else "submanhwa")
+        dedup_raw = f"{src_site}:{manga.url}:{sel_lbl}:{'zip' if len(ch_group) > 1 else 'cbz'}"
         job = CompressionJob(
             job_id=job_id,
             user_id=user_id,
@@ -526,7 +535,7 @@ async def _enqueue_manga_pack_job(
             media_meta={
                 "title": manga.title,
                 "category": "manga",
-                "source_site": "submanhwa",
+                "source_site": src_site,
                 "manga_url": manga.url,
                 "manga_selection_label": sel_lbl,
                 "manga_chapters": ch_dicts,
@@ -719,28 +728,46 @@ def register_manga_handlers(
         clean_q = " ".join((raw_query or "").split()).strip()
         if len(clean_q) < 2:
             await message.reply_text(
-                "⚠️ Escribe al menos 2 caracteres para buscar en SubManhwa (ej. <code>/manga Solo Leveling</code>).",
+                "⚠️ Escribe al menos 2 caracteres para buscar manga/manhwa (ej. <code>/manga Solo Leveling</code>).",
                 parse_mode=ParseMode.HTML,
             )
             return
 
         status_msg = await message.reply_text(
-            f"📖 Buscando <code>{html.escape(clean_q)}</code> en SubManhwa...",
+            f"📖 Buscando <code>{html.escape(clean_q)}</code> en SubManhwa y Olympus...",
             parse_mode=ParseMode.HTML,
         )
-        try:
-            results = await search_submanhwa(clean_q, limit=0)
-        except Exception as exc:
+        smh_res, oly_res = await asyncio.gather(
+            search_submanhwa(clean_q, limit=0),
+            search_olympus(clean_q, limit=0),
+            return_exceptions=True,
+        )
+        smh_list: list[SubmanhwaSearchResult] = smh_res if isinstance(smh_res, list) else []
+        oly_list: list[SubmanhwaSearchResult] = oly_res if isinstance(oly_res, list) else []
+        if isinstance(smh_res, Exception):
+            logger.warning("Búsqueda /manga en SubManhwa falló (%s): %s", clean_q, smh_res)
+        if isinstance(oly_res, Exception):
+            logger.warning("Búsqueda /manga en Olympus falló (%s): %s", clean_q, oly_res)
+
+        if isinstance(smh_res, Exception) and isinstance(oly_res, Exception):
             await _safe_edit_panel(
                 status_msg,
-                f"⚠️ Error buscando en SubManhwa: <code>{html.escape(str(exc)[:180])}</code>",
+                f"⚠️ Error buscando manga: <code>{html.escape(str(oly_res)[:180])}</code>",
             )
             return
+
+        results: list[SubmanhwaSearchResult] = []
+        max_len = max(len(oly_list), len(smh_list))
+        for i in range(max_len):
+            if i < len(oly_list):
+                results.append(oly_list[i])
+            if i < len(smh_list):
+                results.append(smh_list[i])
 
         if not results:
             await _safe_edit_panel(
                 status_msg,
-                f"❌ No encontré obras para <code>{html.escape(clean_q)}</code> en SubManhwa.\n"
+                f"❌ No encontré obras para <code>{html.escape(clean_q)}</code> en SubManhwa ni Olympus.\n"
                 "Prueba con otra palabra clave o pega directamente el enlace de la serie.",
             )
             return
@@ -760,7 +787,7 @@ def register_manga_handlers(
         kb = build_manga_search_keyboard(search_id, results, page=0)
         await _safe_edit_panel(status_msg, txt, reply_markup=kb)
 
-    @app.on_message(filters.command(["manga", "manhwa", "submanhwa"]))
+    @app.on_message(filters.command(["manga", "manhwa", "submanhwa", "olympus"]))
     async def cmd_manga(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
@@ -784,9 +811,10 @@ def register_manga_handlers(
 
         awaiting_manga_search_users.add(uid)
         await message.reply_text(
-            "📖 <b>Buscador de Manga / Manhwa (SubManhwa)</b>\n"
+            "📖 <b>Buscador de Manga / Manhwa (SubManhwa + Olympus)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Envíame ahora el <b>nombre del manga/manhwa</b> o pega un enlace de <code>submanhwa.com</code>.\n"
+            "Envíame ahora el <b>nombre del manga/manhwa</b> o pega un enlace de "
+            "<code>submanhwa.com</code> u <code>olympusbiblioteca.com</code>.\n"
             "• Descarga capítulos sueltos en <code>.cbz</code> o todos juntos en <code>.zip</code>.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("❌ Cancelar", callback_data="manga:cancel_search")]]

@@ -1015,6 +1015,7 @@ def build_channel_download_keyboard(
     *,
     download_url: str = "",
     stream_url: str = "",
+    page_url: str = "",
     package_type: str = "",
     size_bytes: int = 0,
     is_video: bool = False,
@@ -1023,9 +1024,11 @@ def build_channel_download_keyboard(
     row: list[InlineKeyboardButton] = []
     sz_tag = f" · {human_size(size_bytes)}" if size_bytes > 0 else ""
     fmt_tag = (package_type or "").strip().upper()
+    dl_target = download_url or (stream_url if not is_video else "")
     if is_video and _is_telegram_button_url(stream_url):
         row.append(InlineKeyboardButton("🌐 Ver Online", url=stream_url))
-    dl_target = download_url or (stream_url if not is_video else "")
+    elif not is_video and _is_telegram_button_url(page_url) and page_url != dl_target:
+        row.append(InlineKeyboardButton("🌐 Ver enlace", url=page_url))
     if _is_telegram_button_url(dl_target):
         dl_lbl = f"📥 Descargar {fmt_tag}{sz_tag}".strip() if fmt_tag else f"📥 Descargar{sz_tag}"
         row.append(InlineKeyboardButton(dl_lbl[:52], url=dl_target))
@@ -1041,6 +1044,7 @@ def format_channel_release_card(
     size_bytes: int = 0,
     download_url: str = "",
     stream_url: str = "",
+    page_url: str = "",
     package_type: str = "",
     is_video: bool = False,
     has_button: bool = False,
@@ -1058,10 +1062,12 @@ def format_channel_release_card(
     dl_target = download_url or stream_url
     if not has_button and dl_target:
         fmt_lbl = (package_type or "archivo").strip().upper() if package_type else "archivo"
+        sz_txt = f" ({human_size(size_bytes)})" if size_bytes > 0 else ""
         if is_video and stream_url and download_url and download_url != stream_url:
             lines.append(f"🌐 [Ver Online]({stream_url}) · 📥 [Descargar ({human_size(size_bytes)})]({download_url})")
+        elif page_url and dl_target != page_url:
+            lines.append(f"🌐 [Ver enlace]({page_url}) · 📥 [Descargar {fmt_lbl}{sz_txt}]({dl_target})")
         else:
-            sz_txt = f" ({human_size(size_bytes)})" if size_bytes > 0 else ""
             lines.append(f"📥 [Descargar {fmt_lbl}{sz_txt}]({dl_target})")
     return "\n".join(lines)[:4000]
 

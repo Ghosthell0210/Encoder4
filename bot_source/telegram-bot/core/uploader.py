@@ -238,6 +238,7 @@ from core.incident_reporter import (
 from core.host_extractors import (
     BrowserDownloadRequiredError,
     HostFolder,
+    _extract_buzzheavier,
     expand_host_folder,
     identify_file_host,
     invalidate_gofile_cache,
@@ -6134,6 +6135,26 @@ async def upload_to_buzzheavier(
             if on_progress and total_size > 0:
                 await on_progress(total_size, total_size, 0.0)
             return f"https://buzzheavier.com/{file_id}"
+
+
+async def resolve_buzzheavier_download_url(page_url: str) -> str:
+    """Resuelve el enlace de descarga directa de Buzzheavier con respaldo a `<url>/download`."""
+    clean = (page_url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    fallback = clean if clean.endswith("/download") else f"{clean}/download"
+    try:
+        extracted = await asyncio.wait_for(_extract_buzzheavier(clean), timeout=8.0)
+        direct = (getattr(extracted, "direct_url", "") or "").strip()
+        if direct:
+            return direct
+    except Exception as exc:
+        logger.warning(
+            "No se pudo extraer enlace directo de Buzzheavier para %s (%s); usando respaldo /download.",
+            clean,
+            exc,
+        )
+    return fallback
 
 
 _STREAM_MIME_OVERRIDES: dict[str, str] = {

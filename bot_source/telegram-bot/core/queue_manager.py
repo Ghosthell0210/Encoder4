@@ -126,6 +126,7 @@ from core.uploader import (
     equiv_16_9_height,
     is_non_video_file,
     record_livestream,
+    resolve_buzzheavier_download_url,
     upload_to_buzzheavier,
     upload_to_gofile,
 )
@@ -1470,14 +1471,18 @@ class QueueManager:
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                     )
 
+                page_link = ""
                 if uploader_pref == "direct_http" and self.direct_store.enabled:
                     link = self.direct_store.register_file(part_path)
+                    dl_link = link
                 elif uploader_pref == "buzzheavier":
                     link = await upload_to_buzzheavier(
                         part_path,
                         on_progress=_ext_prog,
                         cancel_event=job.cancel_event,
                     )
+                    dl_link = await resolve_buzzheavier_download_url(link)
+                    page_link = link
                 else:
                     link = await upload_to_gofile(
                         part_path,
@@ -1485,12 +1490,14 @@ class QueueManager:
                         on_progress=_ext_prog,
                         cancel_event=job.cancel_event,
                     )
+                    dl_link = link
 
                 ch_fmt = str((job.media_meta or {}).get("apk_format") or part_path.suffix.lstrip(".")).upper()
                 ch_is_vid = bool(is_video_file(part_path))
                 ch_kb = build_channel_download_keyboard(
-                    download_url=link,
+                    download_url=dl_link,
                     stream_url=link if ch_is_vid else "",
+                    page_url=page_link if not ch_is_vid else "",
                     package_type=ch_fmt if not ch_is_vid else "",
                     size_bytes=part_size,
                     is_video=ch_is_vid,
@@ -1500,18 +1507,22 @@ class QueueManager:
                         caption=part_caption,
                         filename=part_path.name,
                         size_bytes=part_size,
-                        download_url=link,
+                        download_url=dl_link,
                         stream_url=link if ch_is_vid else "",
+                        page_url=page_link if not ch_is_vid else "",
                         package_type=ch_fmt if not ch_is_vid else "",
                         is_video=ch_is_vid,
                         has_button=ch_kb is not None,
                     )
                 else:
+                    url_lines = [f"🌐 **URL:** {link}"]
+                    if dl_link and dl_link != link:
+                        url_lines.append(f"📥 **Descarga directa:** {dl_link}")
                     msg_txt = (
                         f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
                         f"`{DIVIDER}`\n"
                         f"{part_caption}\n\n"
-                        f"🌐 **URL:** {link}"
+                        + "\n".join(url_lines)
                     )
                 try:
                     await safe_send_message(

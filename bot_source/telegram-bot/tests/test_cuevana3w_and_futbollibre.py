@@ -69,9 +69,11 @@ from test_phase2_fixes_and_features import _ensure_ui_and_handler_stubs  # noqa:
 
 _ensure_ui_and_handler_stubs()
 
-from core import cuevana3w, futbollibre, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
+from config import BotConfig  # noqa: E402
+from core import cuevana3w, futbollibre, host_extractors, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
-from core.queue_manager import CompressionJob  # noqa: E402
+from core.queue_manager import CompressionJob, QueueManager  # noqa: E402
+from core.uploader import DirectLinkStore  # noqa: E402
 from handlers import futbol_handlers  # noqa: E402
 from sites.cuevana3w import Cuevana3wHandler  # noqa: E402
 
@@ -202,6 +204,11 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
                 with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
                     await uploader.probe_url_info(url, Path("/tmp"))
             self.assertEqual(len(cuevana3w._POST_CACHE), 0)
+
+            with patch.object(cuevana3w, "is_patchright_available", return_value=True), \
+                 patch.object(cuevana3w, "_fetch_via_patchright_cuevana", AsyncMock(return_value=("", []))):
+                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
+                    await cuevana3w._fetch_cuevana3w_html(url)
 
         asyncio.run(_run())
 
@@ -475,6 +482,179 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
                         await futbol_handlers._ACTIVE_LIVE_WATCHER
                     except asyncio.CancelledError:
                         pass
+
+        asyncio.run(_run())
+
+    def test_buzzheavier_dual_links_resolve_and_deliver(self) -> None:
+        async def _run() -> None:
+            # 1) Direct /dl/ resolution via _extract_buzzheavier + _http_get_text stub
+            with patch.object(
+                host_extractors,
+                "_http_get_text",
+                new=AsyncMock(
+                    return_value=(
+                        200,
+                        "",
+                        {"hx-redirect": "https://dl.buzzheavier.com/dl/bh99/Pack.zip"},
+                        "https://buzzheavier.com/bh99/download",
+                    )
+                ),
+            ):
+                dl_direct = await uploader.resolve_buzzheavier_download_url("https://buzzheavier.com/bh99")
+            self.assertEqual(dl_direct, "https://dl.buzzheavier.com/dl/bh99/Pack.zip")
+
+            # 2) Fallback to /download if extraction raises (403/timeout/challenge)
+            with patch.object(
+                host_extractors,
+                "_http_get_text",
+                new=AsyncMock(return_value=(403, "cf", {}, "https://buzzheavier.com/bh99/download")),
+            ):
+                dl_fallback = await uploader.resolve_buzzheavier_download_url("https://buzzheavier.com/bh99")
+            self.assertEqual(dl_fallback, "https://buzzheavier.com/bh99/download")
+
+            # 3) Non-video keyboard & channel release card include both page and download links
+            kb_zip = ui_helpers.build_channel_download_keyboard(
+                download_url="https://dl.buzzheavier.com/dl/bh99/Pack.zip",
+                page_url="https://buzzheavier.com/bh99",
+                package_type="ZIP",
+                size_bytes=2048,
+                is_video=False,
+            )
+            self.assertIsNotNone(kb_zip)
+            assert kb_zip is not None
+            btns_zip = kb_zip.inline_keyboard[0]
+            self.assertEqual(len(btns_zip), 2)
+            self.assertEqual(btns_zip[0].url, "https://buzzheavier.com/bh99")
+            self.assertEqual(btns_zip[1].url, "https://dl.buzzheavier.com/dl/bh99/Pack.zip")
+
+            card_nobtn = ui_helpers.format_channel_release_card(
+                caption="Pack",
+                filename="Pack.zip",
+                size_bytes=2048,
+                download_url="https://dl.buzzheavier.com/dl/bh99/Pack.zip",
+                page_url="https://buzzheavier.com/bh99",
+                package_type="ZIP",
+                is_video=False,
+                has_button=False,
+            )
+            self.assertIn("https://buzzheavier.com/bh99", card_nobtn)
+            self.assertIn("https://dl.buzzheavier.com/dl/bh99/Pack.zip", card_nobtn)
+
+            # 4) End-to-end QueueManager._deliver_raw_stream_parts for private chat & channel
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    api_id=1,
+                    api_hash="h",
+                    bot_token="123:abc",
+                    owner_id=101,
+                    work_dir=root / "work",
+                    data_dir=root / "data",
+                    bin_dir=root / "bin",
+                    links_dir=root / "links",
+                    workspace_dir=root / "ws",
+                    large_file_uploader="buzzheavier",
+                )
+                for p in (cfg.work_dir, cfg.data_dir, cfg.bin_dir, cfg.links_dir, cfg.workspace_dir):
+                    p.mkdir(parents=True, exist_ok=True)
+
+                zip_file = root / "work" / "Pack.zip"
+                zip_file.write_bytes(b"PK\x03\x04" + b"\x00" * 2048)
+                vid_file = root / "work" / "Movie.mp4"
+                vid_file.write_bytes(b"\x00" * 2048)
+
+                client = MagicMock()
+                client.send_message = AsyncMock()
+                db = MagicMock()
+                db.get_setting = AsyncMock(return_value="buzzheavier")
+                db.get_effective_output_channel = AsyncMock(return_value=(101, ""))
+
+                qm = QueueManager(
+                    client=client,
+                    db=db,
+                    config=cfg,
+                    user_session=MagicMock(is_connected=False, is_premium=False, client=None),
+                    direct_store=DirectLinkStore(cfg),
+                )
+                updater = MagicMock()
+                updater.update = AsyncMock()
+
+                job_priv = CompressionJob(
+                    job_id="bhpriv",
+                    user_id=101,
+                    user_label="@tester",
+                    chat_id=101,
+                    status_message=None,
+                    filename="Pack.zip",
+                    options=CompressionOptions(send_as_document=True),
+                )
+
+                with patch("core.queue_manager.TELEGRAM_MAX_UPLOAD_BYTES", 512), \
+                     patch("core.queue_manager.upload_to_buzzheavier", new=AsyncMock(return_value="https://buzzheavier.com/bh99")), \
+                     patch.object(
+                         host_extractors,
+                         "_http_get_text",
+                         new=AsyncMock(
+                             return_value=(
+                                 200,
+                                 "",
+                                 {"hx-redirect": "https://dl.buzzheavier.com/dl/bh99/Pack.zip"},
+                                 "https://buzzheavier.com/bh99/download",
+                             )
+                         ),
+                     ):
+                    await qm._deliver_raw_stream_parts(job_priv, [zip_file], "Pack", None, 0, 0, 0, updater)
+
+                priv_kwargs = client.send_message.await_args.kwargs
+                priv_text = client.send_message.await_args.args[1] if len(client.send_message.await_args.args) > 1 else priv_kwargs.get("text", "")
+                self.assertIn("https://buzzheavier.com/bh99", priv_text)
+                self.assertIn("https://dl.buzzheavier.com/dl/bh99/Pack.zip", priv_text)
+                priv_kb = priv_kwargs.get("reply_markup")
+                self.assertIsNotNone(priv_kb)
+                self.assertEqual([b.url for b in priv_kb.inline_keyboard[0]], [
+                    "https://buzzheavier.com/bh99",
+                    "https://dl.buzzheavier.com/dl/bh99/Pack.zip",
+                ])
+
+                # Canal destino con video
+                client.send_message.reset_mock()
+                db.get_effective_output_channel = AsyncMock(return_value=(-100999888777, "Canal"))
+                job_chan = CompressionJob(
+                    job_id="bhchan",
+                    user_id=101,
+                    user_label="@tester",
+                    chat_id=101,
+                    status_message=None,
+                    filename="Movie.mp4",
+                    options=CompressionOptions(),
+                )
+                with patch("core.queue_manager.TELEGRAM_MAX_UPLOAD_BYTES", 512), \
+                     patch("core.queue_manager.upload_to_buzzheavier", new=AsyncMock(return_value="https://buzzheavier.com/bhvid")), \
+                     patch.object(
+                         host_extractors,
+                         "_http_get_text",
+                         new=AsyncMock(
+                             return_value=(
+                                 200,
+                                 "",
+                                 {"hx-redirect": "https://dl.buzzheavier.com/dl/bhvid/Movie.mp4"},
+                                 "https://buzzheavier.com/bhvid/download",
+                             )
+                         ),
+                     ):
+                    await qm._deliver_raw_stream_parts(job_chan, [vid_file], "Movie", None, 60, 1280, 720, updater)
+
+                chan_calls = [
+                    c for c in client.send_message.await_args_list
+                    if (c.kwargs.get("chat_id") if "chat_id" in c.kwargs else (c.args[0] if c.args else None)) == -100999888777
+                ]
+                self.assertTrue(chan_calls)
+                chan_kb = chan_calls[-1].kwargs.get("reply_markup")
+                self.assertIsNotNone(chan_kb)
+                self.assertEqual([b.url for b in chan_kb.inline_keyboard[0]], [
+                    "https://buzzheavier.com/bhvid",
+                    "https://dl.buzzheavier.com/dl/bhvid/Movie.mp4",
+                ])
 
         asyncio.run(_run())
 

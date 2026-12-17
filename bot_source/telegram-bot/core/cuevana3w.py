@@ -795,7 +795,7 @@ async def _fetch_cuevana3w_html(
         and "iframe" not in html_text.lower()
     )
     if needs_browser and has_browser_fallback:
-        attempts = 2 if len(net_guard.list_proxies()) > 1 else 1
+        attempts = 2 if len(net_guard.get_net_guard().list_proxies()) > 1 else 1
         for attempt_idx in range(attempts):
             br_html, captured_embeds = await _fetch_via_patchright_cuevana(
                 val_url, click_players=click_players

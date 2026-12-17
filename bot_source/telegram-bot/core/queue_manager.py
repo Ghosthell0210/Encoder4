@@ -1481,7 +1481,7 @@ class QueueManager:
                         on_progress=_ext_prog,
                         cancel_event=job.cancel_event,
                     )
-                    dl_link = await resolve_buzzheavier_download_url(link)
+                    dl_link = await resolve_buzzheavier_download_url(link, part_path=part_path)
                     page_link = link
                 else:
                     link = await upload_to_gofile(

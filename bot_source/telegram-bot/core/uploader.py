@@ -6137,24 +6137,35 @@ async def upload_to_buzzheavier(
             return f"https://buzzheavier.com/{file_id}"
 
 
-async def resolve_buzzheavier_download_url(page_url: str) -> str:
-    """Resuelve el enlace de descarga directa de Buzzheavier con respaldo a `<url>/download`."""
+async def resolve_buzzheavier_download_url(
+    page_url: str,
+    *,
+    part_path: Path | None = None,
+    filename: str = "",
+) -> str:
+    """Resuelve o construye el enlace de descarga directa de Buzzheavier (https://dl.buzzheavier.com/dl/...)."""
     clean = (page_url or "").strip().rstrip("/")
     if not clean:
         return ""
-    fallback = clean if clean.endswith("/download") else f"{clean}/download"
+    file_id = clean.rsplit("/", 1)[-1]
+    fname = ""
+    if part_path is not None and part_path.is_file():
+        fname = part_path.name
+    elif filename:
+        fname = filename
+
     try:
-        extracted = await asyncio.wait_for(_extract_buzzheavier(clean), timeout=8.0)
+        extracted = await asyncio.wait_for(_extract_buzzheavier(clean), timeout=4.0)
         direct = (getattr(extracted, "direct_url", "") or "").strip()
         if direct:
             return direct
     except Exception as exc:
-        logger.warning(
-            "No se pudo extraer enlace directo de Buzzheavier para %s (%s); usando respaldo /download.",
-            clean,
-            exc,
-        )
-    return fallback
+        logger.debug("Extracción HTTP de Buzzheavier omitida/bloqueada para %s (%s)", clean, exc)
+
+    if file_id and fname:
+        return f"https://dl.buzzheavier.com/dl/{file_id}/{quote(fname)}"
+
+    return f"{clean}/download" if not clean.endswith("/download") else clean
 
 
 _STREAM_MIME_OVERRIDES: dict[str, str] = {

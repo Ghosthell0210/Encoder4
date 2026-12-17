@@ -753,9 +753,9 @@ async def _extract_buzzheavier(url: str) -> ExtractedHostLink:
         fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "buzzheavier_video.mp4"
         return ExtractedHostLink(host="buzzheavier", direct_url=direct, filename=fname, headers={"Referer": clean})
     for pat in (
-        r'href="(https?://[^"]+/dl/[^"]+)"',
-        r'window\.open\(\s*["\'](https?://[^"\']+/dl/[^"\']+)["\']',
-        r'(https?://(?:[a-z0-9-]+\.)?(?:buzzheavier\.com|bzzhr\.co|fuckingfast\.(?:net|co))/dl/[^"\'\s<>]+)',
+        r'href="(https?://[^"]+/(?:dl|d)/[^"]+)"',
+        r'window\.open\(\s*["\'](https?://[^"\']+/(?:dl|d)/[^"\']+)["\']',
+        r'(https?://(?:[a-z0-9-]+\.)?(?:buzzheavier\.com|bzzhr\.co|fuckingfast\.(?:net|co)|ts\.buzzheavier\.com|ts\.bzzhr\.co|ts\.fuckingfast\.net)/(?:dl|d)/[^"\'\s<>]+)',
     ):
         m = re.search(pat, html, re.IGNORECASE)
         if m:

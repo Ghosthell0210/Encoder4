@@ -174,14 +174,23 @@ try:
         clean_apk_version,
         fetch_apk_app_details,
         is_apk_store_url,
+        is_official_store_icon_url,
         search_apk_stores,
     )
+    from core.apk_stores import _is_generic_ui_icon_url, _is_mismatched_chrome_icon
 except ImportError:
     ApkAppDetails = Any  # type: ignore
     ApkSearchResult = Any  # type: ignore
     fetch_apk_app_details = None  # type: ignore
     search_apk_stores = None  # type: ignore
     def is_apk_store_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_official_store_icon_url(url: str) -> bool:  # type: ignore
+        low = (url or "").lower()
+        return "play-lh.googleusercontent.com" in low or "mzstatic.com" in low
+    def _is_generic_ui_icon_url(url: str) -> bool:  # type: ignore
+        return not bool(url)
+    def _is_mismatched_chrome_icon(url: str, alt: str = "", app_title: str = "", package_id: str = "") -> bool:  # type: ignore
         return False
     def clean_apk_version(version: str, title: str = "") -> str:  # type: ignore
         return str(version or "").strip()
@@ -3027,7 +3036,16 @@ def register_user_handlers(
         if hint_item is not None:
             hint_icon = str(getattr(hint_item, "icon_url", "") or "").strip()
             cur_icon = str(details.icon_url or "").strip()
-            if hint_icon and (
+            hint_valid = (
+                bool(hint_icon)
+                and not _is_generic_ui_icon_url(hint_icon)
+                and not _is_mismatched_chrome_icon(
+                    hint_icon,
+                    app_title=str(details.title or ""),
+                    package_id=str(details.package_id or ""),
+                )
+            )
+            if hint_valid and not is_official_store_icon_url(cur_icon) and (
                 not cur_icon
                 or ("/icon/" in hint_icon.lower() and "/icon/" not in cur_icon.lower())
                 or any(tok in cur_icon.lower() for tok in ("/screen/", "/screenshot", "feature-graphic", "banner"))

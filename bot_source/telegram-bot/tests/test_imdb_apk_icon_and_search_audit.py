@@ -217,6 +217,58 @@ class TestApkIconsAndOfficialFallback(unittest.IsolatedAsyncioTestCase):
             u_ios = await apk_stores.resolve_official_app_icon("org.telegram.messenger", "Telegram Messenger")
         self.assertEqual(u_ios, "https://is1-ssl.mzstatic.com/image/thumb/tg512.jpg")
 
+    async def test_apkpure_zapya_ignores_chrome_promo_and_prefers_play_store_icon(self) -> None:
+        apk_stores._APP_ICON_FALLBACK_CACHE.clear()
+        apk_stores._DETAILS_CACHE.clear()
+        apkpure_html = """
+        <html>
+        <head>
+          <meta property="og:image" content="https://image.winudf.com/v2/image1/zapya_og_icon.png" />
+        </head>
+        <body>
+          <div class="icon"><img src="https://image.winudf.com/v2/image1/com.android.chrome_icon.png" alt="Google Chrome" /></div>
+          <h1>Zapya</h1>
+          <div class="details_sdk"><span>7.1.1</span></div>
+          <div class="developer">Dewmobile USA, Inc.</div>
+        </body></html>
+        """
+        play_html = '<meta property="og:image" content="https://play-lh.googleusercontent.com/zapya_real_512">'
+
+        parser = apk_stores._APKPureAppParser("https://apkpure.com/zapya/com.dewmobile.kuaiya.play")
+        parser.feed(apkpure_html)
+        self.assertNotIn("chrome", parser.icon_url.lower())
+
+        async def _fake_fetch(url: str, **_kw):
+            if "play.google.com" in url:
+                return play_html
+            if url.endswith("/versions"):
+                return ""
+            return apkpure_html
+
+        with patch.object(apk_stores, "_fetch_store_html", side_effect=_fake_fetch):
+            det = await apk_stores.fetch_apkpure_details("https://apkpure.com/zapya/com.dewmobile.kuaiya.play")
+        self.assertIsNotNone(det)
+        assert det is not None
+        self.assertEqual(det.icon_url, "https://play-lh.googleusercontent.com/zapya_real_512")
+
+        # Si el mismo icono viene en una búsqueda de Google Chrome real, sí se permite
+        self.assertFalse(
+            apk_stores._is_mismatched_chrome_icon(
+                "https://image.winudf.com/v2/image1/com.android.chrome_icon.png",
+                alt="Google Chrome",
+                app_title="Google Chrome",
+                package_id="com.android.chrome",
+            )
+        )
+        self.assertTrue(
+            apk_stores._is_mismatched_chrome_icon(
+                "https://image.winudf.com/v2/image1/com.android.chrome_icon.png",
+                alt="Google Chrome",
+                app_title="Zapya",
+                package_id="com.dewmobile.kuaiya.play",
+            )
+        )
+
 
 class TestSearchAuditStopwordsAndFiltering(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

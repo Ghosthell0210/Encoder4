@@ -304,7 +304,76 @@ def register_futbol_handlers(
     user_session: Any = None,
 ) -> None:
     """Registra `/futbol`, `/partidos` y callbacks interactivos `fut:`."""
-    auto_live_meta: dict[str, Any] = {"chat_id": 0, "auto_created": False}
+    auto_live_meta: dict[str, Any] = {"chat_id": 0, "auto_created": False, "username": ""}
+
+    def _safe_default_channel_id() -> int:
+        raw_def = getattr(config, "default_output_channel_id", 0)
+        if isinstance(raw_def, bool):
+            return 0
+        if isinstance(raw_def, int):
+            return raw_def
+        if isinstance(raw_def, str):
+            s = raw_def.strip()
+            if s.lstrip("-").isdigit():
+                return int(s)
+        return 0
+
+    def _build_channel_live_link(chat_id: int, username: str = "") -> str:
+        clean_user = (username or "").strip().lstrip("@")
+        if clean_user:
+            return f"https://t.me/{clean_user}?videochat"
+        cid_s = str(int(chat_id))
+        if cid_s.startswith("-100") and len(cid_s) > 4:
+            return f"https://t.me/c/{cid_s[4:]}?videochat"
+        return ""
+
+    async def _announce_live_in_channel(
+        chat_id: int,
+        match_title: str,
+        channel_name: str,
+        username: str = "",
+    ) -> bool:
+        if not chat_id:
+            return False
+        live_link = _build_channel_live_link(chat_id, username)
+        lines = [
+            "🔴 <b>TRANSMISIÓN EN VIVO</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"⚽ <b>Partido:</b> {html.escape(match_title)}",
+            f"📡 <b>Señal:</b> <code>{html.escape(channel_name)}</code>",
+        ]
+        if live_link:
+            lines.append(f"\n👉 <a href=\"{html.escape(live_link)}\">Entrar al directo en el canal</a>")
+        text = "\n".join(lines)
+        kb = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔴 Ver Transmisión en Vivo", url=live_link)]])
+            if live_link
+            else None
+        )
+        try:
+            await app.send_message(
+                chat_id,
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=kb,
+            )
+            return True
+        except Exception as bot_exc:
+            logger.warning("Aviso en canal %s vía bot falló (%s); intentando con /login.", chat_id, bot_exc)
+        u_client = getattr(user_session, "client", None)
+        if u_client is not None and getattr(user_session, "is_connected", False):
+            try:
+                await u_client.send_message(
+                    chat_id,
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                return True
+            except Exception as usr_exc:
+                logger.warning("Aviso en canal %s vía /login también falló: %s", chat_id, usr_exc)
+        return False
 
     async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
         user = getattr(msg_or_cb, "from_user", None)
@@ -337,69 +406,135 @@ def register_futbol_handlers(
             or getattr(user_session, "client", None) is None
         ):
             return 0, ""
+        default_cid = _safe_default_channel_id()
         cid = 0
         title = ""
         if hasattr(db, "get_effective_output_channel"):
             try:
-                cid, title = await db.get_effective_output_channel(uid, config)
+                eff_cid, eff_title = await db.get_effective_output_channel(uid, default_cid)
+                cid = int(eff_cid or 0)
+                title = str(eff_title or "")
             except Exception as exc:
                 logger.warning("Error consultando /canal para auto-live: %s", exc)
                 cid = 0
         if not cid:
-            cid = int(getattr(config, "default_output_channel_id", 0) or 0)
-            title = str(getattr(config, "default_output_channel_title", "") or "")
+            cid = default_cid
+            raw_title = getattr(config, "default_output_channel_title", "")
+            title = raw_title if isinstance(raw_title, str) else ""
         if cid == 0 or cid == uid:
             return 0, ""
         return int(cid), (title or str(cid))
 
     async def _is_rtmp_ready(uid: int) -> bool:
-        rtmp_u, rtmp_k = await _get_rtmp_config()
-        if rtmp_u and rtmp_k:
-            return True
         auto_cid, _ = await _resolve_auto_rtmp_channel(uid)
-        return auto_cid != 0
+        if auto_cid != 0:
+            return True
+        rtmp_u, rtmp_k = await _get_rtmp_config()
+        return bool(rtmp_u and rtmp_k)
 
-    async def _ensure_auto_rtmp_credentials(uid: int, match_title: str) -> tuple[str, str, str]:
-        """Devuelve `(rtmp_url, rtmp_key, destino_label)` usando manual o cuenta `/login` en `/canal`."""
+    def _explain_groupcall_error(exc: Exception) -> str:
+        err_up = str(exc).upper()
+        if any(tok in err_up for tok in ("CHAT_ADMIN_REQUIRED", "RIGHT_FORBIDDEN", "FORBIDDEN")):
+            return (
+                "La cuenta conectada en /login no tiene permiso de administrador "
+                "«Gestionar videochats / transmisiones» en el canal destino."
+            )
+        if "BOT_METHOD_INVALID" in err_up:
+            return (
+                "Telegram no permite a los tokens de bot crear transmisiones RTMP. "
+                "Conecta una cuenta de usuario administradora con /login."
+            )
+        if any(tok in err_up for tok in ("CHANNEL_PRIVATE", "PEER_ID_INVALID", "CHANNEL_INVALID")):
+            return (
+                "La cuenta de /login no tiene acceso al canal destino o aún no lo ha visitado. "
+                "Abre el canal con esa cuenta y vuelve a intentar."
+            )
+        return f"No se pudo crear el directo RTMP en Telegram: {str(exc)[:180]}"
+
+    async def _ensure_auto_rtmp_credentials(uid: int, match_title: str) -> tuple[str, str, str, int, str]:
+        """Devuelve `(rtmp_url, rtmp_key, destino_label, chat_id, username)` priorizando /canal + /login."""
+        auto_cid, ch_title = await _resolve_auto_rtmp_channel(uid)
+        if auto_cid:
+            u_client = getattr(user_session, "client", None)
+            if u_client is not None:
+                from hydrogram import raw  # type: ignore
+
+                chat_username = ""
+                if hasattr(u_client, "get_chat"):
+                    try:
+                        chat_info = await u_client.get_chat(auto_cid)
+                        raw_uname = getattr(chat_info, "username", "")
+                        if isinstance(raw_uname, str):
+                            chat_username = raw_uname.strip()
+                        raw_ctitle = getattr(chat_info, "title", "")
+                        if isinstance(raw_ctitle, str) and raw_ctitle.strip():
+                            ch_title = raw_ctitle.strip()
+                    except Exception as chat_exc:
+                        logger.warning("No se pudo refrescar chat %s con /login: %s", auto_cid, chat_exc)
+
+                try:
+                    peer = await u_client.resolve_peer(auto_cid)
+                except Exception as peer_exc:
+                    raise RuntimeError(_explain_groupcall_error(peer_exc)) from peer_exc
+
+                try:
+                    full_before = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+                    existing_call = getattr(getattr(full_before, "full_chat", None), "call", None)
+                    if existing_call is not None:
+                        logger.info("Cerrando transmisión/videochat previo en %s antes de crear uno RTMP.", auto_cid)
+                        await u_client.invoke(raw.functions.phone.DiscardGroupCall(call=existing_call))
+                        await asyncio.sleep(0.4)
+                except Exception as prev_exc:
+                    logger.warning("Aviso revisando/cerrando llamada previa en %s: %s", auto_cid, prev_exc)
+
+                try:
+                    await u_client.invoke(
+                        raw.functions.phone.CreateGroupCall(
+                            peer=peer,
+                            random_id=secrets.randbits(31) or 1,
+                            rtmp_stream=True,
+                            title=(match_title or "Fútbol en Vivo")[:128],
+                        )
+                    )
+                except Exception as create_exc:
+                    if "GROUPCALL_ALREADY_EXISTS" not in str(create_exc).upper():
+                        logger.warning("Fallo creando GroupCall RTMP en %s: %s", auto_cid, create_exc)
+                        raise RuntimeError(_explain_groupcall_error(create_exc)) from create_exc
+                    logger.warning("GROUPCALL_ALREADY_EXISTS en %s; intentando obtener URL RTMP.", auto_cid)
+
+                try:
+                    rtmp_res = await u_client.invoke(
+                        raw.functions.phone.GetGroupCallStreamRtmpUrl(peer=peer, revoke=False)
+                    )
+                except Exception as rtmp_exc:
+                    logger.warning("Fallo obteniendo URL RTMP en %s: %s", auto_cid, rtmp_exc)
+                    raise RuntimeError(_explain_groupcall_error(rtmp_exc)) from rtmp_exc
+
+                raw_url = str(getattr(rtmp_res, "url", "") or "").strip()
+                raw_key = str(getattr(rtmp_res, "key", "") or "").strip()
+                clean_u, clean_k = sanitize_rtmp_credentials(raw_url, raw_key)
+
+                full_after = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+                call_after = getattr(getattr(full_after, "full_chat", None), "call", None)
+                if call_after is None:
+                    raise RuntimeError(
+                        "Telegram no dejó activo el directo RTMP en el canal. "
+                        "Verifica permisos de «Gestionar videochats» en /login."
+                    )
+
+                auto_live_meta["chat_id"] = auto_cid
+                auto_live_meta["auto_created"] = True
+                auto_live_meta["username"] = chat_username
+                return clean_u, clean_k, ch_title, auto_cid, chat_username
+
         rtmp_u, rtmp_k = await _get_rtmp_config()
         if rtmp_u and rtmp_k:
             auto_live_meta["chat_id"] = 0
             auto_live_meta["auto_created"] = False
-            return rtmp_u, rtmp_k, "manual"
+            auto_live_meta["username"] = ""
+            return rtmp_u, rtmp_k, "manual", 0, ""
 
-        auto_cid, ch_title = await _resolve_auto_rtmp_channel(uid)
-        if not auto_cid:
-            return "", "", ""
-
-        u_client = getattr(user_session, "client", None)
-        if u_client is None:
-            return "", "", ""
-
-        from hydrogram import raw  # type: ignore
-
-        peer = await u_client.resolve_peer(auto_cid)
-        try:
-            await u_client.invoke(
-                raw.functions.phone.CreateGroupCall(
-                    peer=peer,
-                    random_id=secrets.randbits(31) or 1,
-                    rtmp_stream=True,
-                    title=(match_title or "Fútbol en Vivo")[:128],
-                )
-            )
-        except Exception as exc:
-            if "GROUPCALL_ALREADY_EXISTS" not in str(exc).upper():
-                logger.warning("Aviso al crear GroupCall RTMP en %s: %s", auto_cid, exc)
-
-        rtmp_res = await u_client.invoke(
-            raw.functions.phone.GetGroupCallStreamRtmpUrl(peer=peer, revoke=False)
-        )
-        raw_url = str(getattr(rtmp_res, "url", "") or "").strip()
-        raw_key = str(getattr(rtmp_res, "key", "") or "").strip()
-        clean_u, clean_k = sanitize_rtmp_credentials(raw_url, raw_key)
-        auto_live_meta["chat_id"] = auto_cid
-        auto_live_meta["auto_created"] = True
-        return clean_u, clean_k, ch_title
+        return "", "", "", 0, ""
 
     async def _stop_live_and_cleanup() -> bool:
         stopped = await rtmp_manager.stop()
@@ -407,6 +542,7 @@ def register_futbol_handlers(
             cid = int(auto_live_meta["chat_id"])
             auto_live_meta["auto_created"] = False
             auto_live_meta["chat_id"] = 0
+            auto_live_meta["username"] = ""
             u_client = getattr(user_session, "client", None)
             if u_client is not None:
                 try:
@@ -797,8 +933,20 @@ def register_futbol_handlers(
             )
             return
 
+        rtmp_k = ""
+        target_chat_id = 0
+        target_username = ""
         try:
-            rtmp_u, rtmp_k, dest_label = await _ensure_auto_rtmp_credentials(query.from_user.id, match_title)
+            await _safe_edit_html(
+                query.message,
+                f"📡 <b>Creando transmisión RTMP en Telegram...</b>\n"
+                f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
+                f"└ <b>Señal:</b> <code>{html.escape(selected_ch.name)}</code>\n\n"
+                "<i>Verificando arranque de FFmpeg y estado del canal (3–5 s)...</i>",
+            )
+            rtmp_u, rtmp_k, dest_label, target_chat_id, target_username = await _ensure_auto_rtmp_credentials(
+                query.from_user.id, match_title
+            )
             if not rtmp_u or not rtmp_k:
                 raise RuntimeError("No hay destino RTMP configurado ni canal conectado en /canal + /login.")
             state = await rtmp_manager.start_stream(
@@ -810,16 +958,28 @@ def register_futbol_handlers(
                 headers=live_stream.headers,
             )
         except Exception as exc:
+            await _stop_live_and_cleanup()
             await _safe_edit_html(
                 query.message,
                 f"❌ <b>Error iniciando directo RTMP</b>\n"
-                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k if 'rtmp_k' in locals() else '')[:220])}</code>",
+                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k)[:260])}</code>",
             )
             return
+
+        announced = False
+        if target_chat_id:
+            announced = await _announce_live_in_channel(
+                target_chat_id,
+                match_title,
+                selected_ch.name,
+                target_username,
+            )
 
         status_txt = _format_live_status_text(state)
         if dest_label and dest_label != "manual":
             status_txt += f"\n📡 <b>Canal Telegram:</b> <code>{html.escape(dest_label)}</code> (Auto-Live)"
+            if announced:
+                status_txt += "\n📢 <i>Aviso con enlace al directo publicado en el canal.</i>"
         await _safe_edit_html(
             query.message,
             status_txt,

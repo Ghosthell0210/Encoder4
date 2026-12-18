@@ -152,7 +152,7 @@ def build_rtmp_ffmpeg_args(
     else:
         args.extend(["-c:v", "copy", "-c:a", "copy"])
 
-    args.extend(["-f", "flv", rtmp_dest])
+    args.extend(["-flvflags", "no_duration_filesize", "-f", "flv", rtmp_dest])
     return args
 
 
@@ -235,8 +235,9 @@ class RtmpLiveManager:
         rtmp_url: str,
         stream_key: str,
         headers: dict[str, str] | None = None,
+        startup_verify_sec: float = 3.5,
     ) -> RtmpStreamState:
-        """Inicia una retransmisión HLS -> Telegram RTMP (deteniendo primero cualquier directo previo)."""
+        """Inicia una retransmisión HLS -> Telegram RTMP y verifica que FFmpeg siga activo."""
         await self.stop()
         async with self._lock:
             ffmpeg_bin, _ = await asyncio.to_thread(ensure_ffmpeg, self.bin_dir)
@@ -256,7 +257,7 @@ class RtmpLiveManager:
                 stream_key_masked=mask_stream_key(valid_key),
                 started_at=time.monotonic(),
                 mode="transcode",
-                active=True,
+                active=False,
             )
             self._state = state
 
@@ -276,10 +277,47 @@ class RtmpLiveManager:
                     stderr=asyncio.subprocess.PIPE,
                 )
 
-            self._proc = await _spawn(transcode=True)
-            state.pid = int(self._proc.pid or 0)
+            proc = await _spawn(transcode=True)
+            self._proc = proc
+            state.pid = int(proc.pid or 0)
+
+            verify_sec = max(0.0, float(startup_verify_sec))
+            if verify_sec > 0:
+                deadline = time.monotonic() + verify_sec
+                while time.monotonic() < deadline:
+                    if self._stop_requested:
+                        await self._terminate_proc()
+                        state.active = False
+                        state.pid = 0
+                        raise RuntimeError("Transmisión RTMP cancelada antes de confirmar.")
+                    if proc.returncode is not None:
+                        break
+                    await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+
+            if proc.returncode is not None:
+                stderr_data = b""
+                if proc.stderr is not None:
+                    try:
+                        stderr_data = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                    except Exception as read_exc:
+                        logger.warning("No se pudo leer stderr de FFmpeg RTMP: %s", read_exc)
+                err_txt = stderr_data.decode("utf-8", errors="ignore").strip()
+                masked_err = mask_url_credentials(err_txt, valid_key)
+                tail_err = (
+                    masked_err.splitlines()[-1][:180]
+                    if masked_err
+                    else f"FFmpeg salió con código {proc.returncode}"
+                )
+                state.active = False
+                state.pid = 0
+                state.last_error = tail_err
+                self._proc = None
+                logger.warning("Arranque RTMP falló durante verificación (%ss): %s", verify_sec, tail_err)
+                raise RuntimeError(f"FFmpeg no logró conectar al directo RTMP: {tail_err}")
+
+            state.active = True
             logger.info(
-                "Transmisión RTMP (H.264/AAC) iniciada | id=%s | canal=%s | pid=%s | key=%s",
+                "Transmisión RTMP (H.264/AAC) verificada e iniciada | id=%s | canal=%s | pid=%s | key=%s",
                 state.stream_id,
                 state.channel_name,
                 state.pid,

@@ -702,6 +702,19 @@ async def search_mega_mkv(query: str, limit: int = 0) -> list[MegaMkvSearchResul
     q_norm = _norm_text(clean_q)
     q_toks = [t for t in q_norm.split() if len(t) >= 2]
 
+    filtered_results: list[MegaMkvSearchResult] = []
+    for item in results:
+        t_norm = _norm_text(item.title)
+        slug_norm = _norm_text(item.slug)
+        if not q_toks:
+            filtered_results.append(item)
+            continue
+        match_full = (q_norm in t_norm) or (q_norm in slug_norm)
+        match_toks = sum(1 for tok in q_toks if tok in t_norm or tok in slug_norm)
+        if match_full or match_toks > 0:
+            filtered_results.append(item)
+    results = filtered_results
+
     def _sort_key(item: MegaMkvSearchResult) -> tuple[int, int]:
         t_norm = _norm_text(item.title)
         rel = 40 if q_norm in t_norm else 0

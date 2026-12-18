@@ -464,6 +464,29 @@ class TestRegression(unittest.TestCase):
             self.assertEqual((app_dir / "bot.py").read_text(encoding="utf-8"), "# nuevo")
             self.assertEqual((app_dir / ".env").read_text(encoding="utf-8"), "TOKEN=real_secret")
 
+    def test_git_updater_prunes_deleted_py_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            (src / "core").mkdir(parents=True)
+            (src / "handlers").mkdir(parents=True)
+            (src / "core" / "ffmpeg_bootstrap.py").write_text("# sin libtorrent\n", encoding="utf-8")
+
+            app_dir = root / "running"
+            (app_dir / "core").mkdir(parents=True)
+            (app_dir / "handlers").mkdir(parents=True)
+            (app_dir / "core" / "ffmpeg_bootstrap.py").write_text("# viejo\n", encoding="utf-8")
+            stale_tor = app_dir / "core" / "torrent_downloader.py"
+            stale_tor.write_text("from core.ffmpeg_bootstrap import ensure_libtorrent\n", encoding="utf-8")
+            keep_note = app_dir / "core" / "local_note.txt"
+            keep_note.write_text("keep", encoding="utf-8")
+
+            count, changed = git_updater._sync_source_tree_with_files(src, app_dir)
+            self.assertGreaterEqual(count, 2)
+            self.assertFalse(stale_tor.exists())
+            self.assertTrue(keep_note.exists())
+            self.assertIn("core/torrent_downloader.py", changed)
+
     def test_web_sniffer_ignores_year_2026_movie_links_and_youtube_trailers(self) -> None:
         movie_url = "https://compucalitv.tv/peliculas/el-corazon-de-la-bestia-2026"
         candidates = [

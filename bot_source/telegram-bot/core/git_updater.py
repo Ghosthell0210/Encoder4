@@ -101,6 +101,9 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+_SYNC_PRUNE_SUBDIRS = ("core", "handlers", "sites")
+
+
 def _sync_source_tree_with_files(src_root: Path, app_dir: Path) -> tuple[int, list[str]]:
     """Sincroniza código fuente desde src_root hacia app_dir preservando .env y devuelve (conteo, rutas)."""
     src_resolved = src_root.resolve()
@@ -124,6 +127,28 @@ def _sync_source_tree_with_files(src_root: Path, app_dir: Path) -> tuple[int, li
                 shutil.copy2(src_file, dst_file)
                 updated_files += 1
                 changed_paths.append((rel_dir / fn).as_posix().lstrip("./"))
+
+        # Eliminar módulos .py obsoletos que ya no existen en el repo (ej. core/torrent_downloader.py)
+        for sub in _SYNC_PRUNE_SUBDIRS:
+            src_sub = src_resolved / sub
+            dst_sub = app_resolved / sub
+            if not src_sub.is_dir() or not dst_sub.is_dir():
+                continue
+            for root, dirs, files in os.walk(dst_sub):
+                dirs[:] = [d for d in dirs if d not in _SYNC_SKIP_DIRS]
+                rel_dir = Path(root).relative_to(app_resolved)
+                for fn in files:
+                    if not fn.endswith(".py"):
+                        continue
+                    rel_path = rel_dir / fn
+                    if not (src_resolved / rel_path).is_file():
+                        stale_file = app_resolved / rel_path
+                        try:
+                            stale_file.unlink()
+                            updated_files += 1
+                            changed_paths.append(rel_path.as_posix().lstrip("./"))
+                        except OSError as exc:
+                            logger.warning("No se pudo eliminar módulo obsoleto %s: %s", stale_file, exc)
 
     # También sincronizar los lanzadores raíz (bot.py, login_account.py, requirements.txt) si src_root tiene un padre con ellos
     parent_src = src_resolved.parent

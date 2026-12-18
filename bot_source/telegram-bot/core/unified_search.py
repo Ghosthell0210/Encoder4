@@ -12,6 +12,7 @@ from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.cuevana3w import CuevanaSearchResult, search_cuevana3w
 from core.donghua_search import DonghuaSearchResult, search_donghuas
+from core.imdb_meta import significant_query_tokens
 from core.mega_mkv import MegaMkvSearchResult, search_mega_mkv
 from core.olympus_manga import search_olympus
 from core.submanhwa import SubmanhwaSearchResult, search_submanhwa
@@ -92,13 +93,13 @@ def _relevance_score(query: str, title: str, source_site: str) -> int:
         return 0
     score = 0
     if q in t:
-        score += 40
-    tokens = [tok for tok in q.split() if len(tok) >= 2]
+        score += 60
+    tokens = significant_query_tokens(query)
     if tokens:
         hits = sum(1 for tok in tokens if tok in t)
-        score += hits * 12
+        score += hits * 15
         if hits == len(tokens):
-            score += 20
+            score += 40
     if source_site == "compucalitv":
         score += 1
     elif source_site == "mega_mkv" and ("latino" in t or "dual" in t):

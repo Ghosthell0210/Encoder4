@@ -30,6 +30,7 @@ from core.compucalitv import (
 )
 from core.ffmpeg_bootstrap import has_curl_cffi
 from core.host_extractors import identify_file_host, sort_urls_by_host_health
+from core.imdb_meta import significant_query_tokens
 from core.series_extractor import SeasonInfo, SeriesCatalog, SeriesEpisode
 from core.web_sniffer import _validate_external_url
 
@@ -619,10 +620,20 @@ async def _search_html_fallback(query: str, limit: int = 0) -> list[MegaMkvSearc
         html_txt = await _fetch_text(search_url, referer=f"{MEGA_MKV_BASE}/")
         if not html_txt:
             break
+        # Recortar zonas globales (header, nav, sidebar, footer) para no mezclar estrenos o menús
+        scoped_html = re.sub(
+            r"<(?:header|nav|aside|footer)\b[^>]*>.*?</(?:header|nav|aside|footer)>",
+            " ",
+            html_txt,
+            flags=re.IGNORECASE | re.S,
+        )
+        m_main = re.search(r"<main\b[^>]*>(.*?)</main>", scoped_html, flags=re.IGNORECASE | re.S)
+        if m_main:
+            scoped_html = m_main.group(1)
         added = 0
         for m in re.finditer(
             r'<a[^>]*href=["\'](https://(?:www\.)?mega-mkv\.com/([a-z0-9-]+-[a-z0-9-]+)/?)["\'][^>]*>(.*?)</a>',
-            html_txt,
+            scoped_html,
             re.IGNORECASE | re.S,
         ):
             link, slug, inner = m.group(1), m.group(2), m.group(3)
@@ -700,28 +711,35 @@ async def search_mega_mkv(query: str, limit: int = 0) -> list[MegaMkvSearchResul
         results = await _search_html_fallback(clean_q, limit=max_results)
 
     q_norm = _norm_text(clean_q)
-    q_toks = [t for t in q_norm.split() if len(t) >= 2]
+    q_toks = significant_query_tokens(clean_q)
 
-    filtered_results: list[MegaMkvSearchResult] = []
+    exact_or_all: list[MegaMkvSearchResult] = []
+    partial_matches: list[MegaMkvSearchResult] = []
+    min_partial = 1 if len(q_toks) <= 2 else max(2, (len(q_toks) + 1) // 2)
     for item in results:
         t_norm = _norm_text(item.title)
-        slug_norm = _norm_text(item.slug)
+        slug_norm = _norm_text(item.slug.replace("-", " "))
+        haystack = f"{t_norm} {slug_norm}"
         if not q_toks:
-            filtered_results.append(item)
+            exact_or_all.append(item)
             continue
         match_full = (q_norm in t_norm) or (q_norm in slug_norm)
-        match_toks = sum(1 for tok in q_toks if tok in t_norm or tok in slug_norm)
-        if match_full or match_toks > 0:
-            filtered_results.append(item)
-    results = filtered_results
+        match_toks = sum(1 for tok in q_toks if tok in haystack)
+        if match_full or match_toks == len(q_toks):
+            exact_or_all.append(item)
+        elif match_toks >= min_partial:
+            partial_matches.append(item)
+    results = exact_or_all if exact_or_all else partial_matches
 
-    def _sort_key(item: MegaMkvSearchResult) -> tuple[int, int]:
+    def _sort_key(item: MegaMkvSearchResult) -> tuple[int, int, int]:
         t_norm = _norm_text(item.title)
-        rel = 40 if q_norm in t_norm else 0
-        if q_toks:
-            hits = sum(1 for tok in q_toks if tok in t_norm)
-            rel += hits * 12 + (20 if hits == len(q_toks) else 0)
-        return (rel + item.language_score, item.language_score)
+        slug_norm = _norm_text(item.slug.replace("-", " "))
+        haystack = f"{t_norm} {slug_norm}"
+        full_hit = 1 if (q_norm in t_norm or q_norm in slug_norm) else 0
+        hits = sum(1 for tok in q_toks if tok in haystack) if q_toks else 0
+        all_hit = 1 if (q_toks and hits == len(q_toks)) else 0
+        rel = (60 if full_hit else 0) + (40 if all_hit else 0) + hits * 15
+        return (all_hit, rel + item.language_score, item.language_score)
 
     results.sort(key=_sort_key, reverse=True)
     if results:

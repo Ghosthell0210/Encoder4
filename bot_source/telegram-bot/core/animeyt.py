@@ -584,6 +584,29 @@ async def search_animeyt(query: str, limit: int = 0) -> list[AnimeYTSearchResult
             unique.append(r)
 
     if unique:
+        from core.imdb_meta import _norm_text as _imdb_norm, significant_query_tokens
+
+        q_norm = _imdb_norm(clean_q)
+        q_toks = significant_query_tokens(clean_q)
+        if q_toks:
+            exact_or_all: list[tuple[int, AnimeYTSearchResult]] = []
+            partials: list[tuple[int, AnimeYTSearchResult]] = []
+            min_partial = 1 if len(q_toks) <= 2 else max(2, (len(q_toks) + 1) // 2)
+            for it in unique:
+                hay = f"{_imdb_norm(it.title)} {_imdb_norm(it.url)}"
+                full_hit = q_norm in hay
+                hits = sum(1 for tok in q_toks if tok in hay)
+                score = (60 if full_hit else 0) + (40 if hits == len(q_toks) else 0) + hits * 15
+                if full_hit or hits == len(q_toks):
+                    exact_or_all.append((score, it))
+                elif hits >= min_partial:
+                    partials.append((score, it))
+            chosen = exact_or_all if exact_or_all else partials
+            if chosen:
+                chosen.sort(key=lambda pair: pair[0], reverse=True)
+                unique = [it for _, it in chosen]
+
+    if unique:
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
         _SEARCH_CACHE[cache_key] = (time.monotonic(), unique)

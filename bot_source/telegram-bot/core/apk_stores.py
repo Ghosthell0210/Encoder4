@@ -15,7 +15,7 @@ import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urljoin, urlparse
 
 import aiohttp
 
@@ -231,11 +231,132 @@ def _is_probable_banner_or_screenshot_url(url: str) -> bool:
     )
 
 
+def _is_generic_ui_icon_url(url: str) -> bool:
+    low = (url or "").lower().split("?", 1)[0]
+    if not low:
+        return True
+    if low.endswith(".svg"):
+        return True
+    return any(
+        tok in low
+        for tok in (
+            "favicon",
+            "apple-touch-icon",
+            "default-icon",
+            "default_icon",
+            "placeholder",
+            "avatar",
+            "no-icon",
+            "no_icon",
+            "/chrome.",
+            "/chrome-",
+            "chrome_icon",
+            "chrome-icon",
+            "google-chrome-icon",
+            "browser-icon",
+            "browser_icon",
+            "/logo",
+            "site-logo",
+            "utd-logo",
+            "uptodown-logo",
+            "apkpure-logo",
+            "/assets/images/",
+            "/static/images/",
+            "/ui/",
+            "/badges/",
+            "/badge/",
+        )
+    )
+
+
 def _is_probable_app_icon_url(url: str) -> bool:
     low = (url or "").lower()
-    if not low or _is_probable_banner_or_screenshot_url(low):
+    if not low or _is_probable_banner_or_screenshot_url(low) or _is_generic_ui_icon_url(low):
         return False
     return "/icon/" in low or "/icons/" in low or "app-icon" in low or "icon." in low
+
+
+_APP_ICON_FALLBACK_CACHE: dict[str, tuple[float, str]] = {}
+_APP_ICON_FALLBACK_TTL_SEC = 3600.0
+
+
+async def resolve_official_app_icon(package_id: str = "", title: str = "") -> str:
+    """Obtiene el icono oficial de una app desde Google Play Store o App Store/iTunes sin API key."""
+    pkg = (package_id or "").strip()
+    clean_t = _clean_text(title)
+    cache_key = f"{pkg.lower()}|{clean_t.lower()}"
+    now = time.monotonic()
+    cached = _APP_ICON_FALLBACK_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _APP_ICON_FALLBACK_TTL_SEC:
+        return cached[1]
+
+    icon_out = ""
+    # 1) Google Play Store (por package_id exacto -> og:image oficial 512px)
+    if pkg and re.match(r"^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$", pkg):
+        play_url = f"https://play.google.com/store/apps/details?id={quote(pkg)}&hl=es&gl=US"
+        try:
+            play_html = await _fetch_store_html(play_url, referer="https://play.google.com/")
+            if play_html:
+                m_og = re.search(
+                    r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+                    play_html,
+                    re.IGNORECASE,
+                )
+                if not m_og:
+                    m_og = re.search(
+                        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+                        play_html,
+                        re.IGNORECASE,
+                    )
+                if m_og:
+                    cand = _clean_url(m_og.group(1), "https://play.google.com")
+                    if cand and not _is_generic_ui_icon_url(cand) and "play-lh.googleusercontent.com" in cand.lower():
+                        icon_out = cand
+        except Exception as exc:
+            logger.warning("Respaldo icono Google Play falló (%s): %s", pkg, exc)
+
+    # 2) Apple App Store / iTunes Search API (sin API key -> artworkUrl512)
+    if not icon_out and len(clean_t) >= 2:
+        itunes_url = f"https://itunes.apple.com/search?term={quote_plus(clean_t)}&entity=software&limit=3"
+        try:
+            raw_json = await _fetch_store_html(itunes_url, referer="https://apps.apple.com/")
+            if raw_json:
+                payload = json.loads(raw_json)
+                results = payload.get("results") if isinstance(payload, dict) else None
+                if isinstance(results, list):
+                    t_low = clean_t.lower()
+                    best_url = ""
+                    best_score = -1
+                    for entry in results:
+                        if not isinstance(entry, dict):
+                            continue
+                        track_name = _clean_text(str(entry.get("trackName") or "")).lower()
+                        art = str(entry.get("artworkUrl512") or entry.get("artworkUrl100") or "").strip()
+                        if not art.startswith(("http://", "https://")) or _is_generic_ui_icon_url(art):
+                            continue
+                        sc = 0
+                        if track_name == t_low:
+                            sc += 100
+                        elif t_low in track_name or track_name in t_low:
+                            sc += 55
+                        q_toks = [w for w in re.split(r"[\W_]+", t_low) if len(w) >= 2]
+                        if q_toks:
+                            hits = sum(1 for w in q_toks if w in track_name)
+                            if hits == 0 and sc == 0:
+                                continue
+                            sc += hits * 15
+                        if sc > best_score:
+                            best_score = sc
+                            best_url = art
+                    if best_url and best_score >= 30:
+                        icon_out = best_url
+        except Exception as exc:
+            logger.warning("Respaldo icono iTunes falló (%s): %s", clean_t[:40], exc)
+
+    if len(_APP_ICON_FALLBACK_CACHE) >= _MAX_CACHE_ENTRIES:
+        _APP_ICON_FALLBACK_CACHE.pop(next(iter(_APP_ICON_FALLBACK_CACHE)), None)
+    _APP_ICON_FALLBACK_CACHE[cache_key] = (now, icon_out)
+    return icon_out
 
 
 def clean_apk_version(version: str, title: str = "") -> str:
@@ -582,6 +703,7 @@ class _UptodownAppParser(HTMLParser):
         self.rating = ""
         self.icon_url = ""
         self._og_icon_url = ""
+        self._icon_locked = False
         self.overview = ""
         self.latest_download_page = ""
         self.app_code = ""
@@ -618,7 +740,9 @@ class _UptodownAppParser(HTMLParser):
             prop = (amap.get("property") or amap.get("name") or "").lower()
             content = (amap.get("content") or "").strip()
             if prop in {"og:image", "twitter:image"} and content and not self._og_icon_url:
-                self._og_icon_url = _clean_url(content, self.base_url)
+                cand_og = _clean_url(content, self.base_url)
+                if cand_og and not _is_generic_ui_icon_url(cand_og):
+                    self._og_icon_url = cand_og
             elif prop == "description" and content and not self.overview:
                 self.overview = _clean_text(content)
 
@@ -637,16 +761,26 @@ class _UptodownAppParser(HTMLParser):
         elif tag == "img":
             src = amap.get("data-original") or amap.get("data-src") or amap.get("src") or ""
             cleaned_src = _clean_url(src, self.base_url) if src and not src.startswith("data:") else ""
-            if cleaned_src and not _is_probable_banner_or_screenshot_url(cleaned_src):
-                is_icon_attr = (
+            if (
+                cleaned_src
+                and not _is_probable_banner_or_screenshot_url(cleaned_src)
+                and not _is_generic_ui_icon_url(cleaned_src)
+            ):
+                is_exact_detail_icon = (
                     eid == "detail-app-icon"
+                    or (amap.get("itemprop") == "image" and "/icon/" in cleaned_src.lower())
+                )
+                is_icon_attr = (
+                    is_exact_detail_icon
                     or "app-icon" in cls_tokens
                     or "icon" in cls_tokens
                     or "icon" in eid
                     or _is_probable_app_icon_url(cleaned_src)
-                    or (amap.get("itemprop") == "image" and "/icon/" in cleaned_src.lower())
                 )
-                if is_icon_attr and (not self.icon_url or _is_probable_app_icon_url(cleaned_src)):
+                if is_exact_detail_icon:
+                    self.icon_url = cleaned_src
+                    self._icon_locked = True
+                elif is_icon_attr and not self._icon_locked and not self.icon_url:
                     self.icon_url = cleaned_src
         elif tag == "div" and ("text-description" in cls_tokens or eid == "detail-description"):
             self._in_desc = True
@@ -1040,6 +1174,10 @@ async def fetch_uptodown_details(url: str) -> ApkAppDetails | None:
             parser.size_text = versions[0].size_text
 
     chosen_icon = parser.icon_url or parser._og_icon_url
+    if not chosen_icon or _is_generic_ui_icon_url(chosen_icon):
+        fb_icon = await resolve_official_app_icon(package_id=parser.package_id, title=cleaned_title)
+        if fb_icon:
+            chosen_icon = fb_icon
     details = ApkAppDetails(
         store="uptodown",
         title=cleaned_title,
@@ -1266,6 +1404,7 @@ class _APKPureAppParser(HTMLParser):
         self.rating = ""
         self.icon_url = ""
         self._og_icon_url = ""
+        self._icon_locked = False
         self.overview = ""
         self.latest_download_page = ""
         self.versions: list[ApkVersionOption] = []
@@ -1302,7 +1441,9 @@ class _APKPureAppParser(HTMLParser):
             prop = (amap.get("property") or amap.get("name") or "").lower()
             content = (amap.get("content") or "").strip()
             if prop in {"og:image", "twitter:image"} and content and not self._og_icon_url:
-                self._og_icon_url = _clean_url(content, self.base_url)
+                cand_og = _clean_url(content, self.base_url)
+                if cand_og and not _is_generic_ui_icon_url(cand_og):
+                    self._og_icon_url = cand_og
             elif prop == "description" and content and not self.overview:
                 self.overview = _clean_text(content)
 
@@ -1315,8 +1456,16 @@ class _APKPureAppParser(HTMLParser):
         if tag == "img":
             src = amap.get("data-original") or amap.get("data-src") or amap.get("src") or ""
             cleaned_src = _clean_url(src, self.base_url) if src and not src.startswith("data:") else ""
-            if cleaned_src and not _is_probable_banner_or_screenshot_url(cleaned_src):
-                if (self._in_icon_box or "icon" in cls_tokens or _is_probable_app_icon_url(cleaned_src)) and not self.icon_url:
+            if (
+                cleaned_src
+                and not _is_probable_banner_or_screenshot_url(cleaned_src)
+                and not _is_generic_ui_icon_url(cleaned_src)
+            ):
+                if self._in_icon_box:
+                    if not self._icon_locked:
+                        self.icon_url = cleaned_src
+                        self._icon_locked = True
+                elif ("app-icon" in cls_tokens or "icon" in cls_tokens or _is_probable_app_icon_url(cleaned_src)) and not self.icon_url:
                     self.icon_url = cleaned_src
 
         if tag == "h1" and not self.title:
@@ -1624,6 +1773,12 @@ async def fetch_apkpure_details(url: str) -> ApkAppDetails | None:
         if not parser.size_text:
             parser.size_text = parser.versions[0].size_text
 
+    chosen_icon = parser.icon_url or parser._og_icon_url
+    if not chosen_icon or _is_generic_ui_icon_url(chosen_icon):
+        fb_icon = await resolve_official_app_icon(package_id=pkg_id, title=cleaned_title)
+        if fb_icon:
+            chosen_icon = fb_icon
+
     latest_dl = parser.latest_download_page or f"{val_u}/download"
     details = ApkAppDetails(
         store="apkpure",
@@ -1637,7 +1792,7 @@ async def fetch_apkpure_details(url: str) -> ApkAppDetails | None:
         package_type=parser.package_type,
         android_req=parser.android_req,
         rating=parser.rating,
-        icon_url=parser.icon_url or parser._og_icon_url,
+        icon_url=chosen_icon,
         overview=parser.overview,
         latest_download_page=latest_dl,
         versions=parser.versions[:24],

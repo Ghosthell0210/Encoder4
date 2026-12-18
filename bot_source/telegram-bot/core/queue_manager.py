@@ -11,9 +11,11 @@ import random
 import secrets
 import shutil
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from hydrogram import Client
 from hydrogram.enums import ParseMode
@@ -41,6 +43,7 @@ from core.ffmpeg_engine import (
     JobCancelledError,
     compress_video,
 )
+from core.imdb_meta import fetch_imdb_metadata
 from core.job_log_capture import start_job_capture, stop_job_capture
 from core.media_probe import MediaInfo, probe_media
 from core.media_tools import (
@@ -259,13 +262,105 @@ POSTER_CARD_VF = (
 )
 
 
+_POSTER_AIO_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+
+
+def _get_poster_aio_session(aiohttp_mod: Any) -> Any | None:
+    """Reutiliza una sesión aiohttp compartida por event loop (segura ante mocks de tests)."""
+    try:
+        sess_cls = getattr(aiohttp_mod, "ClientSession", None)
+        if sess_cls is None or getattr(sess_cls, "__module__", "") != "aiohttp.client":
+            return None
+        loop = asyncio.get_running_loop()
+        sess = _POSTER_AIO_SESSIONS.get(loop)
+        if sess is not None and not getattr(sess, "closed", False):
+            return sess
+        timeout = aiohttp_mod.ClientTimeout(total=20, sock_read=10)
+        sess = sess_cls(timeout=timeout)
+        _POSTER_AIO_SESSIONS[loop] = sess
+        return sess
+    except Exception as exc:
+        logger.debug("No se pudo inicializar sesión HTTP compartida de carátulas: %s", exc)
+        return None
+
+
+def _is_audiovisual_imdb_candidate(job: CompressionJob, output_path: Path | None = None) -> bool:
+    """Devuelve True solo para películas, series y animes (excluye APKs, libros, mangas y archivos no-video)."""
+    meta = job.media_meta if isinstance(job.media_meta, dict) else {}
+    cat = str(meta.get("category") or "").strip().lower()
+    if cat in {"apk", "book", "manga", "pcgame"}:
+        return False
+    if meta.get("apk_package") or meta.get("apk_version") or str(meta.get("apk_format") or "").upper() in {"APK", "XAPK", "APKM", "APKS"}:
+        return False
+    src_site = str(meta.get("source_site") or "").strip().lower()
+    if src_site in {"uptodown", "apkpure", "submanhwa", "olympus", "gamezfull", "dodi"}:
+        return False
+    if output_path is not None:
+        if output_path.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}:
+            return False
+    elif is_non_video_file(job.filename, ""):
+        return False
+    return bool(str(meta.get("title") or job.filename or "").strip())
+
+
+async def _enrich_job_with_imdb(job: CompressionJob, output_path: Path | None = None) -> None:
+    """Obtiene ficha completa (portada, título, año, rating y sinopsis) desde IMDb con respaldo al sitio origen."""
+    if not _is_audiovisual_imdb_candidate(job, output_path):
+        return
+    meta = job.media_meta if isinstance(job.media_meta, dict) else {}
+    if meta.get("_imdb_enriched"):
+        return
+    job.media_meta = meta
+    raw_title = str(meta.get("series_title") or meta.get("title") or Path(job.filename).stem or "").strip()
+    raw_year = str(meta.get("year") or "").strip()
+    ptype = str(meta.get("post_type") or "").strip().lower()
+    is_series = bool(
+        meta.get("season")
+        or meta.get("episode")
+        or ptype in {"tvshows", "animes", "episodes", "series", "tv", "donghua"}
+    )
+    try:
+        import aiohttp
+
+        shared_sess = _get_poster_aio_session(aiohttp)
+        imdb_res = await fetch_imdb_metadata(
+            raw_title,
+            year=raw_year,
+            is_series=is_series,
+            session=shared_sess,
+        )
+    except Exception as exc:
+        logger.warning("Enriquecimiento IMDb falló para %s: %s", raw_title[:60], exc)
+        return
+    meta["_imdb_enriched"] = True
+    if imdb_res is None:
+        return
+
+    if imdb_res.poster_url:
+        if job.poster_url and job.poster_url != imdb_res.poster_url and not meta.get("_fallback_poster_url"):
+            meta["_fallback_poster_url"] = job.poster_url
+        job.poster_url = imdb_res.poster_url
+    if imdb_res.overview:
+        meta["overview"] = imdb_res.overview
+    if imdb_res.rating:
+        meta["rating"] = imdb_res.rating
+    if imdb_res.year and not meta.get("year"):
+        meta["year"] = imdb_res.year
+    if imdb_res.title and not meta.get("title"):
+        meta["title"] = imdb_res.title
+    elif imdb_res.title and not meta.get("season") and not meta.get("episode"):
+        meta["title"] = imdb_res.title
+    meta["imdb_id"] = imdb_res.imdb_id
+
+
 async def _download_poster_thumb(
     poster_url: str,
     dest_path: Path,
     *,
     for_photo_card: bool = False,
+    referer: str = "",
 ) -> Path | None:
-    """Descarga una carátula completa hasta EOF y la normaliza sin errores de decodificación."""
+    """Descarga una carátula completa hasta EOF (con sesión HTTP compartida) y la normaliza."""
     clean_u = (poster_url or "").strip()
     if not clean_u.startswith(("http://", "https://")):
         return None
@@ -274,18 +369,28 @@ async def _download_poster_thumb(
         import aiohttp
 
         safe_u = _validate_external_url(clean_u)
+        parsed = urlparse(safe_u)
+        eff_ref = referer or f"{parsed.scheme}://{parsed.netloc}/"
+        req_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Referer": eff_ref,
+        }
         max_img_bytes = 8 * 1024 * 1024
-        timeout = aiohttp.ClientTimeout(total=20, sock_read=10)
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.get(
+        shared_sess = _get_poster_aio_session(aiohttp)
+
+        async def _read_from(sess_obj: Any) -> bytes | None:
+            async with sess_obj.get(
                 safe_u,
-                headers={"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"},
+                headers=req_headers,
                 allow_redirects=True,
             ) as resp:
                 if resp.status >= 400:
+                    logger.warning("Descarga de carátula devolvió HTTP %s (%s)", resp.status, clean_u[:80])
                     return None
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype and not ctype.startswith("image/"):
+                    logger.warning("Carátula con Content-Type inesperado '%s' (%s)", ctype, clean_u[:80])
                     return None
                 clen_raw = resp.headers.get("Content-Length") or ""
                 expected_len = int(clen_raw) if clen_raw.isdigit() else 0
@@ -301,10 +406,20 @@ async def _download_poster_thumb(
                     if total_read > max_img_bytes:
                         return None
                     chunks.append(chunk)
-                data = b"".join(chunks)
-                if len(data) < 256 or (expected_len > 0 and len(data) < expected_len):
+                blob = b"".join(chunks)
+                if len(blob) < 256 or (expected_len > 0 and len(blob) < expected_len):
                     return None
-                raw_path.write_bytes(data)
+                return blob
+
+        if shared_sess is not None:
+            data = await _read_from(shared_sess)
+        else:
+            timeout = aiohttp.ClientTimeout(total=20, sock_read=10)
+            async with aiohttp.ClientSession(timeout=timeout) as tmp_sess:
+                data = await _read_from(tmp_sess)
+        if not data:
+            return None
+        raw_path.write_bytes(data)
 
         vf_filter = POSTER_CARD_VF if for_photo_card else POSTER_THUMB_VF
         q_val = "3" if for_photo_card else "4"
@@ -1191,6 +1306,60 @@ class QueueManager:
             return f"{job.options.resolution}p"
         return "Máxima"
 
+    async def _send_channel_photo_card(
+        self,
+        *,
+        dest_chat_id: int,
+        photo_path: Path,
+        caption: str,
+        reply_markup: Any = None,
+    ) -> bool:
+        """Envía la foto de ficha usando el bot primero (soporta botones y admin); registra cualquier fallo."""
+        if not photo_path or not photo_path.is_file():
+            return False
+        cap_md = (caption or "")[:1020]
+        cap_plain = strip_markdown(cap_md)[:1000]
+        send_candidates: list[tuple[str, Any, Any]] = [("bot", self.client, reply_markup)]
+        if self.user_session.is_connected and self.user_session.client is not None:
+            # Las cuentas de usuario de Telegram no admiten InlineKeyboardMarkup
+            send_candidates.append(("user_session", self.user_session.client, None))
+
+        for label, cli, kb in send_candidates:
+            if cli is None or not hasattr(cli, "send_photo"):
+                continue
+            kw: dict[str, Any] = {"chat_id": dest_chat_id, "photo": str(photo_path), "caption": cap_md}
+            if kb is not None:
+                kw["reply_markup"] = kb
+            try:
+                await cli.send_photo(**kw)
+                return True
+            except BadRequest as br:
+                err_up = str(br).upper()
+                if any(k in err_up for k in ("ENTITY", "PARSE", "TOO_LONG")):
+                    try:
+                        kw_plain: dict[str, Any] = {
+                            "chat_id": dest_chat_id,
+                            "photo": str(photo_path),
+                            "caption": cap_plain,
+                            "parse_mode": ParseMode.DISABLED,
+                        }
+                        if kb is not None:
+                            kw_plain["reply_markup"] = kb
+                        await cli.send_photo(**kw_plain)
+                        return True
+                    except Exception as plain_exc:
+                        logger.warning(
+                            "send_photo (texto plano, %s) falló en destino %s: %s",
+                            label,
+                            dest_chat_id,
+                            plain_exc,
+                        )
+                        continue
+                logger.warning("send_photo (%s) devolvió BadRequest en destino %s: %s", label, dest_chat_id, br)
+            except Exception as exc:
+                logger.warning("send_photo (%s) falló en destino %s: %s", label, dest_chat_id, exc)
+        return False
+
     async def _deliver_raw_stream_parts(
         self,
         job: CompressionJob,
@@ -1247,14 +1416,29 @@ class QueueManager:
             )
 
         poster_card_path = getattr(job, "_poster_card_path", None)
-        if poster_card_path is None and job.poster_url and files_to_send:
-            with contextlib.suppress(Exception):
-                poster_card_path = await _download_poster_thumb(
-                    job.poster_url,
-                    files_to_send[0].parent / "poster_card.jpg",
-                    for_photo_card=True,
-                )
-                job._poster_card_path = poster_card_path
+        if poster_card_path is None and files_to_send:
+            meta_obj = job.media_meta if isinstance(job.media_meta, dict) else {}
+            poster_candidates: list[str] = []
+            if job.poster_url:
+                poster_candidates.append(job.poster_url)
+            fb_poster = str(meta_obj.get("_fallback_poster_url") or "").strip()
+            if fb_poster and fb_poster not in poster_candidates:
+                poster_candidates.append(fb_poster)
+            for cand_u in poster_candidates:
+                try:
+                    dl_card = await _download_poster_thumb(
+                        cand_u,
+                        files_to_send[0].parent / "poster_card.jpg",
+                        for_photo_card=True,
+                    )
+                    if dl_card is not None and dl_card.is_file():
+                        poster_card_path = dl_card
+                        job._poster_card_path = dl_card
+                        break
+                except Exception as card_exc:
+                    logger.warning("Fallo descargando carátula para ficha (%s): %s", cand_u[:80], card_exc)
+
+        photo_card_sent = False
         for idx, part_path in enumerate(files_to_send, start=1):
             if job.cancel_event.is_set():
                 raise JobCancelledError("Entrega cancelada por el usuario.")
@@ -1263,19 +1447,14 @@ class QueueManager:
             part_size = part_path.stat().st_size
 
             if idx == 1 and poster_card_path is not None and poster_card_path.is_file():
-                send_client_photo = (
-                    self.user_session.client
-                    if (self.user_session.is_connected and self.user_session.client)
-                    else self.client
+                photo_card_sent = await self._send_channel_photo_card(
+                    dest_chat_id=dest_chat_id,
+                    photo_path=poster_card_path,
+                    caption=caption[:1020],
+                    reply_markup=None,
                 )
-                with contextlib.suppress(Exception):
-                    await send_client_photo.send_photo(
-                        chat_id=dest_chat_id,
-                        photo=str(poster_card_path),
-                        caption=caption[:1020],
-                    )
 
-            if idx == 1 and poster_card_path is not None and poster_card_path.is_file():
+            if idx == 1 and photo_card_sent:
                 part_caption = f"📦 **Archivo:** `{safe_code_words(part_path.name, 110)}`"
                 if total_parts_cnt > 1:
                     part_caption += f"\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
@@ -2407,8 +2586,9 @@ class QueueManager:
                         output_path, job_dir / "parts", info.duration, max_part_bytes=max_tg - 10 * 1024 * 1024
                     )
 
-                # 6) ENTREGA FINAL
+                # 6) ENTREGA FINAL (ficha completa desde IMDb para películas/series/animes)
                 elapsed = time.monotonic() - t_start
+                await _enrich_job_with_imdb(job, output_path)
                 caption = _build_delivery_caption(
                     job,
                     action_label=action_label,
@@ -2465,28 +2645,27 @@ class QueueManager:
                     )
                     if dest_chat_id != job.chat_id:
                         photo_sent = False
-                        if job.poster_url:
+                        meta_obj = job.media_meta if isinstance(job.media_meta, dict) else {}
+                        poster_candidates = [u for u in (job.poster_url, str(meta_obj.get("_fallback_poster_url") or "")) if u]
+                        seen_pc: set[str] = set()
+                        for cand_u in poster_candidates:
+                            if cand_u in seen_pc:
+                                continue
+                            seen_pc.add(cand_u)
                             card_path = await _download_poster_thumb(
-                                job.poster_url,
+                                cand_u,
                                 job_dir / "poster_card.jpg",
                                 for_photo_card=True,
                             )
                             if card_path is not None and card_path.is_file():
-                                send_client_photo = (
-                                    self.user_session.client
-                                    if (self.user_session.is_connected and self.user_session.client)
-                                    else self.client
+                                photo_sent = await self._send_channel_photo_card(
+                                    dest_chat_id=dest_chat_id,
+                                    photo_path=card_path,
+                                    caption=caption[:1020],
+                                    reply_markup=channel_kb,
                                 )
-                                try:
-                                    await send_client_photo.send_photo(
-                                        chat_id=dest_chat_id,
-                                        photo=str(card_path),
-                                        caption=caption[:1020],
-                                        reply_markup=channel_kb,
-                                    )
-                                    photo_sent = True
-                                except Exception:
-                                    photo_sent = False
+                                if photo_sent:
+                                    break
                         if not photo_sent:
                             chan_msg = format_channel_release_card(
                                 caption=caption,

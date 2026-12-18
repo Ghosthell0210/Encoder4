@@ -1402,6 +1402,29 @@ def parse_cuevana3w_search_html(
             seen.add(nu)
             items.append(it)
 
+    clean_q = " ".join((query or "").split()).strip()
+    if clean_q and items:
+        from core.imdb_meta import _norm_text as _imdb_norm, significant_query_tokens
+
+        q_norm = _imdb_norm(clean_q)
+        q_toks = significant_query_tokens(clean_q)
+        if q_toks:
+            exact_or_all: list[tuple[int, CuevanaSearchResult]] = []
+            partials: list[tuple[int, CuevanaSearchResult]] = []
+            min_partial = 1 if len(q_toks) <= 2 else max(2, (len(q_toks) + 1) // 2)
+            for it in items:
+                hay = f"{_imdb_norm(it.title)} {_imdb_norm((it.slug or '').replace('-', ' '))}"
+                full_hit = q_norm in hay
+                hits = sum(1 for tok in q_toks if tok in hay)
+                score = (60 if full_hit else 0) + (40 if hits == len(q_toks) else 0) + hits * 15
+                if full_hit or hits == len(q_toks):
+                    exact_or_all.append((score, it))
+                elif hits >= min_partial:
+                    partials.append((score, it))
+            chosen = exact_or_all if exact_or_all else partials
+            chosen.sort(key=lambda pair: pair[0], reverse=True)
+            items = [it for _, it in chosen]
+
     return items
 
 

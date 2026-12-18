@@ -174,8 +174,8 @@ def _load_backend() -> _Backend:
     try:
         _backend = _CryptographyBackend()
         return _backend
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as crypto_exc:  # noqa: BLE001
+        logger.warning("Backend cryptography no disponible para Mega: %s", crypto_exc)
     raise MegaCryptoMissingError(
         "Falta una librería AES para descifrar Mega. Instala `pycryptodomex` "
         "(pip install pycryptodomex) o permite instalaciones pip en la red del servidor."

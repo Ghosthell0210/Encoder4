@@ -34,6 +34,7 @@ from core.archive_tools import (
     register_workspace_ttl,
     remove_workspace_ttl,
     resolve_workspace_path,
+    unique_workspace_path,
 )
 try:
     from core.compucalitv import (
@@ -1251,12 +1252,15 @@ def register_user_handlers(
         if message.document and is_archive_file(Path(fname)):
             assert message.from_user is not None
             wait = await safe_reply_text(message, f"🗜️ **Guardando y extrayendo `{safe_code(fname, 40)}` en `/ls`...**")
-            dest_arc = config.workspace_dir / fname
-            await app.download_media(message, file_name=str(dest_arc))
+            dest_arc = unique_workspace_path(config.workspace_dir, fname)
+            dl_res = await app.download_media(message, file_name=str(dest_arc))
+            if not dl_res or not dest_arc.exists():
+                await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(fname, 40)}` desde Telegram.")
+                return
             try:
                 extracted = await extract_archive(
                     dest_arc,
-                    config.workspace_dir / Path(fname).stem,
+                    unique_workspace_path(config.workspace_dir, dest_arc.stem),
                     config.bin_dir,
                     max_extract_gb=config.max_extract_gb,
                 )
@@ -1271,13 +1275,16 @@ def register_user_handlers(
         if message.document and not is_video_file(Path(fname)):
             assert message.from_user is not None
             wait = await safe_reply_text(message, f"💾 **Guardando documento en `/ls`...** (`{safe_code(fname, 40)}`)")
-            dest_file = config.workspace_dir / fname
-            await app.download_media(message, file_name=str(dest_file))
+            dest_file = unique_workspace_path(config.workspace_dir, fname)
+            dl_res = await app.download_media(message, file_name=str(dest_file))
+            if not dl_res or not dest_file.exists():
+                await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(fname, 40)}` desde Telegram.")
+                return
             expires_at = register_workspace_ttl(config.workspace_dir, config.data_dir, dest_file)
             ws_tok, st_u, dl_u = "", "", ""
             srv_p = int(getattr(config, "direct_link_port", 8080) or 8080)
             if direct_store is not None and hasattr(direct_store, "register_workspace_file"):
-                with contextlib.suppress(Exception):
+                try:
                     if not direct_store.get_effective_base_url():
                         await direct_store.auto_detect_public_url()
                     rel_f = dest_file.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
@@ -1287,6 +1294,8 @@ def register_user_handlers(
                         expires_at=expires_at,
                     )
                     srv_p = int(direct_store.status_summary().get("port") or srv_p)
+                except Exception as dl_exc:
+                    logger.warning("No se pudo registrar enlace directo para %s: %s", dest_file.name, dl_exc)
             saved_msg = format_workspace_saved_card(
                 filename=dest_file.name,
                 size_bytes=fsize or dest_file.stat().st_size,

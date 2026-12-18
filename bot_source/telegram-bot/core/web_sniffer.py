@@ -388,8 +388,8 @@ async def _host_resolves_dns(
                     if doh_ips:
                         _FAILED_DNS_CACHE.pop(host, None)
                         return True
-                except Exception:
-                    pass
+                except Exception as doh_exc:
+                    logger.warning("Resolución DoH async falló para %s: %s", host, doh_exc)
         if attempt + 1 < max_attempts:
             await asyncio.sleep(_DNS_RETRY_DELAY_SEC)
 
@@ -498,8 +498,8 @@ def resolve_host_doh_sync(hostname: str) -> list[str]:
         local_ips = [ai[4][0] for ai in ais if ai[4][0] and not _is_blocked_ip(ai[4][0])]
         if local_ips:
             return local_ips
-    except Exception:
-        pass
+    except Exception as dns_exc:
+        logger.warning("getaddrinfo previo a DoH falló para %s: %s", clean_host, dns_exc)
 
     ips: list[str] = []
     ctx = ssl.create_default_context()

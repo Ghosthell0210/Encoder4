@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
+import logging
 import time
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger("hydrocompress.ui_helpers")
 
 from hydrogram.enums import ParseMode
 from hydrogram.errors import BadRequest, FloodWait, MessageNotModified
@@ -1569,8 +1572,8 @@ async def safe_send_photo_card(
                         parse_mode=ParseMode.DISABLED,
                         reply_markup=reply_markup,
                     )
-        except Exception:
-            pass
+        except Exception as photo_exc:
+            logger.warning("reply_photo falló en panel, usando texto: %s", photo_exc)
     return await safe_reply_text(
         message,
         caption,
@@ -1627,8 +1630,8 @@ async def safe_edit_panel(
                         reply_markup=reply_markup,
                     )
                     return
-        except Exception:
-            pass
+        except Exception as cap_exc:
+            logger.warning("edit_caption falló en panel, intentando edit_text: %s", cap_exc)
     if hasattr(query_message, "edit_text"):
         with contextlib.suppress(Exception):
             await safe_edit_text(

@@ -420,6 +420,16 @@ async def _get_ccv_curl_session() -> Any | None:
     return sess
 
 
+async def close_shared_compucalitv_sessions() -> None:
+    for loop in list(_CCV_CURL_SESSIONS.keys()):
+        sess = _CCV_CURL_SESSIONS.pop(loop, None)
+        if sess is not None:
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión curl_cffi de CompucaliTV: %s", exc)
+
+
 async def _fetch_api_json(
     path: str,
     params: dict[str, Any] | None = None,
@@ -459,8 +469,8 @@ async def _fetch_api_json(
                             if isinstance(data, dict):
                                 net_guard.report_domain_success(url)
                                 return data
-                        except Exception:
-                            pass
+                        except Exception as json_exc:
+                            logger.warning("JSON inesperado en CompucaliTV %s: %s", path, json_exc)
                     if _looks_blocked(resp.status_code, getattr(resp, "text", "") or ""):
                         net_guard.report_domain_block(url, status_code=resp.status_code, reason=f"API {path}")
                         nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status_code}")

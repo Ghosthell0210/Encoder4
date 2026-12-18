@@ -606,6 +606,7 @@ class QueueManager:
         self._pending: dict[str, CompressionJob] = {}
         self._active: dict[str, CompressionJob] = {}
         self._workers: list[asyncio.Task[None]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._maint_task: asyncio.Task[None] = None  # type: ignore[assignment]
         self._running = False
         self._shutting_down = False
@@ -1004,7 +1005,17 @@ class QueueManager:
         if job is not None:
             job.cancel_event.set()
             if not self._shutting_down:
-                asyncio.create_task(self._delete_persisted_job(job_id))
+                t = asyncio.create_task(self._delete_persisted_job(job_id))
+                self._bg_tasks.add(t)
+
+                def _done_del(done_t: asyncio.Task[Any]) -> None:
+                    self._bg_tasks.discard(done_t)
+                    if not done_t.cancelled():
+                        exc = done_t.exception()
+                        if exc is not None:
+                            logger.warning("Error borrando trabajo cancelado %s: %s", job_id, exc)
+
+                t.add_done_callback(_done_del)
             return True
         for batch in self._batches.values():
             for item in batch.items.values():
@@ -2819,8 +2830,8 @@ class QueueManager:
                                 caption=strip_markdown(auto_cap)[:200],
                                 parse_mode=ParseMode.DISABLED,
                             )
-                    except Exception:
-                        pass
+                    except Exception as rep_exc:
+                        logger.warning("No se pudo enviar auto-log al owner (%s): %s", job.job_id, rep_exc)
             if job.batch_id and job.batch_id in self._batches:
                 with contextlib.suppress(Exception):
                     await self._mark_batch_item_terminal(

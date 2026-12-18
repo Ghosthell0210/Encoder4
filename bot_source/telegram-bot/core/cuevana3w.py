@@ -587,7 +587,22 @@ async def _fetch_via_patchright_cuevana(
                     except Exception as exc:
                         logger.debug("Lectura status respuesta Cuevana3w: %s", exc)
 
-                page.on("framenavigated", lambda fr: asyncio.create_task(_on_frame_nav(fr)))
+                frame_tasks: set[asyncio.Task[Any]] = set()
+
+                def _on_frame_nav_evt(fr: Any) -> None:
+                    t = asyncio.create_task(_on_frame_nav(fr))
+                    frame_tasks.add(t)
+
+                    def _done(done_t: asyncio.Task[Any]) -> None:
+                        frame_tasks.discard(done_t)
+                        if not done_t.cancelled():
+                            exc = done_t.exception()
+                            if exc is not None:
+                                logger.warning("Tarea frame Cuevana3w falló: %s", exc)
+
+                    t.add_done_callback(_done)
+
+                page.on("framenavigated", _on_frame_nav_evt)
                 page.on("response", _on_response)
 
                 nav_resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))

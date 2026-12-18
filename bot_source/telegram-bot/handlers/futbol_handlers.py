@@ -18,6 +18,7 @@ from core.database import make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.futbollibre import (
     DEFAULT_FUTBOL_BASE,
+    DEFAULT_FUTBOL_TIMEZONE,
     FutbolChannelOption,
     FutbolMatch,
     fetch_futbol_agenda,
@@ -100,6 +101,7 @@ def _format_agenda_summary(
     base_url: str,
     page: int = 0,
     live_state: RtmpStreamState | None = None,
+    target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
 ) -> str:
     total = len(matches)
     total_pages = max(1, (total + _MATCHES_PER_PAGE - 1) // _MATCHES_PER_PAGE)
@@ -107,9 +109,11 @@ def _format_agenda_summary(
     start = safe_page * _MATCHES_PER_PAGE
     slice_items = matches[start : start + _MATCHES_PER_PAGE]
 
+    tz_label = "Hora Venezuela (UTC-4)" if target_tz == "America/Caracas" else target_tz
     lines = [
         "⚽ <b>Fútbol Libre · Agenda del Día</b>",
         f"🌐 Fuente: <code>{html.escape(base_url)}</code> · Partidos: <b>{total}</b>",
+        f"🕒 Horario: <code>{html.escape(tz_label)}</code>",
     ]
     if live_state and live_state.active:
         lines.append(
@@ -296,8 +300,10 @@ def register_futbol_handlers(
     db: Any,
     queue_mgr: Any,
     rtmp_manager: RtmpLiveManager,
+    user_session: Any = None,
 ) -> None:
     """Registra `/futbol`, `/partidos` y callbacks interactivos `fut:`."""
+    auto_live_meta: dict[str, Any] = {"chat_id": 0, "auto_created": False}
 
     async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
         user = getattr(msg_or_cb, "from_user", None)
@@ -318,6 +324,101 @@ def register_futbol_handlers(
             return normalize_futbol_domain(raw)
         except ValueError:
             return DEFAULT_FUTBOL_BASE
+
+    async def _get_futbol_tz() -> str:
+        raw = (await db.get_setting("futbol_tz", DEFAULT_FUTBOL_TIMEZONE)).strip()
+        return raw or DEFAULT_FUTBOL_TIMEZONE
+
+    async def _resolve_auto_rtmp_channel(uid: int) -> tuple[int, str]:
+        if (
+            user_session is None
+            or not getattr(user_session, "is_connected", False)
+            or getattr(user_session, "client", None) is None
+        ):
+            return 0, ""
+        cid = 0
+        title = ""
+        if hasattr(db, "get_effective_output_channel"):
+            try:
+                cid, title = await db.get_effective_output_channel(uid, config)
+            except Exception as exc:
+                logger.warning("Error consultando /canal para auto-live: %s", exc)
+                cid = 0
+        if not cid:
+            cid = int(getattr(config, "default_output_channel_id", 0) or 0)
+            title = str(getattr(config, "default_output_channel_title", "") or "")
+        if cid == 0 or cid == uid:
+            return 0, ""
+        return int(cid), (title or str(cid))
+
+    async def _is_rtmp_ready(uid: int) -> bool:
+        rtmp_u, rtmp_k = await _get_rtmp_config()
+        if rtmp_u and rtmp_k:
+            return True
+        auto_cid, _ = await _resolve_auto_rtmp_channel(uid)
+        return auto_cid != 0
+
+    async def _ensure_auto_rtmp_credentials(uid: int, match_title: str) -> tuple[str, str, str]:
+        """Devuelve `(rtmp_url, rtmp_key, destino_label)` usando manual o cuenta `/login` en `/canal`."""
+        rtmp_u, rtmp_k = await _get_rtmp_config()
+        if rtmp_u and rtmp_k:
+            auto_live_meta["chat_id"] = 0
+            auto_live_meta["auto_created"] = False
+            return rtmp_u, rtmp_k, "manual"
+
+        auto_cid, ch_title = await _resolve_auto_rtmp_channel(uid)
+        if not auto_cid:
+            return "", "", ""
+
+        u_client = getattr(user_session, "client", None)
+        if u_client is None:
+            return "", "", ""
+
+        from hydrogram import raw  # type: ignore
+
+        peer = await u_client.resolve_peer(auto_cid)
+        try:
+            await u_client.invoke(
+                raw.functions.phone.CreateGroupCall(
+                    peer=peer,
+                    random_id=secrets.randbits(31) or 1,
+                    rtmp_stream=True,
+                    title=(match_title or "Fútbol en Vivo")[:128],
+                )
+            )
+        except Exception as exc:
+            if "GROUPCALL_ALREADY_EXISTS" not in str(exc).upper():
+                logger.warning("Aviso al crear GroupCall RTMP en %s: %s", auto_cid, exc)
+
+        rtmp_res = await u_client.invoke(
+            raw.functions.phone.GetGroupCallStreamRtmpUrl(peer=peer, revoke=False)
+        )
+        raw_url = str(getattr(rtmp_res, "url", "") or "").strip()
+        raw_key = str(getattr(rtmp_res, "key", "") or "").strip()
+        clean_u, clean_k = sanitize_rtmp_credentials(raw_url, raw_key)
+        auto_live_meta["chat_id"] = auto_cid
+        auto_live_meta["auto_created"] = True
+        return clean_u, clean_k, ch_title
+
+    async def _stop_live_and_cleanup() -> bool:
+        stopped = await rtmp_manager.stop()
+        if auto_live_meta.get("auto_created") and auto_live_meta.get("chat_id"):
+            cid = int(auto_live_meta["chat_id"])
+            auto_live_meta["auto_created"] = False
+            auto_live_meta["chat_id"] = 0
+            u_client = getattr(user_session, "client", None)
+            if u_client is not None:
+                try:
+                    from hydrogram import raw  # type: ignore
+
+                    peer = await u_client.resolve_peer(cid)
+                    full = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+                    call_obj = getattr(getattr(full, "full_chat", None), "call", None)
+                    if call_obj is not None:
+                        await u_client.invoke(raw.functions.phone.DiscardGroupCall(call=call_obj))
+                except Exception as exc:
+                    logger.warning("No se pudo cerrar el directo RTMP del canal %s: %s", cid, exc)
+        return stopped
 
     def _spawn_live_watcher(panel_msg: Message, agenda_id: str) -> None:
         global _ACTIVE_LIVE_WATCHER
@@ -359,8 +460,12 @@ def register_futbol_handlers(
             parse_mode=ParseMode.HTML,
         )
         pref_domain = await _get_futbol_domain()
+        target_tz = await _get_futbol_tz()
         try:
-            active_base, matches, channels_247 = await fetch_futbol_agenda(pref_domain)
+            active_base, matches, channels_247 = await fetch_futbol_agenda(
+                pref_domain,
+                target_tz=target_tz,
+            )
         except Exception as exc:
             await _safe_edit_html(
                 wait,
@@ -379,10 +484,11 @@ def register_futbol_handlers(
             "base_url": active_base,
             "matches": matches,
             "channels_247": channels_247,
+            "target_tz": target_tz,
             "ts": time.time(),
         }
 
-        rtmp_u, rtmp_k = await _get_rtmp_config()
+        rtmp_ready = await _is_rtmp_ready(message.from_user.id)
         if show_channels_first:
             txt = (
                 f"📺 <b>Canales 24/7 · Fútbol Libre</b>\n"
@@ -394,11 +500,17 @@ def register_futbol_handlers(
                 agenda_id,
                 channels_247,
                 page=0,
-                rtmp_configured=bool(rtmp_u and rtmp_k),
+                rtmp_configured=rtmp_ready,
             )
         else:
             st = rtmp_manager.get_status()
-            txt = _format_agenda_summary(matches, base_url=active_base, page=0, live_state=st)
+            txt = _format_agenda_summary(
+                matches,
+                base_url=active_base,
+                page=0,
+                live_state=st,
+                target_tz=target_tz,
+            )
             kb = build_futbol_agenda_keyboard(agenda_id, matches, page=0, live_active=rtmp_manager.is_active())
 
         await _safe_edit_html(wait, txt, reply_markup=kb)
@@ -416,7 +528,7 @@ def register_futbol_handlers(
             if message.from_user.id != config.owner_id:
                 await message.reply_text("🔒 Solo el dueño del bot puede detener la emisión RTMP del canal.")
                 return
-            stopped = await rtmp_manager.stop()
+            stopped = await _stop_live_and_cleanup()
             await message.reply_text(
                 "⏹️ <b>Transmisión RTMP detenida limpiamente.</b>" if stopped else "ℹ️ No había ninguna transmisión RTMP activa.",
                 parse_mode=ParseMode.HTML,
@@ -500,6 +612,26 @@ def register_futbol_handlers(
             )
             return
 
+        if sub in {"tz", "hora", "horario"}:
+            if message.from_user.id != config.owner_id:
+                await message.reply_text("🔒 Solo el dueño del bot puede cambiar la zona horaria.")
+                return
+            if len(parts) < 3:
+                cur_tz = await _get_futbol_tz()
+                await message.reply_text(
+                    f"🕒 Zona horaria actual: <code>{html.escape(cur_tz)}</code>\n"
+                    "Uso: <code>/futbol tz America/Caracas</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            new_tz = parts[2].strip()
+            await db.set_setting("futbol_tz", new_tz)
+            await message.reply_text(
+                f"✅ Zona horaria de Fútbol Libre actualizada a: <code>{html.escape(new_tz)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         await _open_agenda_panel(message, show_channels_first=False)
 
     async def _launch_channel_action(
@@ -513,10 +645,10 @@ def register_futbol_handlers(
         back_match_idx: int | None = None,
     ) -> None:
         assert query.from_user is not None
-        rtmp_u, rtmp_k = await _get_rtmp_config()
         is_owner = query.from_user.id == config.owner_id
+        rtmp_ready = await _is_rtmp_ready(query.from_user.id)
 
-        if mode == "live" and (not rtmp_u or not rtmp_k or not is_owner):
+        if mode == "live" and (not rtmp_ready or not is_owner):
             if not is_owner:
                 await _safe_answer_cb(
                     query,
@@ -524,7 +656,6 @@ def register_futbol_handlers(
                     show_alert=True,
                 )
                 return
-            # Redirigir amablemente a DVR o instrucciones RTMP
             kb_rows: list[list[InlineKeyboardButton]] = []
             if back_match_idx is not None:
                 ch_list = ctx["matches"][back_match_idx].channels
@@ -536,60 +667,86 @@ def register_futbol_handlers(
                 kb_rows.append([InlineKeyboardButton("⬅️ Volver al partido", callback_data=f"fut:match:{agenda_id}:{back_match_idx}")])
             await _safe_edit_html(
                 query.message,
-                "⚙️ <b>RTMP de Telegram no configurado todavía</b>\n"
+                "⚙️ <b>RTMP o Canal Auto-Live no configurado todavía</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "Para emitir en vivo dentro de tu canal o grupo de Telegram:\n"
-                "1. Inicia un directo con <b>OBS / FFmpeg</b> en tu canal.\n"
-                "2. Envía <code>/futbol rtmp &lt;url_rtmps&gt; &lt;stream_key&gt;</code>.\n\n"
-                "O si prefieres grabar este canal y recibir el archivo directo en el chat, pulsa <b>🎥 Grabar DVR</b>.",
+                "Opciones para emitir en vivo en Telegram:\n"
+                "• Configura tu canal destino con <code>/canal</code> y vincula tu cuenta admin con <code>/login</code> (auto-live automático).\n"
+                "• O configura clave manual: <code>/futbol rtmp &lt;url_rtmps&gt; &lt;stream_key&gt;</code>.\n\n"
+                "También puedes pulsar <b>🎥 Grabar DVR</b> para recibir el video.",
                 reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
             )
-            await _safe_answer_cb(query, "Configura /futbol rtmp primero o usa Grabar DVR.")
+            await _safe_answer_cb(query, "Configura /canal + /login o /futbol rtmp primero.")
             return
 
         await _safe_answer_cb(query, f"Resolviendo señal de {ch_opt.name}...")
-        await _safe_edit_html(
-            query.message,
-            f"🔎 <b>Conectando con <code>{html.escape(ch_opt.name)}</code>...</b>\n"
-            "<i>Extrayendo flujo HLS (.m3u8) y cabeceras del reproductor...</i>",
-        )
-        try:
-            live_stream = await resolve_futbol_stream(
-                ch_opt,
-                match_title=match_title,
-                base_url=str(ctx.get("base_url") or DEFAULT_FUTBOL_BASE),
-                bin_dir=config.bin_dir,
-            )
-        except Exception as exc:
-            back_kb = (
-                InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Probar otro canal", callback_data=f"fut:match:{agenda_id}:{back_match_idx}")]])
-                if back_match_idx is not None
-                else InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a Agenda", callback_data=f"fut:pg:{agenda_id}:0")]])
-            )
+
+        # Construir lista de candidatos (auto-retry OP2, OP3... si la opción elegida falla)
+        candidates: list[FutbolChannelOption] = [ch_opt]
+        if not ch_opt.is_drm and back_match_idx is not None and 0 <= back_match_idx < len(ctx.get("matches") or []):
+            for alt in ctx["matches"][back_match_idx].channels:
+                if alt is not ch_opt and not alt.is_drm:
+                    candidates.append(alt)
+
+        live_stream = None
+        selected_ch = ch_opt
+        last_err_msg = ""
+        last_drm_reason = ""
+        base_u = str(ctx.get("base_url") or DEFAULT_FUTBOL_BASE)
+
+        for attempt_idx, cand in enumerate(candidates):
+            selected_ch = cand
+            step_lbl = f" ({attempt_idx + 1}/{len(candidates)})" if len(candidates) > 1 and attempt_idx > 0 else ""
             await _safe_edit_html(
                 query.message,
-                f"⚠️ <b>No se pudo abrir <code>{html.escape(ch_opt.name)}</code></b>\n"
-                f"<code>{html.escape(str(exc)[:220])}</code>\n\n"
-                "Prueba otro canal u opción del mismo partido.",
-                reply_markup=back_kb,
+                f"🔎 <b>Conectando con <code>{html.escape(cand.name)}</code>{step_lbl}...</b>\n"
+                "<i>Extrayendo flujo HLS (.m3u8) y cabeceras del reproductor...</i>",
             )
-            return
+            try:
+                res = await resolve_futbol_stream(
+                    cand,
+                    match_title=match_title,
+                    base_url=base_u,
+                    bin_dir=config.bin_dir,
+                )
+            except Exception as exc:
+                last_err_msg = str(exc)
+                logger.warning("Opción %s falló (%s); probando siguiente si existe...", cand.name, last_err_msg[:120])
+                continue
 
-        if live_stream.is_drm:
+            if res.is_drm:
+                last_drm_reason = res.drm_reason
+                if cand.is_drm:
+                    break
+                logger.warning("Opción %s reportó DRM (%s); probando siguiente...", cand.name, last_drm_reason[:120])
+                continue
+
+            live_stream = res
+            break
+
+        if live_stream is None:
             back_kb = (
                 InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Elegir otro canal", callback_data=f"fut:match:{agenda_id}:{back_match_idx}")]])
                 if back_match_idx is not None
                 else InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a Agenda", callback_data=f"fut:pg:{agenda_id}:0")]])
             )
-            await _safe_edit_html(
-                query.message,
-                f"🔒 <b>Canal con protección DRM</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"├ <b>Canal:</b> <code>{html.escape(ch_opt.name)}</code>\n"
-                f"└ <b>Motivo:</b> <code>{html.escape(live_stream.drm_reason)}</code>\n\n"
-                "Este espejo usa cifrado DRM y no puede retransmitirse por FFmpeg. Selecciona otro canal del partido.",
-                reply_markup=back_kb,
-            )
+            if last_drm_reason and not last_err_msg:
+                await _safe_edit_html(
+                    query.message,
+                    f"🔒 <b>Canal con protección DRM</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"├ <b>Canal:</b> <code>{html.escape(selected_ch.name)}</code>\n"
+                    f"└ <b>Motivo:</b> <code>{html.escape(last_drm_reason)}</code>\n\n"
+                    "Este espejo usa cifrado DRM y no puede retransmitirse por FFmpeg. Selecciona otro canal del partido.",
+                    reply_markup=back_kb,
+                )
+            else:
+                await _safe_edit_html(
+                    query.message,
+                    f"⚠️ <b>No se pudo abrir transmisión activa</b>\n"
+                    f"<code>{html.escape((last_err_msg or last_drm_reason or 'Opciones caídas')[:220])}</code>\n\n"
+                    "Todas las opciones probadas del partido fallaron o aún no inician emisión.",
+                    reply_markup=back_kb,
+                )
             return
 
         if mode == "dvr":
@@ -601,7 +758,7 @@ def register_futbol_handlers(
                 watermark_pos=u.watermark_pos if u else "br",
                 send_as_document=u.send_as_document if u else False,
             )
-            safe_title = "".join(c if c.isalnum() or c in " -_." else "_" for c in f"{match_title} - {ch_opt.name}").strip(" .")[:80] or "futbol_live"
+            safe_title = "".join(c if c.isalnum() or c in " -_." else "_" for c in f"{match_title} - {selected_ch.name}").strip(" .")[:80] or "futbol_live"
             job = CompressionJob(
                 job_id=secrets.token_hex(4),
                 user_id=query.from_user.id,
@@ -621,14 +778,17 @@ def register_futbol_handlers(
                 query.message,
                 f"🎥 <b>Grabación DVR encolada (#{pos})</b>\n"
                 f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
-                f"└ <b>Canal:</b> <code>{html.escape(ch_opt.name)}</code>",
+                f"└ <b>Canal:</b> <code>{html.escape(selected_ch.name)}</code>",
             )
             return
 
         try:
+            rtmp_u, rtmp_k, dest_label = await _ensure_auto_rtmp_credentials(query.from_user.id, match_title)
+            if not rtmp_u or not rtmp_k:
+                raise RuntimeError("No hay destino RTMP configurado ni canal conectado en /canal + /login.")
             state = await rtmp_manager.start_stream(
                 match_title=match_title,
-                channel_name=ch_opt.name,
+                channel_name=selected_ch.name,
                 hls_url=live_stream.stream_url,
                 rtmp_url=rtmp_u,
                 stream_key=rtmp_k,
@@ -637,14 +797,17 @@ def register_futbol_handlers(
         except Exception as exc:
             await _safe_edit_html(
                 query.message,
-                f"❌ <b>Error iniciando FFmpeg RTMP</b>\n"
-                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k)[:220])}</code>",
+                f"❌ <b>Error iniciando directo RTMP</b>\n"
+                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k if 'rtmp_k' in locals() else '')[:220])}</code>",
             )
             return
 
+        status_txt = _format_live_status_text(state)
+        if dest_label and dest_label != "manual":
+            status_txt += f"\n📡 <b>Canal Telegram:</b> <code>{html.escape(dest_label)}</code> (Auto-Live)"
         await _safe_edit_html(
             query.message,
-            _format_live_status_text(state),
+            status_txt,
             reply_markup=build_futbol_live_keyboard(agenda_id, active=True),
         )
         _spawn_live_watcher(query.message, agenda_id)
@@ -669,7 +832,7 @@ def register_futbol_handlers(
             if query.from_user.id != config.owner_id:
                 await _safe_answer_cb(query, "Solo el dueño puede detener el live RTMP.", show_alert=True)
                 return
-            stopped = await rtmp_manager.stop()
+            stopped = await _stop_live_and_cleanup()
             st = rtmp_manager.get_status()
             if st is not None:
                 await _safe_edit_html(
@@ -693,16 +856,20 @@ def register_futbol_handlers(
             await _safe_answer_cb(query, "Agenda expirada. Ejecuta /futbol de nuevo.", show_alert=True)
             return
 
-        rtmp_u, rtmp_k = await _get_rtmp_config()
-        rtmp_ready = bool(rtmp_u and rtmp_k)
+        rtmp_ready = await _is_rtmp_ready(query.from_user.id)
+        target_tz = str(ctx.get("target_tz") or await _get_futbol_tz())
 
         if action == "refresh":
             await _safe_answer_cb(query, "Actualizando partidos...")
             try:
-                active_base, matches, channels_247 = await fetch_futbol_agenda(await _get_futbol_domain())
+                active_base, matches, channels_247 = await fetch_futbol_agenda(
+                    await _get_futbol_domain(),
+                    target_tz=target_tz,
+                )
                 ctx["base_url"] = active_base
                 ctx["matches"] = matches
                 ctx["channels_247"] = channels_247
+                ctx["target_tz"] = target_tz
                 ctx["ts"] = time.time()
             except Exception as exc:
                 await _safe_answer_cb(query, f"Error actualizando: {str(exc)[:100]}", show_alert=True)
@@ -712,6 +879,7 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=0,
                 live_state=rtmp_manager.get_status(),
+                target_tz=target_tz,
             )
             kb = build_futbol_agenda_keyboard(agenda_id, ctx["matches"], page=0, live_active=rtmp_manager.is_active())
             await _safe_edit_html(query.message, txt, reply_markup=kb)
@@ -724,6 +892,7 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=pg,
                 live_state=rtmp_manager.get_status(),
+                target_tz=target_tz,
             )
             kb = build_futbol_agenda_keyboard(agenda_id, ctx["matches"], page=pg, live_active=rtmp_manager.is_active())
             await _safe_edit_html(query.message, txt, reply_markup=kb)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html as _html
 from html.parser import HTMLParser
@@ -18,6 +19,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 import weakref
+from zoneinfo import ZoneInfo
 
 import aiohttp
 
@@ -40,12 +42,15 @@ from core.web_sniffer import _validate_external_url, sniff_web_media
 
 logger = logging.getLogger("hydrocompress.futbollibre")
 
-DEFAULT_FUTBOL_BASE = "https://futbol-libre.tv"
+DEFAULT_FUTBOL_BASE = "https://futbollibretvhd.org"
 FUTBOL_FALLBACK_BASES: tuple[str, ...] = (
+    "https://futbollibretvhd.org",
+    "https://futbollibrehoy.org",
     "https://futbol-libre.tv",
     "https://librefutboltv.su",
     "https://futbollibretv.pe",
 )
+DEFAULT_FUTBOL_TIMEZONE = "America/Caracas"
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -500,13 +505,236 @@ def parse_futbol_eventos_js(
     return matches
 
 
+def _resolve_tz(tz_name: str) -> ZoneInfo | timezone:
+    clean = (tz_name or DEFAULT_FUTBOL_TIMEZONE).strip()
+    try:
+        return ZoneInfo(clean)
+    except Exception:
+        if clean in {"America/Caracas", "VET", "UTC-4"}:
+            return timezone(timedelta(hours=-4))
+        if clean in {"America/Lima", "PET", "UTC-5"}:
+            return timezone(timedelta(hours=-5))
+        return timezone(timedelta(hours=-4))
+
+
+def convert_futbol_time(
+    raw_time: str,
+    raw_date: str = "",
+    *,
+    source_tz: str = "America/Lima",
+    target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
+    now_utc: datetime | None = None,
+) -> str:
+    """Convierte horarios de agenda (ej. `America/Lima`) a la zona horaria destino (por defecto Venezuela UTC-4)."""
+    t_clean = (raw_time or "").strip()
+    if not t_clean:
+        return ""
+    dst_tz = _resolve_tz(target_tz)
+    src_tz = _resolve_tz(source_tz)
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    try:
+        if "T" in t_clean or t_clean.endswith("Z"):
+            iso_val = t_clean[:-1] + "+00:00" if t_clean.endswith("Z") else t_clean
+            dt = datetime.fromisoformat(iso_val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=src_tz)
+            return dt.astimezone(dst_tz).strftime("%H:%M")
+
+        m_t = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?", t_clean)
+        if not m_t:
+            return t_clean
+        hh, mm, ss = int(m_t.group(1)), int(m_t.group(2)), int(m_t.group(3) or 0)
+        d_clean = (raw_date or "").strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d_clean):
+            yy, mo, dd = (int(x) for x in d_clean.split("-"))
+            dt = datetime(yy, mo, dd, hh, mm, ss, tzinfo=src_tz)
+        else:
+            ref_src = ref_utc.astimezone(src_tz)
+            dt = datetime(ref_src.year, ref_src.month, ref_src.day, hh, mm, ss, tzinfo=src_tz)
+        return dt.astimezone(dst_tz).strftime("%H:%M")
+    except Exception as exc:
+        logger.debug("Conversión horaria Fútbol Libre falló (%s): %s", t_clean, exc)
+        return t_clean[:5] if len(t_clean) >= 5 else t_clean
+
+
+def _is_match_live_window(
+    raw_time: str,
+    raw_date: str = "",
+    *,
+    source_tz: str = "America/Lima",
+    now_utc: datetime | None = None,
+) -> bool:
+    t_clean = (raw_time or "").strip()
+    if not t_clean:
+        return False
+    src_tz = _resolve_tz(source_tz)
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    try:
+        if "T" in t_clean or t_clean.endswith("Z"):
+            iso_val = t_clean[:-1] + "+00:00" if t_clean.endswith("Z") else t_clean
+            dt = datetime.fromisoformat(iso_val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=src_tz)
+        else:
+            m_t = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?", t_clean)
+            if not m_t:
+                return False
+            hh, mm, ss = int(m_t.group(1)), int(m_t.group(2)), int(m_t.group(3) or 0)
+            d_clean = (raw_date or "").strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", d_clean):
+                yy, mo, dd = (int(x) for x in d_clean.split("-"))
+                dt = datetime(yy, mo, dd, hh, mm, ss, tzinfo=src_tz)
+            else:
+                ref_src = ref_utc.astimezone(src_tz)
+                dt = datetime(ref_src.year, ref_src.month, ref_src.day, hh, mm, ss, tzinfo=src_tz)
+        delta_sec = (ref_utc - dt.astimezone(timezone.utc)).total_seconds()
+        return -300 <= delta_sec <= 9600
+    except Exception:
+        return False
+
+
+def parse_futbol_config_js(js_text: str) -> str:
+    """Extrae `AGENDA_URL` desde `js/config.js` de Fútbol Libre."""
+    m = re.search(r"""\bAGENDA_URL\s*=\s*["']([^"']+)["']""", js_text or "")
+    if not m:
+        return ""
+    try:
+        return _validate_external_url(m.group(1).strip())
+    except ValueError:
+        return ""
+
+
+def parse_futbol_diaries_json(
+    raw_json: str | dict[str, Any] | list[Any],
+    base_url: str = DEFAULT_FUTBOL_BASE,
+    *,
+    target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
+    now_utc: datetime | None = None,
+) -> list[FutbolMatch]:
+    """Parsea la agenda Strapi (`api.wqxag.com/diaries.json`) usada por `futbollibretvhd.org`."""
+    data_obj: Any = raw_json
+    if isinstance(raw_json, str):
+        try:
+            data_obj = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            logger.warning("JSON inválido en diaries.json: %s", exc)
+            return []
+
+    rows = data_obj.get("data", []) if isinstance(data_obj, dict) else data_obj
+    if not isinstance(rows, list):
+        return []
+
+    matches: list[FutbolMatch] = []
+    for idx, item in enumerate(rows):
+        if not isinstance(item, dict):
+            continue
+        attr = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+        raw_desc = str(attr.get("diary_description") or attr.get("description") or attr.get("title") or "").strip()
+        title = " ".join(_html.unescape(raw_desc).replace("\r", " ").replace("\n", " ").split()).strip()
+        if not title:
+            continue
+
+        raw_hour = str(attr.get("diary_hour") or attr.get("hour") or attr.get("hora") or "").strip()
+        raw_date = str(attr.get("date_diary") or attr.get("date") or "").strip()
+        time_str = convert_futbol_time(
+            raw_hour,
+            raw_date,
+            source_tz="America/Lima",
+            target_tz=target_tz,
+            now_utc=now_utc,
+        )
+        is_live = bool(attr.get("vivo") or attr.get("live") or "en vivo" in title.lower()) or _is_match_live_window(
+            raw_hour,
+            raw_date,
+            source_tz="America/Lima",
+            now_utc=now_utc,
+        )
+
+        country_name = ""
+        country_obj = attr.get("country")
+        if isinstance(country_obj, dict):
+            c_data = country_obj.get("data") if isinstance(country_obj.get("data"), dict) else country_obj
+            c_attr = c_data.get("attributes") if isinstance(c_data.get("attributes"), dict) else c_data
+            if isinstance(c_attr, dict):
+                country_name = str(c_attr.get("name") or "").strip()
+
+        raw_embeds: list[Any] = []
+        for field_name in ("embeds", "channels"):
+            cont = attr.get(field_name)
+            if isinstance(cont, dict) and isinstance(cont.get("data"), list):
+                raw_embeds.extend(cont["data"])
+            elif isinstance(cont, list):
+                raw_embeds.extend(cont)
+
+        channels: list[FutbolChannelOption] = []
+        seen_urls: set[str] = set()
+        for em in raw_embeds:
+            if not isinstance(em, dict):
+                continue
+            em_attr = em.get("attributes") if isinstance(em.get("attributes"), dict) else em
+            ch_name = _html.unescape(
+                str(
+                    em_attr.get("embed_name")
+                    or em_attr.get("channel_name")
+                    or em_attr.get("name")
+                    or "Canal"
+                ).strip()
+            )
+            raw_u = str(
+                em_attr.get("embed_iframe")
+                or em_attr.get("channel_iframe")
+                or em_attr.get("iframe")
+                or em_attr.get("url")
+                or ""
+            ).strip()
+            if not raw_u:
+                continue
+            try:
+                target_u = decode_futbol_target_url(raw_u, base_url=base_url)
+            except ValueError:
+                continue
+            if not target_u or target_u in seen_urls:
+                continue
+            seen_urls.add(target_u)
+            ch_qual = "HD" if "hd" in ch_name.lower() or "hd.php" in target_u.lower() else "LIVE"
+            is_drm, drm_reason = is_drm_stream_hint(ch_name, f"{raw_u} {target_u}")
+            channels.append(
+                FutbolChannelOption(
+                    name=ch_name[:48],
+                    quality=ch_qual,
+                    raw_url=raw_u,
+                    target_url=target_u,
+                    is_drm=is_drm,
+                    drm_reason=drm_reason,
+                )
+            )
+        if not channels:
+            continue
+        sport = country_name.upper() if country_name else "FUT"
+        mid = str(item.get("id") or hashlib.sha1(f"{idx}|{raw_hour}|{title}".encode("utf-8", errors="ignore")).hexdigest()[:8])
+        matches.append(
+            FutbolMatch(
+                match_id=mid,
+                sport=sport,
+                title=title,
+                time_str=time_str,
+                channels=channels,
+                is_live=is_live,
+            )
+        )
+    return matches
+
+
 class _FutbolHomeParser(HTMLParser):
-    """Extrae script de agenda (`eventos.js`) y canales 24/7 desde el HTML de inicio."""
+    """Extrae scripts de agenda (`eventos.js`, `js/index.js`, `js/config.js`) y canales 24/7."""
 
     def __init__(self, base_url: str) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.eventos_js_url = ""
+        self.index_js_url = ""
+        self.config_js_url = ""
+        self.canonical_base = ""
         self.channels: list[FutbolChannelOption] = []
         self._seen_targets: set[str] = set()
         self._in_a = False
@@ -516,10 +744,24 @@ class _FutbolHomeParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr = {k.lower(): (v or "") for k, v in attrs}
-        if t == "script":
+        if t == "link" and "canonical" in attr.get("rel", "").lower():
+            href = attr.get("href", "").strip()
+            if href.startswith(("http://", "https://")):
+                try:
+                    self.canonical_base = normalize_futbol_domain(href)
+                except ValueError:
+                    pass
+        elif t == "script":
             src = attr.get("src", "").strip()
-            if src and "eventos" in src.lower() and src.lower().endswith(".js"):
-                self.eventos_js_url = urljoin(self.base_url.rstrip("/") + "/", src)
+            low_s = src.lower()
+            if src:
+                abs_js = urljoin(self.base_url.rstrip("/") + "/", src)
+                if "eventos" in low_s and ".js" in low_s:
+                    self.eventos_js_url = abs_js
+                elif "config.js" in low_s:
+                    self.config_js_url = abs_js
+                elif "index.js" in low_s:
+                    self.index_js_url = abs_js
         elif t == "a":
             href = attr.get("href", "").strip()
             if href:
@@ -580,6 +822,8 @@ def parse_futbol_channels_html(
 
 async def fetch_futbol_agenda(
     preferred_base_url: str = "",
+    *,
+    target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
 ) -> tuple[str, list[FutbolMatch], list[FutbolChannelOption]]:
     """Obtiene la agenda de partidos del día y canales 24/7 desde Fútbol Libre."""
     candidates: list[str] = []
@@ -594,17 +838,72 @@ async def fetch_futbol_agenda(
     for base_u in candidates:
         try:
             home_html = await _fetch_futbol_text(base_u, referer=f"{base_u}/")
-            js_url, channels_247 = parse_futbol_channels_html(home_html, base_url=base_u)
-            if not js_url:
-                js_url = f"{base_u}/eventos.js"
+            parser = _FutbolHomeParser(base_url=base_u)
+            if home_html:
+                parser.feed(home_html)
+                parser.close()
+            active_base = parser.canonical_base or base_u
+            if active_base != base_u:
+                parser = _FutbolHomeParser(base_url=active_base)
+                parser.feed(home_html)
+                parser.close()
+
+            channels_247 = parser.channels
             matches: list[FutbolMatch] = []
-            try:
-                js_text = await _fetch_futbol_text(js_url, referer=f"{base_u}/")
-                matches = parse_futbol_eventos_js(js_text, base_url=base_u)
-            except Exception as js_exc:
-                logger.warning("Fallo leyendo %s: %s", js_url, js_exc)
+
+            # 1) Esquema moderno (futbollibretvhd.org / futbollibrehoy.org): js/index.js -> js/config.js -> diaries.json
+            config_cands: list[str] = []
+            if parser.config_js_url:
+                config_cands.append(parser.config_js_url)
+            if parser.index_js_url:
+                try:
+                    idx_js = await _fetch_futbol_text(parser.index_js_url, referer=f"{active_base}/")
+                    m_imp = re.search(r"""from\s+["']([^"']*config\.js[^"']*)["']""", idx_js)
+                    if m_imp:
+                        config_cands.insert(0, urljoin(parser.index_js_url, m_imp.group(1)))
+                except Exception as idx_exc:
+                    logger.debug("Lectura index.js de Fútbol Libre falló: %s", idx_exc)
+            config_cands.append(f"{active_base}/js/config.js")
+
+            agenda_api_url = ""
+            for cfg_u in config_cands:
+                if agenda_api_url:
+                    break
+                try:
+                    cfg_js = await _fetch_futbol_text(cfg_u, referer=f"{active_base}/")
+                    agenda_api_url = parse_futbol_config_js(cfg_js)
+                except Exception as cfg_exc:
+                    logger.debug("Lectura config.js (%s) falló: %s", cfg_u, cfg_exc)
+
+            if agenda_api_url:
+                try:
+                    diaries_raw = await _fetch_futbol_text(agenda_api_url, referer=f"{active_base}/")
+                    matches = parse_futbol_diaries_json(
+                        diaries_raw,
+                        base_url=active_base,
+                        target_tz=target_tz,
+                    )
+                except Exception as api_exc:
+                    logger.warning("Fallo leyendo agenda JSON %s: %s", agenda_api_url, api_exc)
+
+            # 2) Respaldo clásico: eventos.js
+            if not matches:
+                js_url = parser.eventos_js_url or f"{active_base}/eventos.js"
+                try:
+                    js_text = await _fetch_futbol_text(js_url, referer=f"{active_base}/")
+                    matches = parse_futbol_eventos_js(js_text, base_url=active_base)
+                    for m in matches:
+                        if m.time_str and target_tz:
+                            m.time_str = convert_futbol_time(
+                                m.time_str,
+                                source_tz="America/Lima",
+                                target_tz=target_tz,
+                            )
+                except Exception as js_exc:
+                    logger.warning("Fallo leyendo %s: %s", js_url, js_exc)
+
             if matches or channels_247:
-                return base_u, matches, channels_247
+                return active_base, matches, channels_247
         except Exception as exc:
             last_err = str(exc)
             logger.warning("Espejo Fútbol Libre falló (%s): %s", base_u, exc)
@@ -635,6 +934,77 @@ def _select_best_hls_url(media_urls: list[str]) -> tuple[str, str]:
     return "", ""
 
 
+def _extract_html_stream_or_iframes(html_text: str, page_url: str) -> tuple[list[str], list[str], str]:
+    """Extrae candidatos `.m3u8`, iframes anidados y detección DRM desde HTML de reproductor."""
+    raw = (html_text or "").replace("\\/", "/")
+    media_cands: list[str] = []
+    for pat in (
+        r"""["'](?:src|source|file|hls|streamUrl|url)["']\s*[:=]\s*["'](https?://[^"'\s<>]+\.m3u8[^"'\s<>]*)["']""",
+        r"""(https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*)""",
+    ):
+        for m in re.finditer(pat, raw, re.IGNORECASE):
+            u = _html.unescape(m.group(1)).strip()
+            if u and u not in media_cands:
+                media_cands.append(u)
+
+    drm_msg = ""
+    low_raw = raw.lower()
+    if not media_cands and (".mpd" in low_raw or "widevine" in low_raw or "clearkey" in low_raw):
+        drm_msg = "El reproductor utiliza cifrado DRM (Widevine/ClearKey/DASH)."
+
+    iframes: list[str] = []
+    for m_if in re.finditer(r"""<iframe[^>]+src=["']([^"']+)["']""", raw, re.IGNORECASE):
+        src = _html.unescape(m_if.group(1)).strip()
+        if not src or src.startswith(("javascript:", "about:", "data:")):
+            continue
+        abs_if = urljoin(page_url, src)
+        low_if = abs_if.lower()
+        if any(ad in low_if for ad in ("doubleclick", "googlesyndication", "adsterra", "popads", "block.html")):
+            continue
+        if abs_if not in iframes:
+            iframes.append(abs_if)
+
+    return media_cands, iframes, drm_msg
+
+
+async def _resolve_hls_via_http_hops(
+    start_url: str,
+    *,
+    initial_referer: str,
+    max_hops: int = 3,
+) -> tuple[str, str, str]:
+    """Resuelve rápidamente cadenas de iframes (ej. `tvf90.com/1.php` -> `/5.php` -> `.m3u8`)."""
+    cur_u = start_url
+    cur_ref = initial_referer
+    visited: set[str] = set()
+    for _ in range(max_hops):
+        if not cur_u or cur_u in visited:
+            break
+        visited.add(cur_u)
+        try:
+            body = await _fetch_futbol_text(cur_u, referer=cur_ref)
+        except Exception as exc:
+            logger.debug("HTTP hop Fútbol Libre falló (%s): %s", cur_u[:60], exc)
+            break
+        if not body:
+            break
+        media_cands, iframes, drm_msg = _extract_html_stream_or_iframes(body, cur_u)
+        best_hls, mpd_warn = _select_best_hls_url(media_cands)
+        if best_hls:
+            return best_hls, cur_u, ""
+        if drm_msg or mpd_warn:
+            return "", cur_u, (drm_msg or mpd_warn)
+        next_if = next((u for u in iframes if u not in visited), "")
+        if not next_if:
+            break
+        try:
+            cur_ref = cur_u
+            cur_u = _validate_external_url(next_if)
+        except ValueError:
+            break
+    return "", start_url, ""
+
+
 async def resolve_futbol_stream(
     channel: FutbolChannelOption,
     *,
@@ -642,7 +1012,7 @@ async def resolve_futbol_stream(
     base_url: str = DEFAULT_FUTBOL_BASE,
     bin_dir: Path | None = None,
 ) -> FutbolLiveStream:
-    """Sniffea el stream HLS real (`.m3u8` + cabeceras Referer/Origin/UA) de un canal de Fútbol Libre."""
+    """Extrae el stream HLS real (`.m3u8` + cabeceras Referer/Origin/UA) de un canal de Fútbol Libre."""
     if channel.is_drm:
         return FutbolLiveStream(
             channel_name=channel.name,
@@ -671,6 +1041,42 @@ async def resolve_futbol_stream(
             drm_reason=drm_msg_u,
         )
 
+    # Paso 1: resolución HTTP rápida por iframes anidados (ej. futbollibrehoy -> tvf90 -> /5.php -> mono.m3u8)
+    http_hls, http_embed, http_drm = await _resolve_hls_via_http_hops(
+        target_u,
+        initial_referer=f"{base_url.rstrip('/')}/",
+    )
+    if http_hls:
+        validated_hls = _validate_external_url(http_hls)
+        parsed_e = urlparse(http_embed)
+        hdrs = {
+            "User-Agent": _UA,
+            "Referer": http_embed,
+        }
+        if parsed_e.scheme and parsed_e.netloc:
+            hdrs["Origin"] = f"{parsed_e.scheme}://{parsed_e.netloc}"
+        return FutbolLiveStream(
+            channel_name=channel.name,
+            match_title=match_title or channel.name,
+            page_url=base_url,
+            embed_url=http_embed,
+            stream_url=validated_hls,
+            headers=hdrs,
+            is_drm=False,
+        )
+    if http_drm:
+        return FutbolLiveStream(
+            channel_name=channel.name,
+            match_title=match_title or channel.name,
+            page_url=base_url,
+            embed_url=http_embed,
+            stream_url="",
+            headers={},
+            is_drm=True,
+            drm_reason=http_drm,
+        )
+
+    # Paso 2: respaldo completo con navegador real (sniff_web_media)
     visited: set[str] = set()
     cur_embed = target_u
     for _hop in range(2):

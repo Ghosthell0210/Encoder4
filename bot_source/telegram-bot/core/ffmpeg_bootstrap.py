@@ -561,26 +561,44 @@ def _run_streamed_cmd(
         bufsize=1,
     )
     deadline = time.monotonic() + timeout
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        tail_lines.append(line)
-        if len(tail_lines) > 25:
-            tail_lines.pop(0)
-        now = time.monotonic()
-        if now > deadline:
-            proc.kill()
-            return 124, "\n".join(tail_lines[-8:])
-        is_progress = "%" in line or "MiB" in line or "MB" in line
-        if not is_progress or (now - last_pct_log) >= 2.5 or "100%" in line:
-            if is_progress:
-                last_pct_log = now
-            logger.info("[%s] %s", label, line[:180])
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            tail_lines.append(line)
+            if len(tail_lines) > 25:
+                tail_lines.pop(0)
+            now = time.monotonic()
+            if now > deadline:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    logger.warning("[%s] Subproceso no terminó tras kill()", label)
+                return 124, "\n".join(tail_lines[-8:])
+            is_progress = "%" in line or "MiB" in line or "MB" in line
+            if not is_progress or (now - last_pct_log) >= 2.5 or "100%" in line:
+                if is_progress:
+                    last_pct_log = now
+                logger.info("[%s] %s", label, line[:180])
 
-    rc = proc.wait(timeout=max(5, int(deadline - time.monotonic())))
-    return rc, "\n".join(tail_lines[-10:])
+        rem_timeout = max(5, int(deadline - time.monotonic()))
+        rc = proc.wait(timeout=rem_timeout)
+        return rc, "\n".join(tail_lines[-10:])
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception as exc:
+                logger.debug("Error cerrando stdout de subproceso %s: %s", label, exc)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception as exc:
+                logger.debug("Error limpiando subproceso %s: %s", label, exc)
 
 
 _SO_TO_DEB_CANDIDATES: dict[str, tuple[str, ...]] = {

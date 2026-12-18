@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
+
+logger = logging.getLogger("hydrocompress.media_tools")
 
 
 async def generate_screenshot_grid(
@@ -205,8 +208,8 @@ async def split_file_parts(
             parts = await split_video_parts(input_path, out_dir, duration_sec, max_part_bytes=max_part_bytes)
             if len(parts) > 1 and all(p.is_file() for p in parts):
                 return parts
-        except Exception:
-            pass
+        except Exception as split_exc:
+            logger.warning("split_video_parts falló, usando división binaria: %s", split_exc)
 
     parts: list[Path] = []
     ext = input_path.suffix or ".bin"

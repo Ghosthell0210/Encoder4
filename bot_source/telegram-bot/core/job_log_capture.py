@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -179,8 +180,8 @@ class _JobContextLogHandler(logging.Handler):
             if record.exc_info and record.exc_info[1] is not None:
                 msg = f"{msg} ({type(record.exc_info[1]).__name__}: {record.exc_info[1]})"
             collector.add(record.levelname, record.name, msg)
-        except Exception:
-            pass
+        except Exception as cap_exc:
+            sys.stderr.write(f"[job_log_capture] Warning capturando log de trabajo: {cap_exc}\n")
 
 
 def install_job_log_handler() -> None:

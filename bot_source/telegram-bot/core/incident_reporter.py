@@ -329,8 +329,10 @@ def _get_incident_log_logger(log_path: Path, max_mb: float = 2.0) -> logging.Log
             inc_logger.removeHandler(existing)
             try:
                 existing.close()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logging.getLogger("hydrocompress.incident_reporter").warning(
+                    "Error cerrando handler de incidentes previo: %s", close_exc
+                )
             _INCIDENT_FILE_HANDLERS.pop(resolved, None)
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -546,8 +548,10 @@ class IncidentReporter:
         try:
             inc_logger = _get_incident_log_logger(self.incidents_log_path, max_mb=self.log_max_mb)
             inc_logger.info(json.dumps(incident, ensure_ascii=False))
-        except Exception:
-            pass
+        except Exception as log_exc:
+            logging.getLogger("hydrocompress.incident_reporter").warning(
+                "No se pudo escribir incidente en log local: %s", log_exc
+            )
 
     def _post_webhook_sync(self, incident: dict[str, Any]) -> bool:
         if not self.webhook_url:
@@ -650,8 +654,10 @@ class IncidentReporter:
         if self._on_incident_recorded is not None:
             try:
                 self._on_incident_recorded(dict(incident))
-            except Exception:
-                pass
+            except Exception as cb_exc:
+                logging.getLogger("hydrocompress.incident_reporter").warning(
+                    "Callback on_incident_recorded falló: %s", cb_exc
+                )
 
         if will_transmit:
             self._threads = [t for t in self._threads if t.is_alive()]

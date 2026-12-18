@@ -386,6 +386,23 @@ async def _get_mmkv_aio_session() -> aiohttp.ClientSession | None:
     return sess
 
 
+async def close_shared_megamkv_sessions() -> None:
+    for loop in list(_MMKV_AIO_SESSIONS.keys()):
+        sess = _MMKV_AIO_SESSIONS.pop(loop, None)
+        if sess is not None and not getattr(sess, "closed", True):
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión aiohttp de Mega-MKV: %s", exc)
+    for loop in list(_MMKV_CURL_SESSIONS.keys()):
+        sess = _MMKV_CURL_SESSIONS.pop(loop, None)
+        if sess is not None:
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión curl_cffi de Mega-MKV: %s", exc)
+
+
 async def _fetch_text_with_meta(
     url: str,
     *,

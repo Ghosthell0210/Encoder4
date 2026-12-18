@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
+import warnings
 
 BOT_ROOT = Path(__file__).resolve().parent.parent
 if str(BOT_ROOT) not in sys.path:
@@ -70,7 +73,7 @@ from test_phase2_fixes_and_features import _ensure_ui_and_handler_stubs  # noqa:
 _ensure_ui_and_handler_stubs()
 
 from config import BotConfig  # noqa: E402
-from core import cuevana3w, futbollibre, host_extractors, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
+from core import cuevana3w, ffmpeg_bootstrap, futbollibre, host_extractors, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
 from core.queue_manager import CompressionJob, QueueManager  # noqa: E402
 from core.uploader import DirectLinkStore  # noqa: E402
@@ -657,6 +660,289 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
                 ])
 
         asyncio.run(_run())
+
+    def test_futbol_diaries_json_venezuela_time_and_http_hops(self) -> None:
+        self.assertEqual(futbollibre.DEFAULT_FUTBOL_BASE, "https://futbollibretvhd.org")
+        cfg_url = futbollibre.parse_futbol_config_js('export const AGENDA_URL = "https://api.wqxag.com/diaries.json";')
+        self.assertEqual(cfg_url, "https://api.wqxag.com/diaries.json")
+
+        enc_op1 = base64.urlsafe_b64encode(b"https://tvf90.com/1.php?stream=espn5").decode()
+        enc_op2 = base64.urlsafe_b64encode(b"https://tvf90.com/2.php?stream=espn5").decode()
+        diaries_payload = {
+            "data": [
+                {
+                    "id": 9001,
+                    "attributes": {
+                        "diary_description": "Championship:\nWest Bromwich vs Sheffield",
+                        "diary_hour": "15:00:00",
+                        "date_diary": "2026-12-18",
+                        "country": {"data": {"attributes": {"name": "Inglaterra"}}},
+                        "embeds": {
+                            "data": [
+                                {"id": 1, "attributes": {"embed_name": "ESPN 5", "embed_iframe": f"/embed/eventos.html?r={enc_op1}"}},
+                                {"id": 2, "attributes": {"embed_name": "ESPN 5 | OP2", "embed_iframe": f"/embed/eventos.html?r={enc_op2}"}},
+                            ]
+                        },
+                    },
+                }
+            ]
+        }
+        matches = futbollibre.parse_futbol_diaries_json(
+            json.dumps(diaries_payload),
+            base_url="https://futbollibrehoy.org",
+            target_tz="America/Caracas",
+        )
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].time_str, "16:00")
+        self.assertEqual(matches[0].sport, "INGLATERRA")
+        self.assertEqual(matches[0].channels[0].target_url, "https://tvf90.com/1.php?stream=espn5")
+        self.assertEqual(matches[0].channels[1].name, "ESPN 5 | OP2")
+
+        async def _fake_fetch(url: str, referer: str = "") -> str:
+            if "1.php" in url:
+                return '<html><body><iframe id="player-frame" src="/5.php?stream=espn5"></iframe></body></html>'
+            if "5.php" in url:
+                return '<script>var cfg = {"src":"https://stream-cdn.example.net/espn5/mono.m3u8"};</script>'
+            return ""
+
+        async def _run() -> None:
+            with patch.object(futbollibre, "_fetch_futbol_text", side_effect=_fake_fetch), \
+                 patch.object(futbollibre, "sniff_web_media", new=AsyncMock(side_effect=AssertionError("No debe abrir navegador"))):
+                res = await futbollibre.resolve_futbol_stream(
+                    matches[0].channels[0],
+                    match_title=matches[0].title,
+                    base_url="https://futbollibrehoy.org",
+                )
+            self.assertEqual(res.stream_url, "https://stream-cdn.example.net/espn5/mono.m3u8")
+            self.assertEqual(res.headers.get("Referer"), "https://tvf90.com/5.php?stream=espn5")
+            self.assertEqual(res.headers.get("Origin"), "https://tvf90.com")
+
+        asyncio.run(_run())
+
+    def test_futbol_auto_live_canal_op2_fallback_and_always_transcode(self) -> None:
+        default_args = rtmp_streamer.build_rtmp_ffmpeg_args(
+            "/usr/bin/ffmpeg",
+            "https://stream-cdn.example.net/live/mono.m3u8",
+            "rtmps://dc4-1.rtmp.t.me/s/",
+            "demo_key_998877",
+        )
+        self.assertIn("libx264", default_args)
+        self.assertIn("aac", default_args)
+        self.assertIn("yuv420p", default_args)
+        self.assertIn("scale=trunc(iw/2)*2:trunc(ih/2)*2", default_args)
+
+        registered_msgs: list[Any] = []
+        registered_cbs: list[Any] = []
+
+        class _FakeApp:
+            def on_message(self, flt):
+                def _dec(fn):
+                    registered_msgs.append(fn)
+                    return fn
+                return _dec
+
+            def on_callback_query(self, flt):
+                def _dec(fn):
+                    registered_cbs.append(fn)
+                    return fn
+                return _dec
+
+        class _FakeDB:
+            def __init__(self) -> None:
+                self.settings: dict[str, str] = {}
+
+            async def is_authorized(self, uid: int, owner_id: int) -> bool:
+                return uid == owner_id
+
+            async def get_setting(self, key: str, default: str = "") -> str:
+                return self.settings.get(key, default)
+
+            async def set_setting(self, key: str, value: str) -> None:
+                self.settings[key] = str(value)
+
+            async def get_effective_output_channel(self, uid: int, cfg: Any) -> tuple[int, str]:
+                return -100777888999, "Mi Canal Fútbol"
+
+        invoked_calls: list[str] = []
+
+        class _FakeRawNS:
+            class functions:
+                class phone:
+                    class CreateGroupCall:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                    class GetGroupCallStreamRtmpUrl:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                    class DiscardGroupCall:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                class channels:
+                    class GetFullChannel:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+        class _FakeUserClient:
+            async def resolve_peer(self, cid: int) -> str:
+                return f"peer:{cid}"
+
+            async def invoke(self, fn_obj: Any) -> Any:
+                cls_name = type(fn_obj).__name__
+                invoked_calls.append(cls_name)
+                if cls_name == "GetGroupCallStreamRtmpUrl":
+                    return MagicMock(url="rtmps://dc4-1.rtmp.t.me/s/", key="auto_key_123456")
+                if cls_name == "GetFullChannel":
+                    return MagicMock(full_chat=MagicMock(call="active_call_obj"))
+                return True
+
+        fake_user_session = MagicMock(is_connected=True, client=_FakeUserClient())
+        fake_app = _FakeApp()
+        fake_db = _FakeDB()
+        fake_cfg = MagicMock(owner_id=42, bin_dir=Path(tempfile.gettempdir()))
+        rtmp_mgr = rtmp_streamer.RtmpLiveManager(fake_cfg.bin_dir)
+
+        futbol_handlers.register_futbol_handlers(
+            fake_app, fake_cfg, fake_db, MagicMock(), rtmp_mgr, user_session=fake_user_session
+        )
+        cmd_fn = registered_msgs[0]
+        cb_fn = registered_cbs[0]
+
+        replies: list[str] = []
+
+        class _FakeMsg:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.from_user = MagicMock(id=42, username="owner")
+                self.chat = MagicMock(id=42)
+
+            async def reply_text(self, txt: str, **kwargs: Any) -> "_FakeMsg":
+                replies.append(txt)
+                return self
+
+            async def edit_text(self, txt: str, **kwargs: Any) -> "_FakeMsg":
+                replies.append(txt)
+                return self
+
+        match_obj = futbollibre.FutbolMatch(
+            match_id="m1",
+            sport="INGLATERRA",
+            title="Team A vs Team B",
+            time_str="16:00",
+            channels=[
+                futbollibre.FutbolChannelOption(name="ESPN 5", target_url="https://tvf90.com/1.php?stream=espn5"),
+                futbollibre.FutbolChannelOption(name="ESPN 5 | OP2", target_url="https://tvf90.com/2.php?stream=espn5"),
+            ],
+            is_live=True,
+        )
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 7771
+                self.returncode: int | None = None
+                self._done = asyncio.Event()
+                self.stderr = MagicMock()
+                self.stderr.read = AsyncMock(side_effect=self._read_err)
+
+            async def _read_err(self) -> bytes:
+                await self._done.wait()
+                return b""
+
+            def terminate(self) -> None:
+                self.returncode = 0
+                self._done.set()
+
+            def kill(self) -> None:
+                self.returncode = -9
+                self._done.set()
+
+            async def wait(self) -> int:
+                await self._done.wait()
+                return int(self.returncode or 0)
+
+        async def _fake_resolve(ch: futbollibre.FutbolChannelOption, **kwargs: Any) -> futbollibre.FutbolLiveStream:
+            if ch.name == "ESPN 5":
+                raise RuntimeError("OP1 caído")
+            return futbollibre.FutbolLiveStream(
+                channel_name=ch.name,
+                match_title=match_obj.title,
+                page_url="https://futbollibretvhd.org",
+                embed_url="https://tvf90.com/5.php?stream=espn5",
+                stream_url="https://stream-cdn.example.net/op2/mono.m3u8",
+                headers={"Referer": "https://tvf90.com/5.php?stream=espn5"},
+            )
+
+        async def _fake_exec(*argv: Any, **kwargs: Any) -> _FakeProc:
+            return _FakeProc()
+
+        async def _run() -> None:
+            with patch.object(futbol_handlers, "fetch_futbol_agenda", AsyncMock(return_value=("https://futbollibrehoy.org", [match_obj], []))):
+                await cmd_fn(fake_app, _FakeMsg("/futbol"))
+            self.assertIn("Hora Venezuela", replies[-1])
+            agenda_id = next(iter(futbol_handlers.pending_futbol_agendas.keys()))
+
+            cq = MagicMock()
+            cq.data = f"fut:play:{agenda_id}:0:0"
+            cq.from_user = MagicMock(id=42, username="owner")
+            cq.message = _FakeMsg("")
+            cq.answer = AsyncMock()
+
+            fake_hydro = sys.modules["hydrogram"]
+            orig_raw = getattr(fake_hydro, "raw", None)
+            fake_hydro.raw = _FakeRawNS
+            try:
+                with patch.object(futbol_handlers, "resolve_futbol_stream", side_effect=_fake_resolve), \
+                     patch.object(rtmp_streamer, "ensure_ffmpeg", return_value=("/usr/bin/ffmpeg", "")), \
+                     patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+                    await cb_fn(fake_app, cq)
+                    st = rtmp_mgr.get_status()
+                    self.assertIsNotNone(st)
+                    assert st is not None
+                    self.assertEqual(st.channel_name, "ESPN 5 | OP2")
+                    self.assertEqual(st.mode, "transcode")
+                    self.assertIn("Mi Canal Fútbol", replies[-1])
+                    self.assertIn("CreateGroupCall", invoked_calls)
+                    self.assertIn("GetGroupCallStreamRtmpUrl", invoked_calls)
+
+                    await cmd_fn(fake_app, _FakeMsg("/futbol stop"))
+                    self.assertIn("DiscardGroupCall", invoked_calls)
+            finally:
+                if futbol_handlers._ACTIVE_LIVE_WATCHER is not None:
+                    futbol_handlers._ACTIVE_LIVE_WATCHER.cancel()
+                    try:
+                        await futbol_handlers._ACTIVE_LIVE_WATCHER
+                    except asyncio.CancelledError:
+                        pass
+                if orig_raw is None:
+                    delattr(fake_hydro, "raw")
+                else:
+                    fake_hydro.raw = orig_raw
+
+        asyncio.run(_run())
+
+    def test_ffmpeg_bootstrap_run_streamed_cmd_closes_pipe_no_resource_warning(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            rc, out = ffmpeg_bootstrap._run_streamed_cmd(
+                [sys.executable, "-c", "print('hello-stream')"],
+                env={},
+                label="test-ok",
+                timeout=5,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("hello-stream", out)
+            rc_to, _ = ffmpeg_bootstrap._run_streamed_cmd(
+                [sys.executable, "-c", "import time; print('tick', flush=True); time.sleep(2)"],
+                env={},
+                label="test-timeout",
+                timeout=0,
+            )
+            self.assertEqual(rc_to, 124)
+            gc.collect()
+        pipe_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(pipe_warnings, [])
 
 
 if __name__ == "__main__":

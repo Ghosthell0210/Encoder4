@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import psutil
+
+logger = logging.getLogger("hydrocompress.module_auditor")
 
 from config import BotConfig
 from core.archive_tools import resolve_workspace_path
@@ -190,8 +193,8 @@ def collect_antiflood_snapshot(config: BotConfig, queue_mgr: Any | None = None) 
                 udp_count += 1
             else:
                 tcp_count += 1
-    except Exception:
-        pass
+    except Exception as conn_exc:
+        logger.warning("Inspección de conexiones de red falló en auditor: %s", conn_exc)
 
     dht_on = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
     return {

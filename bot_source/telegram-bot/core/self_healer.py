@@ -94,6 +94,7 @@ class SelfHealingSupervisor:
         self._last_loop_alert_at: float = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._error_log_handler: logging.Handler | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         self.incident_reporter = IncidentReporter(
             data_dir=config.data_dir,
@@ -115,10 +116,22 @@ class SelfHealingSupervisor:
                 loop = asyncio.get_running_loop()
         if loop is not None and not loop.is_closed():
             def _enqueue() -> None:
-                asyncio.create_task(self.db.record_agent_incident(incident))
+                t = asyncio.create_task(self.db.record_agent_incident(incident))
+                self._bg_tasks.add(t)
 
-            with contextlib.suppress(Exception):
+                def _done_inc(done_t: asyncio.Task[Any]) -> None:
+                    self._bg_tasks.discard(done_t)
+                    if not done_t.cancelled():
+                        exc = done_t.exception()
+                        if exc is not None:
+                            logger.warning("Error persistiendo incidente en DB: %s", exc)
+
+                t.add_done_callback(_done_inc)
+
+            try:
                 loop.call_soon_threadsafe(_enqueue)
+            except Exception as exc:
+                logger.warning("No se pudo encolar persistencia de incidente: %s", exc)
 
     def report_incident(
         self,
@@ -172,8 +185,8 @@ class SelfHealingSupervisor:
                         traceback_text=tb_text,
                         extra_context={"logger_level": record.levelname, "lineno": record.lineno},
                     )
-                except Exception:
-                    pass
+                except Exception as emit_exc:
+                    logger.warning("Captura de incidente en logger falló: %s", emit_exc)
 
         handler = _IncidentLogHandler(level=logging.ERROR)
         logging.getLogger().addHandler(handler)

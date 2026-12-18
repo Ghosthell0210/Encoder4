@@ -184,8 +184,8 @@ async def _stream_with_browser_cookies(
             CurlOpt.LOW_SPEED_LIMIT: 1024,
             CurlOpt.LOW_SPEED_TIME: 90,
         }
-    except Exception:
-        pass
+    except Exception as opt_exc:
+        logger.warning("No se pudo configurar CurlOpt en GoFile: %s", opt_exc)
 
     try:
         async with AsyncSession(**sess_kw) as sess:
@@ -436,8 +436,8 @@ async def download_gofile_via_browser(
                                     await loc.click(timeout=2000)
                                     clicked_ui = True
                                     break
-                            except Exception:
-                                pass
+                            except Exception as click_exc:
+                                logger.warning("Click en selector GoFile (%s) falló: %s", sel, click_exc)
                     if not clicked_ui:
                         await page.evaluate(
                             """(href) => {
@@ -717,8 +717,8 @@ async def download_via_browser_click(
                         try:
                             if await loc.count() > 0 and await loc.is_visible():
                                 await loc.click(timeout=2000)
-                        except Exception:
-                            pass
+                        except Exception as click_exc:
+                            logger.warning("Click en selector MediaFire/GoFile (%s) falló: %s", sel, click_exc)
                     if dl_started.is_set():
                         break
                     if on_progress and attempt % 3 == 0:

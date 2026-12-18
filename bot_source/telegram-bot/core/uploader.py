@@ -543,6 +543,39 @@ async def _get_shared_uploader_curl_session() -> Any | None:
     return sess
 
 
+async def close_shared_uploader_sessions() -> None:
+    for loop in list(_SHARED_UPL_AIOHTTP.keys()):
+        sess = _SHARED_UPL_AIOHTTP.pop(loop, None)
+        if sess is not None and not getattr(sess, "closed", True):
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión aiohttp de uploader: %s", exc)
+    for loop in list(_SHARED_UPL_CURL.keys()):
+        sess = _SHARED_UPL_CURL.pop(loop, None)
+        if sess is not None:
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.warning("Error cerrando sesión curl_cffi de uploader: %s", exc)
+
+
+_UPL_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_uploader_task(task: asyncio.Task[Any], label: str) -> None:
+    _UPL_BG_TASKS.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        _UPL_BG_TASKS.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.warning("Tarea en segundo plano (%s) falló: %s", label, exc)
+
+    task.add_done_callback(_done)
+
+
 async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
     url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
@@ -621,8 +654,8 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                     return res_p
     except ValueError:
         raise
-    except Exception:
-        pass
+    except Exception as head_exc:
+        logger.warning("HEAD directo con aiohttp falló (%s): %s", urlparse(url).hostname or "", head_exc)
 
     if not saw_non_media_200 and has_curl_cffi():
         try:
@@ -2730,8 +2763,8 @@ async def _stream_direct_http_or_curl(
                     CurlOpt.LOW_SPEED_LIMIT: 1024,
                     CurlOpt.LOW_SPEED_TIME: 120,
                 }
-            except Exception:
-                pass
+            except Exception as opt_exc:
+                logger.warning("No se pudo configurar CurlOpt en descarga directa: %s", opt_exc)
             async with AsyncSession(**sess_kw) as sess:
                 for attempt in range(4):
                     resume_from = out_path.stat().st_size if out_path.is_file() else 0
@@ -3489,8 +3522,8 @@ async def _sort_candidates_by_resolution_and_size(
                     ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=3.0)
                     if ok and clen > 0:
                         return (idx, clen)
-                except Exception:
-                    pass
+                except Exception as probe_exc:
+                    logger.warning("Sondeo HEAD de candidato falló (%s): %s", urlparse(cand_url).hostname or "", probe_exc)
         return (idx, 0)
 
     for i, c in enumerate(candidates):
@@ -3515,8 +3548,8 @@ async def _sort_candidates_by_resolution_and_size(
             if isinstance(res, tuple):
                 idx, clen = res
                 meta[idx]["size"] = clen
-    except Exception:
-        pass
+    except Exception as gather_exc:
+        logger.warning("Fallo recopilando tamaños de candidatos: %s", gather_exc)
 
     def _sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
         if item["is_preview"]:
@@ -3855,8 +3888,8 @@ async def download_from_url(
                         _sig = _insp.signature(_stream_direct_http_or_curl)
                         if "allow_multirange" in _sig.parameters:
                             retry_kw["allow_multirange"] = False
-                    except Exception:
-                        pass
+                    except Exception as sig_exc:
+                        logger.warning("No se pudo inspeccionar firma de _stream_direct_http_or_curl: %s", sig_exc)
                     return await _stream_direct_http_or_curl(
                         ref_url,
                         out_file,
@@ -4627,8 +4660,8 @@ async def download_from_url(
                             tor_kw["metadata_timeout_sec"] = 35.0
                         if has_direct_or_embed and "stall_timeout_sec" in tor_sig.parameters:
                             tor_kw["stall_timeout_sec"] = 90.0
-                    except Exception:
-                        pass
+                    except Exception as sig_exc:
+                        logger.warning("No se pudo inspeccionar firma de download_torrent_or_magnet: %s", sig_exc)
 
                     tor_res = await download_torrent_or_magnet(
                         mag_u,
@@ -6324,8 +6357,8 @@ class DirectLinkStore:
                             return self.get_effective_base_url()
                     except Exception:
                         continue
-        except Exception:
-            pass
+        except Exception as ip_exc:
+            logger.warning("Detección automática de IP pública falló: %s", ip_exc)
         return self.get_effective_base_url()
 
     async def test_public_reachability(self, base_url: str = "") -> tuple[bool, int, str]:
@@ -6389,7 +6422,7 @@ class DirectLinkStore:
             getattr(self.config, "direct_link_port_source", "default"),
         )
         if not self._public_base_url and not self.detected_public_ip:
-            asyncio.create_task(self.auto_detect_public_url())
+            _track_uploader_task(asyncio.create_task(self.auto_detect_public_url()), "auto_detect_public_url")
 
     async def stop(self) -> None:
         if self._runner is not None:

@@ -100,7 +100,7 @@ def build_rtmp_ffmpeg_args(
     stream_key: str,
     *,
     headers: dict[str, str] | None = None,
-    transcode: bool = False,
+    transcode: bool = True,
 ) -> list[str]:
     """Construye la lista segura de argumentos `FFmpeg` (sin shell) para retransmitir HLS -> RTMP."""
     valid_hls = _validate_external_url(hls_url)
@@ -113,13 +113,15 @@ def build_rtmp_ffmpeg_args(
         "-hide_banner",
         "-loglevel",
         "warning",
-        "-re",
+        "-fflags",
+        "+genpts",
     ]
     hdr_blob = _format_ffmpeg_headers(headers)
     if hdr_blob:
         args.extend(["-headers", hdr_blob])
 
     args.extend([
+        "-re",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
@@ -129,14 +131,19 @@ def build_rtmp_ffmpeg_args(
 
     if transcode:
         args.extend([
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-tune", "zerolatency",
+            "-profile:v", "main",
+            "-level", "4.0",
             "-b:v", "2500k",
             "-maxrate", "2500k",
             "-bufsize", "5000k",
             "-pix_fmt", "yuv420p",
             "-g", "60",
+            "-keyint_min", "60",
+            "-sc_threshold", "0",
             "-c:a", "aac",
             "-b:a", "128k",
             "-ar", "44100",
@@ -159,7 +166,7 @@ class RtmpStreamState:
     stream_key_masked: str
     pid: int = 0
     started_at: float = 0.0
-    mode: str = "copy"
+    mode: str = "transcode"
     reconnects: int = 0
     active: bool = False
     last_error: str = ""
@@ -248,12 +255,12 @@ class RtmpLiveManager:
                 rtmp_url_masked=mask_url_credentials(valid_rtmp, valid_key),
                 stream_key_masked=mask_stream_key(valid_key),
                 started_at=time.monotonic(),
-                mode="copy",
+                mode="transcode",
                 active=True,
             )
             self._state = state
 
-            async def _spawn(transcode: bool) -> asyncio.subprocess.Process:
+            async def _spawn(transcode: bool = True) -> asyncio.subprocess.Process:
                 argv = build_rtmp_ffmpeg_args(
                     ffmpeg_bin,
                     valid_hls,
@@ -269,10 +276,10 @@ class RtmpLiveManager:
                     stderr=asyncio.subprocess.PIPE,
                 )
 
-            self._proc = await _spawn(transcode=False)
+            self._proc = await _spawn(transcode=True)
             state.pid = int(self._proc.pid or 0)
             logger.info(
-                "Transmisión RTMP iniciada | id=%s | canal=%s | pid=%s | key=%s",
+                "Transmisión RTMP (H.264/AAC) iniciada | id=%s | canal=%s | pid=%s | key=%s",
                 state.stream_id,
                 state.channel_name,
                 state.pid,
@@ -281,7 +288,6 @@ class RtmpLiveManager:
 
             async def _watch_ffmpeg() -> None:
                 try:
-                    used_transcode = False
                     retries = 0
                     while not self._stop_requested and self._proc is not None:
                         proc = self._proc
@@ -295,18 +301,6 @@ class RtmpLiveManager:
                         masked_err = mask_url_credentials(err_txt, valid_key)
                         tail_err = masked_err.splitlines()[-1][:180] if masked_err else f"FFmpeg salió con código {rc}"
                         state.last_error = tail_err
-                        uptime = time.monotonic() - state.started_at
-                        if not used_transcode and uptime < 18.0:
-                            used_transcode = True
-                            state.mode = "transcode"
-                            state.reconnects += 1
-                            logger.warning(
-                                "RTMP copy falló (%s), reintentando con transcodificación H.264/AAC...",
-                                tail_err,
-                            )
-                            self._proc = await _spawn(transcode=True)
-                            state.pid = int(self._proc.pid or 0)
-                            continue
                         if retries < 2:
                             retries += 1
                             state.reconnects += 1
@@ -318,7 +312,7 @@ class RtmpLiveManager:
                             await asyncio.sleep(2.5)
                             if self._stop_requested:
                                 break
-                            self._proc = await _spawn(transcode=used_transcode)
+                            self._proc = await _spawn(transcode=True)
                             state.pid = int(self._proc.pid or 0)
                             continue
                         logger.warning("Transmisión RTMP finalizada con error: %s", tail_err)

@@ -1695,8 +1695,8 @@ async def _probe_binary_redirect(
                     clen = int(resp.headers.get("content-length") or 0) if str(resp.headers.get("content-length") or "").isdigit() else 0
                     cdisp = resp.headers.get("content-disposition") or ""
                     return str(resp.url or url), clen, cdisp
-        except Exception:
-            pass
+        except Exception as curl_exc:
+            logger.warning("HEAD curl_cffi en apk_stores falló: %s", curl_exc)
     try:
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
@@ -1706,8 +1706,8 @@ async def _probe_binary_redirect(
                     clen = int(resp.headers.get("Content-Length") or 0) if str(resp.headers.get("Content-Length") or "").isdigit() else 0
                     cdisp = resp.headers.get("Content-Disposition") or ""
                     return str(resp.url), clen, cdisp
-    except Exception:
-        pass
+    except Exception as aio_exc:
+        logger.warning("HEAD aiohttp en apk_stores falló: %s", aio_exc)
     return "", 0, ""
 
 

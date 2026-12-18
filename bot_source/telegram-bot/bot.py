@@ -56,8 +56,8 @@ try:
         if "1.1.1.1" not in _r_content and "8.8.8.8" not in _r_content:
             with open("/etc/resolv.conf", "a", encoding="utf-8") as _wf:
                 _wf.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
-except Exception:
-    pass
+except Exception as _resolv_exc:
+    logging.getLogger("hydrocompress").warning("No se pudo ajustar /etc/resolv.conf: %s", _resolv_exc)
 
 _py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
 for _site_cand in (
@@ -94,8 +94,12 @@ from core.ffmpeg_bootstrap import (
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.books_search import close_shared_books_sessions
+from core.compucalitv import close_shared_compucalitv_sessions
 from core.cuevana3w import close_shared_cuevana3w_sessions
 from core.futbollibre import close_shared_futbol_sessions
+from core.gamezfull import close_shared_gamezfull_sessions
+from core.host_extractors import close_shared_host_sessions
+from core.mega_mkv import close_shared_megamkv_sessions
 from core.olympus_manga import close_shared_olympus_sessions
 from core.rtmp_streamer import RtmpLiveManager
 from core.submanhwa import close_shared_submanhwa_sessions
@@ -105,7 +109,7 @@ from core.logger_setup import setup_logging
 from core.module_auditor import ModuleAuditor
 from core.queue_manager import QueueManager
 from core.self_healer import RESTART_EXIT_CODE, SelfHealingSupervisor
-from core.uploader import DirectLinkStore
+from core.uploader import DirectLinkStore, close_shared_uploader_sessions
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.books_handlers import register_books_handlers
@@ -459,7 +463,7 @@ async def main() -> None:
     register_pcgames_handlers(app, config, db, queue_mgr)
     register_books_handlers(app, config, db, queue_mgr)
     register_manga_handlers(app, config, db, queue_mgr)
-    register_futbol_handlers(app, config, db, queue_mgr, rtmp_manager)
+    register_futbol_handlers(app, config, db, queue_mgr, rtmp_manager, user_session=user_session)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
@@ -532,6 +536,11 @@ async def main() -> None:
         await close_shared_futbol_sessions()
         await close_shared_submanhwa_sessions()
         await close_shared_olympus_sessions()
+        await close_shared_host_sessions()
+        await close_shared_gamezfull_sessions()
+        await close_shared_compucalitv_sessions()
+        await close_shared_megamkv_sessions()
+        await close_shared_uploader_sessions()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

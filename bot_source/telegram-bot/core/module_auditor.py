@@ -26,7 +26,6 @@ from core.ffmpeg_bootstrap import (
     build_disk_safe_env,
     find_missing_shared_libs,
     has_curl_cffi,
-    has_libtorrent,
     has_mega_crypto,
     has_tgcrypto,
     verify_playwright_readiness,
@@ -34,7 +33,6 @@ from core.ffmpeg_bootstrap import (
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import get_host_health_snapshot, identify_file_host
 from core.series_extractor import SeriesEpisode, parse_series_season_episode
-from core.torrent_downloader import is_magnet_link
 from core.ui_helpers import DIVIDER, safe_code
 from core.web_sniffer import (
     detect_chapters_from_candidates,
@@ -143,7 +141,7 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "modules = [\n"
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
-        "  'core.host_extractors', 'core.torrent_downloader', 'core.web_sniffer',\n"
+        "  'core.host_extractors', 'core.web_sniffer',\n"
         "  'core.unified_search', 'core.animeflv', 'core.mega_mkv', 'core.gamezfull', 'core.dodi_repacks', 'core.books_search', 'core.submanhwa', 'sites.registry', 'sites.compucalitv', 'sites.mega_mkv', 'sites.animeyt', 'sites.animeflv', 'sites.gamezfull_site', 'sites.dodi_site',\n"
         "  'core.incident_reporter', 'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"
         "  'core.ui_helpers', 'core.user_session', 'core.module_auditor',\n"
@@ -196,7 +194,6 @@ def collect_antiflood_snapshot(config: BotConfig, queue_mgr: Any | None = None) 
     except Exception as conn_exc:
         logger.warning("Inspección de conexiones de red falló en auditor: %s", conn_exc)
 
-    dht_on = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
     return {
         "max_concurrent_jobs": int(getattr(queue_mgr, "concurrency_limit", getattr(config, "max_concurrent_jobs", 1))),
         "mtproto_sockets": int(getattr(config, "fast_transfer_sockets", 4)),
@@ -204,9 +201,7 @@ def collect_antiflood_snapshot(config: BotConfig, queue_mgr: Any | None = None) 
         "tgcrypto_active": bool(has_tgcrypto()),
         "http_workers": 6,
         "ytdlp_fragments": 8,
-        "torrent_dht": dht_on,
-        "torrent_utp": False,
-        "torrent_max_peers": 30,
+        "torrents_disabled": True,
         "tcp_connections": tcp_count,
         "udp_connections": udp_count,
         "threads": thread_count,
@@ -246,7 +241,6 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
         "tgcrypto": has_tgcrypto(),
         "curl_cffi": has_curl_cffi(),
         "mega_crypto": has_mega_crypto(),
-        "libtorrent": has_libtorrent(),
         "playwright_pkg": pkg_ok,
         "chromium_exe": str(exe_path) if exe_path else "",
         "pw_root": str(pw_root),
@@ -257,14 +251,12 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
 
 def format_antiflood_report(snap: dict[str, Any]) -> str:
     tg_lbl = "ACTIVO (C-ext rápida)" if snap.get("tgcrypto_active") else "INACTIVO (AES Python lento)"
-    dht_lbl = "ON" if snap.get("torrent_dht") else "OFF"
-    utp_lbl = "ON" if snap.get("torrent_utp") else "OFF"
     return (
         "[ANTIFLOOD & VELOCIDAD]\n"
         f"  Trabajos simultáneos : {snap['max_concurrent_jobs']} (estricto secuencial)\n"
         f"  MTProto Telegram     : máx {snap['mtproto_sockets']} sockets / {snap['mtproto_workers']} en vuelo · TgCrypto={tg_lbl}\n"
         f"  Web HTTP / yt-dlp    : {snap['http_workers']} rangos / {snap['ytdlp_fragments']} fragmentos\n"
-        f"  Torrents P2P         : DHT={dht_lbl} · uTP={utp_lbl} · máx {snap['torrent_max_peers']} peers TCP\n"
+        "  Torrents P2P         : DESACTIVADOS\n"
         f"  Proceso actual (PID) : TCP={snap['tcp_connections']} · UDP={snap['udp_connections']} · Hilos={snap['threads']}"
     )
 
@@ -280,7 +272,7 @@ def format_doctor_report(doc: dict[str, Any]) -> str:
         f"  Python / Disco       : v{doc['python']} · escritura={'OK' if doc['disk_writable'] else 'ERROR'}\n"
         f"  TMPDIR fuera /tmp    : {'OK' if doc['tmp_outside_ram'] else 'AVISO'} ({doc['tmpdir']})\n"
         f"  Binarios multimedia  : FFmpeg={_yn(doc['ffmpeg'])} · yt-dlp={_yn(doc['ytdlp'])} · 7zz={_yn(doc['sevenzip'])}\n"
-        f"  Paquetes clave       : TgCrypto={_yn(doc['tgcrypto'])} · curl-cffi={_yn(doc['curl_cffi'])} · MegaAES={_yn(doc['mega_crypto'])} · libtorrent={_yn(doc['libtorrent'])}\n"
+        f"  Paquetes clave       : TgCrypto={_yn(doc['tgcrypto'])} · curl-cffi={_yn(doc['curl_cffi'])} · MegaAES={_yn(doc['mega_crypto'])}\n"
         f"  Playwright/Chromium  : pkg={_yn(doc['playwright_pkg'])} · exe={'OK' if doc['chromium_exe'] else 'FALTA'} · libs={so_lbl}"
     )
 
@@ -410,15 +402,11 @@ class ModuleAuditor:
         async def chk_downloaders() -> tuple[CheckStatus, str]:
             yt = await asyncio.to_thread(_detect_ytdlp, self.config.bin_dir)
             curl_ok = await asyncio.to_thread(has_curl_cffi)
-            lt_ok = has_libtorrent()
-            mag_ok = is_magnet_link("magnet:?xt=urn:btih:0123456789abcdef")
             if not yt:
                 return "fail", "yt-dlp no disponible"
-            if not mag_ok:
-                return "fail", "Detector magnet falló"
             extras = [
                 f"curl-cffi={'OK' if curl_ok else 'no'}",
-                f"libtorrent={'OK' if lt_ok else 'bajo demanda'}",
+                "torrents=desactivados",
             ]
             return "ok", f"yt-dlp activo ({', '.join(extras)})"
 
@@ -506,7 +494,7 @@ class ModuleAuditor:
             snap = await asyncio.to_thread(collect_antiflood_snapshot, self.config, self.queue_mgr)
             base_txt = (
                 f"1 trabajo · {snap['mtproto_sockets']} sockets/{snap['mtproto_workers']} partes · "
-                f"DHT={'ON' if snap['torrent_dht'] else 'OFF'} · TCP={snap['tcp_connections']}/UDP={snap['udp_connections']}"
+                f"P2P=OFF · TCP={snap['tcp_connections']}/UDP={snap['udp_connections']}"
             )
             if not snap["tgcrypto_active"]:
                 return "warn", f"TgCrypto inactivo (subida limitada) · {base_txt}"
@@ -517,7 +505,7 @@ class ModuleAuditor:
             ("SQLite y Tablas", "Núcleo", chk_database),
             ("FFmpeg / Codecs", "Multimedia", chk_ffmpeg),
             ("Extractores de Hosts", "Descargas", chk_hosts),
-            ("yt-dlp & Torrents", "Descargas", chk_downloaders),
+            ("yt-dlp y HTTP", "Descargas", chk_downloaders),
             ("Explorador /ls & 7zz", "Archivos", chk_archives),
             ("Sniffer Web & Caps", "Streaming", chk_sniffer),
             ("Cola FIFO Workers", "Servicios", chk_queue),

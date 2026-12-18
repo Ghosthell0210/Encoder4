@@ -88,7 +88,6 @@ def register_admin_handlers(
 
         net_snap = await asyncio.to_thread(collect_antiflood_snapshot, config, queue_mgr)
         tg_badge = "TgCrypto OK" if net_snap["tgcrypto_active"] else "TgCrypto FALTA"
-        dht_badge = "DHT=ON" if net_snap["torrent_dht"] else "DHT=OFF"
 
         http_line = "Apagado"
         if direct_store is not None and hasattr(direct_store, "status_summary"):
@@ -111,7 +110,7 @@ def register_admin_handlers(
             f"├ **CPU:** `{telem.cpu_pct:.1f}%` (`{threads} hilos`) · **Bot RAM:** `{human_size(telem.bot_ram_bytes)}`\n"
             f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
             f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
-            f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · {dht_badge} (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
+            f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · P2P=OFF (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
             f"├ **Servidor HTTP /ls:** `{safe_code(http_line, 64)}`\n"
             f"├ **Proxies Web:** `{safe_code(px_label, 52)}`\n"

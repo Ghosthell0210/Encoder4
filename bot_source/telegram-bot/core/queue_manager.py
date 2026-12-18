@@ -55,7 +55,7 @@ from core.media_tools import (
     verify_video_segment,
 )
 from core.resource_monitor import JobResourceMonitor, OwnerTelemetry, quick_owner_telemetry
-from core.torrent_downloader import download_torrent_or_magnet, is_magnet_link
+from core.net_guard import TORRENT_DISABLED_MSG, is_magnet_link
 try:
     from core.compucalitv import (
         fetch_compucalitv_post,
@@ -2000,51 +2000,7 @@ class QueueManager:
                         on_progress=_dvr_prog,
                     )
                 elif is_magnet_link(job.source_url) or job.source_url.lower().endswith(".torrent"):
-                    job.stage = "Descargando Torrent/Magnet"
-                    tor_tracker = TransferProgressTracker()
-                    await updater.update(
-                        format_progress_card(
-                            title="🧲 **Conectando a red BitTorrent...**",
-                            filename=job.filename,
-                            speed_text="Buscando peers...",
-                            resolution=res_lbl,
-                            job_id=job.job_id,
-                            owner_telemetry=self._owner_telemetry(job),
-                        ),
-                        reply_markup=build_job_cancel_keyboard(job.job_id),
-                        force=True,
-                    )
-
-                    async def _tor_prog(done: int, total: int, rate: float, peers: int, seeds: int) -> None:
-                        pct = (done / total * 100.0) if total > 0 else 0.0
-                        spd_bps, eta_s = tor_tracker.update(done, total, reported_speed=rate)
-                        spd_txt = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
-                        await updater.update(
-                            format_progress_card(
-                                title="🧲 **Descargando Torrent...**",
-                                filename=job.filename,
-                                percent=pct,
-                                done_bytes=done,
-                                total_bytes=total,
-                                speed_text=spd_txt,
-                                eta_sec=eta_s,
-                                resolution=res_lbl,
-                                extra_line=f"**Seeds:** `{seeds}` · **Peers:** `{peers}`",
-                                job_id=job.job_id,
-                                owner_telemetry=self._owner_telemetry(job),
-                            ),
-                            reply_markup=build_job_cancel_keyboard(job.job_id),
-                        )
-
-                    tor_res = await download_torrent_or_magnet(
-                        job.source_url,
-                        job_dir / "torrent",
-                        self._free_disk_bytes,
-                        cancel_event=job.cancel_event,
-                        on_progress=_tor_prog,
-                    )
-                    input_path = tor_res.files[0]
-                    job.filename = input_path.name
+                    raise RuntimeError(TORRENT_DISABLED_MSG)
                 else:
                     job.stage = "Descargando desde URL"
                     url_tracker = TransferProgressTracker()

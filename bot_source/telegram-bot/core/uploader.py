@@ -252,7 +252,6 @@ from core.mega_dl import (
     parse_mega_url,
     probe_mega,
 )
-from core.torrent_downloader import download_torrent_or_magnet
 from core.web_sniffer import (
     _validate_external_url,
     extract_media_resolution_hint,
@@ -3680,7 +3679,7 @@ async def download_from_url(
 
             if pref_url:
                 if pref_url.lower().startswith("magnet:?"):
-                    host_urls, embeds, magnet_urls = [], [], [pref_url]
+                    raise RuntimeError("Las descargas Torrent / Magnet están desactivadas en este bot.")
                 elif pref_url in embed_url_set:
                     host_urls, embeds, magnet_urls = [], [pref_url], []
                 else:
@@ -4335,41 +4334,8 @@ async def download_from_url(
                     host_embed_errs.append(msg_h)
                     return None
 
-            async def _try_ccv_magnet(mag_u: str) -> Path | None:
-                attempted_urls.add(mag_u.strip())
-                try:
-                    def _free_b() -> int:
-                        return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
-
-                    tor_kw: dict[str, Any] = {"cancel_event": cancel_event}
-                    try:
-                        tor_sig = inspect.signature(download_torrent_or_magnet)
-                        if has_direct_or_embed and "metadata_timeout_sec" in tor_sig.parameters:
-                            tor_kw["metadata_timeout_sec"] = 35.0
-                        if has_direct_or_embed and "stall_timeout_sec" in tor_sig.parameters:
-                            tor_kw["stall_timeout_sec"] = 90.0
-                    except Exception as sig_exc:
-                        logger.warning("No se pudo inspeccionar firma de download_torrent_or_magnet: %s", sig_exc)
-
-                    tor_res = await download_torrent_or_magnet(
-                        mag_u,
-                        dest_dir / "torrent_ccv",
-                        _free_b,
-                        **tor_kw,
-                    )
-                    if tor_res.files:
-                        return tor_res.files[0]
-                except JobCancelledError:
-                    raise
-                except Exception as exc:
-                    msg_m = str(exc)[:100]
-                    ccv_errs.append(msg_m)
-                    magnet_errs.append(msg_m)
-                return None
-
             max_hosts = 1 if pref_url else 10
             max_embeds = 1 if pref_url else 6
-            max_magnets = 1 if (pref_url or has_direct_or_embed) else 2
 
             for h_u in host_urls[:max_hosts]:
                 res = await _try_ccv_host(h_u)
@@ -4381,16 +4347,9 @@ async def download_from_url(
                 res = await _try_ccv_embed(e_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
-            for mag_u in magnet_urls[:max_magnets]:
-                await _emit_stage("Probando respaldo Magnet...")
-                res = await _try_ccv_magnet(mag_u)
-                if res is not None:
-                    return _apply_curated_filename(res, ccv_post.title, filename_hint)
 
             if host_embed_errs:
                 summary_err = " · ".join(host_embed_errs[:4])
-                if magnet_errs:
-                    summary_err += " (+ magnet sin semillas)"
                 tail_ccv = summary_err[:320]
             elif ccv_errs:
                 tail_ccv = ccv_errs[-1][:240]
@@ -5247,40 +5206,7 @@ async def download_from_url(
                     raise JobCancelledError("Descarga cancelada por el usuario.")
                 try:
                     if opt.kind == "torrent":
-                        await _emit_stage(f"Descargando torrent ({opt.label})...")
-
-                        def _free_gz_b() -> int:
-                            return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
-
-                        tor_res = await download_torrent_or_magnet(
-                            opt.urls[0],
-                            dest_dir / f"gz_tor_{secrets.token_hex(2)}",
-                            _free_gz_b,
-                            cancel_event=cancel_event,
-                        )
-                        tor_files = [Path(f) for f in (tor_res.files or []) if Path(f).is_file()]
-                        if not tor_files:
-                            raise RuntimeError("el torrent no descargó archivos")
-                        if len(tor_files) == 1:
-                            only_tf = tor_files[0]
-                            if is_archive_file(only_tf):
-                                ext_tf, _ = await _extract_gamezfull_archive(only_tf)
-                                if ext_tf is not None:
-                                    return _apply_gz_filename(ext_tf)
-                            return _apply_gz_filename(only_tf)
-                        # Múltiples archivos en torrent: empaquetar rápido sin recompresión si no es RAR multiparte
-                        arc_first = next((p for p in tor_files if is_archive_file(p)), None)
-                        if arc_first is not None:
-                            ext_tf, _ = await _extract_gamezfull_archive(arc_first)
-                            if ext_tf is not None:
-                                return _apply_gz_filename(ext_tf)
-                        bundle_t = dest_dir / _pc_fn_builder(
-                            gz_post.title, release_tag=gz_post.release_tag, ext=".zip"
-                        )
-                        with zipfile.ZipFile(bundle_t, "w", compression=zipfile.ZIP_STORED) as zf:
-                            for tf in tor_files:
-                                zf.write(tf, arcname=tf.name)
-                        return bundle_t
+                        continue
 
                     if len(opt.urls) > 1:
                         parts_dir = dest_dir / f"gz_parts_{secrets.token_hex(3)}"

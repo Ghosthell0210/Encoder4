@@ -7,9 +7,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import logging
 import random
+import re
 import time
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 import aiohttp
 
@@ -535,3 +536,28 @@ async def test_proxy_connectivity(proxy_url: str, timeout_sec: float = 8.0) -> t
         ms = int((time.monotonic() - t0) * 1000)
         detail = str(exc).replace(valid_proxy, mask_proxy_url(valid_proxy))[:140]
         return False, ms, detail or type(exc).__name__
+
+
+TORRENT_DISABLED_MSG = (
+    "Las descargas Torrent / Magnet están desactivadas en este bot."
+)
+MAGNET_REGEX = re.compile(r"^magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}", re.IGNORECASE)
+
+
+def is_magnet_link(text: str) -> bool:
+    """Devuelve True si el texto es un enlace magnet válido."""
+    return bool(MAGNET_REGEX.match((text or "").strip()))
+
+
+def is_torrent_url(url: str) -> bool:
+    """Devuelve True si la URL apunta a un archivo .torrent."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+        path = unquote(parsed.path or "").lower()
+    except Exception:
+        path = raw.split("?", 1)[0].lower()
+    return path.endswith(".torrent")
+

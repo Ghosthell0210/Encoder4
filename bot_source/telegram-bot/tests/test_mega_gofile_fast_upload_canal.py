@@ -993,9 +993,9 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
             self.assertLess(spd_cur, 4 * 1024 * 1024)
             self.assertGreater(spd_cur, 1.5 * 1024 * 1024)
 
-    def test_fast_transfer_4_sockets_1mib_download_and_no_dht_utp(self) -> None:
+    def test_fast_transfer_4_sockets_1mib_download_and_torrents_disabled(self) -> None:
         import os
-        from core import torrent_downloader
+        from core import net_guard
 
         with tempfile.TemporaryDirectory() as td:
             env_patch = {
@@ -1007,7 +1007,6 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
                 "DATA_DIR": td,
                 "WORK_DIR": td,
                 "LINKS_DIR": td,
-                "TORRENT_ENABLE_DHT": "0",
             }
             with mock.patch.dict(os.environ, env_patch, clear=False):
                 os.environ.pop("FAST_TRANSFER_WORKERS", None)
@@ -1112,53 +1111,12 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
 
         asyncio.run(_check_pool())
 
-        # Verifica que libtorrent arranque sin DHT ni uTP y tope 30 peers / 8 conn/s
-        captured_settings: list[dict] = []
-
-        class _FakeHandle:
-            def status(self):
-                return types.SimpleNamespace(has_metadata=False)
-
-        class _FakeLT:
-            class storage_mode_t:
-                storage_mode_sparse = 0
-
-            @staticmethod
-            def session(settings: dict):
-                captured_settings.append(dict(settings))
-                return types.SimpleNamespace(
-                    add_torrent=lambda _p: _FakeHandle(),
-                    remove_torrent=lambda _h: None,
-                )
-
-            @staticmethod
-            def parse_magnet_uri(_s: str):
-                return types.SimpleNamespace(save_path="", storage_mode=0)
-
-        async def _check_torrent() -> None:
-            cancel_ev = asyncio.Event()
-            cancel_ev.set()
-            with (
-                mock.patch.object(torrent_downloader, "has_libtorrent", return_value=True),
-                mock.patch.dict(sys.modules, {"libtorrent": _FakeLT}),
-                tempfile.TemporaryDirectory() as td,
-            ):
-                with self.assertRaises(torrent_downloader.JobCancelledError):
-                    await torrent_downloader.download_torrent_or_magnet(
-                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-                        Path(td),
-                        lambda: 10 * 1024**3,
-                        cancel_ev,
-                    )
-
-        asyncio.run(_check_torrent())
-        self.assertEqual(len(captured_settings), 1)
-        st = captured_settings[0]
-        self.assertFalse(st["enable_dht"])
-        self.assertFalse(st["enable_outgoing_utp"])
-        self.assertFalse(st["enable_incoming_utp"])
-        self.assertEqual(st["connections_limit"], 30)
-        self.assertEqual(st["connection_speed"], 8)
+        # Verifica detección de magnet y .torrent para bloqueo explícito
+        self.assertTrue(net_guard.is_magnet_link("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+        self.assertFalse(net_guard.is_magnet_link("https://example.com/video.mp4"))
+        self.assertTrue(net_guard.is_torrent_url("https://example.com/file.torrent?dl=1"))
+        self.assertFalse(net_guard.is_torrent_url("https://example.com/file.mp4"))
+        self.assertIn("desactivadas", net_guard.TORRENT_DISABLED_MSG.lower())
 
     def test_doctor_antiflood_diagnostics_and_fatal_supervisor_stop(self) -> None:
         import supervisor
@@ -1186,7 +1144,7 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
             self.assertEqual(snap["mtproto_workers"], 10)
             self.assertEqual(snap["http_workers"], 6)
             self.assertEqual(snap["ytdlp_fragments"], 8)
-            self.assertFalse(snap["torrent_utp"])
+            self.assertTrue(snap["torrents_disabled"])
             anti_txt = format_antiflood_report(snap)
             self.assertIn("MTProto Telegram", anti_txt)
             self.assertIn("4 sockets / 10 en vuelo", anti_txt)

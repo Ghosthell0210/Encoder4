@@ -209,7 +209,7 @@ from core.series_extractor import (
     is_likely_series_url,
     parse_series_episode_selection,
 )
-from core.torrent_downloader import is_magnet_link, is_torrent_url
+from core.net_guard import TORRENT_DISABLED_MSG, is_magnet_link, is_torrent_url
 from core.ui_helpers import (
     DIVIDER,
     PART_SIZE_CYCLE,
@@ -1136,9 +1136,12 @@ def register_user_handlers(
         assert message.from_user is not None
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
-            await message.reply_text("Uso: `/leech <url o magnet:?>`")
+            await message.reply_text("Uso: `/leech <url>`")
             return
         url = parts[1].strip()
+        if is_magnet_link(url) or is_torrent_url(url):
+            await message.reply_text(f"🚫 {TORRENT_DISABLED_MSG}")
+            return
         opts = await _load_user_opts(message.from_user.id)
         host = identify_file_host(url)
         if host in {"mega", "gofile"}:
@@ -1285,25 +1288,7 @@ def register_user_handlers(
         fsize = int(getattr(media, "file_size", 0) or 0)
 
         if message.document and fname.lower().endswith(".torrent"):
-            assert message.from_user is not None
-            dl_dir = config.work_dir / f"tor_{secrets.token_hex(3)}"
-            dl_dir.mkdir(parents=True, exist_ok=True)
-            tor_path = Path(await app.download_media(message, file_name=str(dl_dir / fname)))
-            opts = await _load_user_opts(message.from_user.id)
-            job_id = secrets.token_hex(4)
-            st_msg = await message.reply_text(f"🧲 **Torrent recibido (`{job_id}`)** · Encolando...")
-            job = CompressionJob(
-                job_id=job_id,
-                user_id=message.from_user.id,
-                user_label=_user_label(message),
-                chat_id=message.chat.id,
-                status_message=st_msg,
-                filename=fname,
-                options=opts,
-                source_url=str(tor_path),
-                action_kind="leech",
-            )
-            await queue_mgr.enqueue(job)
+            await message.reply_text(f"🚫 {TORRENT_DISABLED_MSG}")
             return
 
         if message.document and is_archive_file(Path(fname)):
@@ -3287,23 +3272,7 @@ def register_user_handlers(
             awaiting_apk_search_users.discard(message.from_user.id)
             awaiting_youtube_search_users.discard(message.from_user.id)
             awaiting_series_selection.pop(message.from_user.id, None)
-            magnet = m_mag.group(0)
-            opts = await _load_user_opts(message.from_user.id)
-            job_id = secrets.token_hex(4)
-            st_msg = await message.reply_text(f"🧲 **Magnet encolado (`{job_id}`)**")
-            job = CompressionJob(
-                job_id=job_id,
-                user_id=message.from_user.id,
-                user_label=_user_label(message),
-                chat_id=message.chat.id,
-                status_message=st_msg,
-                filename="magnet_descarga.mp4",
-                options=opts,
-                source_url=magnet,
-                action_kind="leech",
-                dedup_key=make_canonical_item_key(magnet),
-            )
-            await queue_mgr.enqueue(job)
+            await message.reply_text(f"🚫 {TORRENT_DISABLED_MSG}")
             return
 
         m_url = URL_REGEX.search(text)

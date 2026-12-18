@@ -369,9 +369,6 @@ class TestCompucaliStrictResolutionAndServers(unittest.IsolatedAsyncioTestCase):
             out_p.write_bytes(b"video")
             return out_p
 
-        async def _fake_magnet(*_a, **_kw):
-            raise RuntimeError("Tiempo agotado esperando metadatos del magnet (sin semillas o trackers accesibles).")
-
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td)
             bin_d = dest / "bin"
@@ -380,7 +377,6 @@ class TestCompucaliStrictResolutionAndServers(unittest.IsolatedAsyncioTestCase):
                 patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=post)),
                 patch.object(uploader, "resolve_host_link", side_effect=_fake_resolve),
                 patch.object(uploader, "_stream_direct_http_or_curl", side_effect=_fake_stream),
-                patch.object(uploader, "download_torrent_or_magnet", side_effect=_fake_magnet),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
                     await uploader.download_from_url(
@@ -393,7 +389,7 @@ class TestCompucaliStrictResolutionAndServers(unittest.IsolatedAsyncioTestCase):
                     )
                 err_txt = str(ctx.exception)
                 self.assertIn("502 Bad Gateway", err_txt)
-                self.assertIn("magnet sin semillas", err_txt)
+                self.assertNotIn("magnet sin semillas", err_txt)
                 self.assertNotIn("https://www.mediafire.com/file/mf720/im2_720.mp4/file", attempted_urls)
 
                 attempted_urls.clear()

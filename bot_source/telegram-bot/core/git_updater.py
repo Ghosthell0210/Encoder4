@@ -232,7 +232,6 @@ _FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
     ("core/donghua_search.py", "🐉 Buscador en las 3 webs de Donghua"),
     ("core/live_monitor.py", "🔔 Monitor de directos y estrenos"),
     ("core/web_sniffer.py", "🕸️ Sniffer web Chromium para streams"),
-    ("core/torrent_downloader.py", "🧲 Descargas Torrent y Magnet"),
     ("core/git_updater.py", "🔄 Actualizador desde GitHub y avisos del canal"),
     ("core/self_healer.py", "🩺 Auto-reparación al reiniciar"),
     ("core/net_guard.py", "🛡️ Protección de red y DNS"),

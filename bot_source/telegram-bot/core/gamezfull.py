@@ -935,19 +935,6 @@ def _group_download_links(
             aux_single_entries[aux_prov] = aux_urls
 
     options: list[GamezfullDownloadOption] = []
-    if torrents:
-        options.append(
-            GamezfullDownloadOption(
-                option_id=hashlib.sha1(torrents[0].encode("utf-8", "ignore")).hexdigest()[:8],
-                provider="torrent",
-                label="🧲 Torrent / Magnet",
-                kind="torrent",
-                urls=torrents[:3],
-                part_count=1,
-                size_text=default_size,
-                release_tag=default_release,
-            )
-        )
 
     prio_order = {
         "mediafire": 1,

@@ -388,30 +388,6 @@ def ensure_7zz(bin_dir: Path) -> str | None:
     return _detect_7zz(bin_dir)
 
 
-def has_libtorrent() -> bool:
-    return importlib.util.find_spec("libtorrent") is not None
-
-
-def ensure_libtorrent(bin_dir: Path | None = None) -> bool:
-    base = _disk_base_dir(bin_dir)
-    _register_local_site_packages(base)
-    if has_libtorrent():
-        return True
-    env = build_disk_safe_env(bin_dir)
-    for extra in (["--prefix", str(base / ".local")], ["--user"], []):
-        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, "libtorrent>=2.0.9"]
-        try:
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
-            if res.returncode == 0:
-                _register_local_site_packages(base)
-                if has_libtorrent():
-                    return True
-        except Exception:
-            logger.warning("Error instalando libtorrent con pip", exc_info=True)
-            continue
-    return has_libtorrent()
-
-
 def has_mega_crypto() -> bool:
     for mod_name in ("Cryptodome.Cipher.AES", "Crypto.Cipher.AES", "cryptography.hazmat.primitives.ciphers"):
         try:

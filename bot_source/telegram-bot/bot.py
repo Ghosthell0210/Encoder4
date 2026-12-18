@@ -82,14 +82,12 @@ from core.ffmpeg_bootstrap import (
     ensure_7zz,
     ensure_curl_cffi,
     ensure_ffmpeg,
-    ensure_libtorrent,
     ensure_mega_crypto,
     ensure_patchright_full_chromium,
     ensure_playwright_chromium,
     ensure_tgcrypto,
     ensure_ytdlp,
     has_curl_cffi,
-    has_libtorrent,
     verify_playwright_readiness,
 )
 from core.ffmpeg_engine import is_encoder_available
@@ -218,7 +216,7 @@ def _clean_startup_temps(config: BotConfig) -> None:
 
 
 async def _bootstrap_heavy_packages(config: BotConfig) -> None:
-    """Instala en segundo plano curl-cffi, crypto Mega, libtorrent y Playwright + Chromium fuera de /tmp."""
+    """Instala en segundo plano curl-cffi, crypto Mega y Playwright + Chromium fuera de /tmp."""
     logger.info(
         "Verificando dependencias pesadas fuera de /tmp (TMPDIR=%s | PLAYWRIGHT_BROWSERS_PATH=%s)...",
         os.environ.get("TMPDIR", ""),
@@ -235,15 +233,6 @@ async def _bootstrap_heavy_packages(config: BotConfig) -> None:
         logger.debug("Bootstrap curl-cffi listo=%s", curl_ok)
     except Exception as exc:
         logger.debug("Bootstrap curl-cffi diferido: %s", exc)
-
-    if os.getenv("AUTO_INSTALL_LIBTORRENT", "0").strip().lower() in {"1", "true", "yes"}:
-        try:
-            lt_ok = await asyncio.to_thread(ensure_libtorrent, config.bin_dir)
-            logger.debug("Bootstrap libtorrent listo=%s", lt_ok)
-        except Exception as exc:
-            logger.debug("Bootstrap libtorrent diferido: %s", exc)
-    else:
-        logger.debug("libtorrent en modo bajo demanda (se instala solo si usas magnet/torrent).")
 
     if os.getenv("AUTO_INSTALL_PLAYWRIGHT", "1").strip() == "0":
         logger.info("AUTO_INSTALL_PLAYWRIGHT=0: instalación automática de Chromium desactivada.")
@@ -296,11 +285,10 @@ async def main() -> None:
         logger.debug("7zz no disponible al arranque.")
     av1_ok = await is_encoder_available("libsvtav1")
     logger.debug(
-        "Binarios listos: yt-dlp=%s | curl-cffi=%s | 7zz=%s | libtorrent=%s | AV1=%s",
+        "Binarios listos: yt-dlp=%s | curl-cffi=%s | 7zz=%s | AV1=%s",
         bool(ytdlp_cmd),
         curl_ok,
         bool(sevenzip_exe),
-        has_libtorrent(),
         av1_ok,
     )
     await asyncio.to_thread(_check_tgcrypto, config.bin_dir)
@@ -489,12 +477,10 @@ async def main() -> None:
         disk_tag,
         user_session.status_label(),
     )
-    torrent_dht_on = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
     logger.info(
-        "Perfil de red: 1 trabajo a la vez | MTProto máx %d socket(s) / %d en vuelo | HTTP máx 6 rangos / 8 fragmentos | Torrent DHT=%s, uTP=False (máx 30 peers)",
+        "Perfil de red: 1 trabajo a la vez | MTProto máx %d socket(s) / %d en vuelo | HTTP máx 6 rangos / 8 fragmentos | Torrents P2P=DESACTIVADOS",
         config.fast_transfer_sockets,
         config.fast_transfer_workers,
-        torrent_dht_on,
     )
 
     console_task = asyncio.create_task(

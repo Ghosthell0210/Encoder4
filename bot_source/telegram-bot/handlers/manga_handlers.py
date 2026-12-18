@@ -146,13 +146,18 @@ def build_manga_search_keyboard(
     if total_pages > 1:
         nav_row: list[InlineKeyboardButton] = []
         if safe_page > 0:
-            nav_row.append(InlineKeyboardButton("⬅️ Anterior", callback_data=f"manga:page:{search_id}:{safe_page - 1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"manga:page:{search_id}:{safe_page - 1}"))
         nav_row.append(InlineKeyboardButton(f"📄 {safe_page + 1}/{total_pages}", callback_data=f"manga:noop:{search_id}"))
         if safe_page + 1 < total_pages:
-            nav_row.append(InlineKeyboardButton("Siguiente ➡️", callback_data=f"manga:page:{search_id}:{safe_page + 1}"))
+            nav_row.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"manga:page:{search_id}:{safe_page + 1}"))
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"manga:close_s:{search_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"manga:close_s:{search_id}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -817,7 +822,12 @@ def register_manga_handlers(
             "<code>submanhwa.com</code> u <code>olympusbiblioteca.com</code>.\n"
             "• Descarga capítulos sueltos en <code>.cbz</code> o todos juntos en <code>.zip</code>.",
             reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancelar", callback_data="manga:cancel_search")]]
+                [
+                    [
+                        InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                        InlineKeyboardButton("❌ Cancelar", callback_data="manga:cancel_search"),
+                    ]
+                ]
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -943,7 +953,11 @@ def register_manga_handlers(
 
         if action == "cancel_search":
             awaiting_manga_search_users.discard(uid)
-            await _safe_edit_panel(query.message, "❌ Búsqueda de manga cancelada.")
+            await _safe_edit_panel(
+                query.message,
+                "❌ Búsqueda de manga cancelada.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
+            )
             await _safe_answer_cb(query)
             return
 

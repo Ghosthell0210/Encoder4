@@ -161,15 +161,21 @@ def build_pcgames_search_keyboard(
         short_title = item.title[:34] + ("…" if len(item.title) > 34 else "")
         rows.append([InlineKeyboardButton(f"{icon} {disp_pos}. {short_title}", callback_data=f"pcgames:sel:{search_id}:{global_idx}")])
 
-    nav_row: list[InlineKeyboardButton] = []
-    if safe_page > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Anterior", callback_data=f"pcgames:page:{search_id}:{safe_page - 1}"))
-    if safe_page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton("Siguiente ➡️", callback_data=f"pcgames:page:{search_id}:{safe_page + 1}"))
-    if nav_row:
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"pcgames:page:{search_id}:{safe_page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {safe_page + 1}/{total_pages}", callback_data=f"pcgames:noop:{search_id}"))
+        if safe_page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"pcgames:page:{search_id}:{safe_page + 1}"))
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"pcgames:close:{search_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"pcgames:close:{search_id}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -222,7 +228,8 @@ def build_pcgames_details_keyboard(
 
     nav: list[InlineKeyboardButton] = []
     if search_id and search_id in pending_pcgames_searches:
-        nav.append(InlineKeyboardButton("⬅️ Volver a resultados", callback_data=f"pcgames:back:{search_id}"))
+        nav.append(InlineKeyboardButton("⬅️ Resultados", callback_data=f"pcgames:back:{search_id}"))
+    nav.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
     nav.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"pcgames:close:{details_id}"))
     if nav:
         rows.append(nav)
@@ -477,7 +484,14 @@ def register_pcgames_handlers(
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Envía ahora el nombre del juego que deseas buscar (ej. <i>GTA V, Cyberpunk 2077, Resident Evil</i>) "
             "o pega un enlace directo de Gamezfull o DODI Repacks.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data="pcgames:cancel_search")]]),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                        InlineKeyboardButton("❌ Cancelar", callback_data="pcgames:cancel_search"),
+                    ]
+                ]
+            ),
             parse_mode=ParseMode.HTML,
         )
 
@@ -520,9 +534,17 @@ def register_pcgames_handlers(
         action = parts[1]
         uid = query.from_user.id if query.from_user else 0
 
+        if action == "noop":
+            await _safe_answer_cb(query)
+            return
+
         if action == "cancel_search":
             awaiting_pcgames_search_users.discard(uid)
-            await _safe_edit_panel(query.message, "❌ Búsqueda cancelada.")
+            await _safe_edit_panel(
+                query.message,
+                "❌ Búsqueda cancelada.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
+            )
             await _safe_answer_cb(query)
             return
 

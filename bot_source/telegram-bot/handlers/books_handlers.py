@@ -170,15 +170,21 @@ def build_books_search_keyboard(
             )
         ])
 
-    nav_row: list[InlineKeyboardButton] = []
-    if safe_page > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Anterior", callback_data=f"books:page:{search_id}:{safe_page - 1}"))
-    if safe_page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton("Siguiente ➡️", callback_data=f"books:page:{search_id}:{safe_page + 1}"))
-    if nav_row:
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"books:page:{search_id}:{safe_page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {safe_page + 1}/{total_pages}", callback_data=f"books:noop:{search_id}"))
+        if safe_page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"books:page:{search_id}:{safe_page + 1}"))
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"books:close:{search_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"books:close:{search_id}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -251,7 +257,8 @@ def build_book_details_keyboard(
 
     nav: list[InlineKeyboardButton] = []
     if search_id and search_id in pending_books_searches:
-        nav.append(InlineKeyboardButton("⬅️ Volver a resultados", callback_data=f"books:back:{search_id}"))
+        nav.append(InlineKeyboardButton("⬅️ Resultados", callback_data=f"books:back:{search_id}"))
+    nav.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
     nav.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"books:close:{details_id}"))
     rows.append(nav)
     return InlineKeyboardMarkup(rows)
@@ -488,7 +495,14 @@ def register_books_handlers(
             "• <b>General / Título:</b> <i>Don Quijote</i> o <code>titulo:Cien años</code>\n"
             "• <b>Por autor:</b> <code>autor:Julio Verne</code>\n"
             "• <b>Por temática:</b> <code>tema:ciencia ficción</code>",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data="books:cancel_search")]]),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                        InlineKeyboardButton("❌ Cancelar", callback_data="books:cancel_search"),
+                    ]
+                ]
+            ),
             parse_mode=ParseMode.HTML,
         )
 
@@ -535,9 +549,17 @@ def register_books_handlers(
         action = parts[1]
         uid = query.from_user.id if query.from_user else 0
 
+        if action == "noop":
+            await _safe_answer_cb(query)
+            return
+
         if action == "cancel_search":
             awaiting_books_search_users.discard(uid)
-            await _safe_edit_panel(query.message, "❌ Búsqueda de libros cancelada.")
+            await _safe_edit_panel(
+                query.message,
+                "❌ Búsqueda de libros cancelada.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
+            )
             await _safe_answer_cb(query)
             return
 

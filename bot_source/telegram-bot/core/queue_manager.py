@@ -679,9 +679,9 @@ class QueueManager:
         )
         prompt_text = (
             f"{header}\n"
-            f"{DIVIDER}\n"
-            f"📦 **Archivo:** `{safe_code(archive_name, 72)}`\n"
-            f"🎬 **Trabajo:** `{safe_code(job.filename, 64)}` (`{job.job_id}`)\n\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Archivo:** `{safe_code(archive_name, 72)}`\n"
+            f"└ **Trabajo:** `{safe_code(job.filename, 64)}` (`{job.job_id}`)\n\n"
             f"No se encontró ninguna contraseña automática válida.\n"
             f"💬 **Responde en este chat con la contraseña** (esperando `{int(timeout_sec)}s`) "
             f"o pulsa **Omitir / Probar otro servidor**."

@@ -224,9 +224,10 @@ class SelfHealingSupervisor:
                 with contextlib.suppress(Exception):
                     target_loop.create_task(
                         self._notify_owner(
-                            f"🤖 **Auto-Reparación · Alerta Asíncrona**{inc_tag}\n"
+                            f"🛡️ **Auto-Reparación · Alerta Asíncrona**{inc_tag}\n"
                             f"`{DIVIDER}`\n"
-                            f"Se interceptó un error interno sin detener el bot:\n`{detail}`"
+                            f"├ **Estado:** `Error interceptado sin detener el bot`\n"
+                            f"└ **Detalle:** `{detail}`"
                         )
                     )
 
@@ -360,10 +361,9 @@ class SelfHealingSupervisor:
                     self._record_heal_success("queue", summary)
                     recovered.append(summary)
                     await self._notify_owner(
-                        "🤖 **Auto-Reparación · Cola de Trabajos**\n"
+                        "🛡️ **Auto-Reparación · Cola de Trabajos**\n"
                         f"`{DIVIDER}`\n"
-                        f"Se detectó y reinició automáticamente un proceso interno caído:\n"
-                        f"• `{summary[:500]}`"
+                        f"└ **Recuperado:** `{summary[:500]}`"
                     )
             except Exception as exc:
                 fails = self._record_heal_failure("queue")
@@ -376,10 +376,9 @@ class SelfHealingSupervisor:
                     self._record_heal_success("live_monitor", live_event)
                     recovered.append(live_event)
                     await self._notify_owner(
-                        "🤖 **Auto-Reparación · Monitor /canales**\n"
+                        "🛡️ **Auto-Reparación · Monitor /canales**\n"
                         f"`{DIVIDER}`\n"
-                        f"El monitor de directos se recuperó automáticamente:\n"
-                        f"• `{live_event[:500]}`"
+                        f"└ **Recuperado:** `{live_event[:500]}`"
                     )
             except Exception as exc:
                 fails = self._record_heal_failure("live_monitor")
@@ -392,10 +391,9 @@ class SelfHealingSupervisor:
                     self._record_heal_success("direct_http", http_event)
                     recovered.append(http_event)
                     await self._notify_owner(
-                        "🤖 **Auto-Reparación · Servidor Enlaces Directos**\n"
+                        "🛡️ **Auto-Reparación · Servidor HTTP /ls**\n"
                         f"`{DIVIDER}`\n"
-                        f"El servidor HTTP temporal volvió a levantarse automáticamente:\n"
-                        f"• `{http_event[:500]}`"
+                        f"└ **Recuperado:** `{http_event[:500]}`"
                     )
             except Exception as exc:
                 fails = self._record_heal_failure("direct_http")
@@ -414,10 +412,9 @@ class SelfHealingSupervisor:
                 self._record_heal_success("user_session", msg)
                 recovered.append(msg)
                 await self._notify_owner(
-                    "🤖 **Auto-Reparación · Cuenta Telegram**\n"
+                    "🛡️ **Auto-Reparación · Cuenta Telegram**\n"
                     f"`{DIVIDER}`\n"
-                    f"Se reconectó automáticamente la sesión vinculada:\n"
-                    f"• `{msg}`"
+                    f"└ **Estado:** `{msg}`"
                 )
             except Exception as exc:
                 fails = self._record_heal_failure("user_session")
@@ -483,9 +480,8 @@ class SelfHealingSupervisor:
             self.stats.last_event_at = time.time()
             inc_row = f"├ **Incidente:** `{safe_code(inc_id, 48)}`\n" if inc_id else ""
             await self._notify_owner(
-                "🤖 **Auto-Reparación · Proceso Recuperado**\n"
+                "🛡️ **Auto-Reparación · Proceso Recuperado**\n"
                 f"`{DIVIDER}`\n"
-                "El bot se detuvo inesperadamente y fue reiniciado automáticamente.\n\n"
                 f"{inc_row}"
                 f"├ **Código de salida:** `{exit_code}`\n"
                 f"├ **Tiempo de caída:** `{human_duration(downtime)}`\n"

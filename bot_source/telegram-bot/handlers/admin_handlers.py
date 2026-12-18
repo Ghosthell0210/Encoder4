@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hydrogram import Client, filters
-from hydrogram.types import CallbackQuery, Message
+from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import BotConfig
 from core import net_guard
@@ -174,18 +174,15 @@ def register_admin_handlers(
         await asyncio.sleep(0.6)
         await on_restart_requested()
 
-    @app.on_message(filters.command("admin"))
-    async def cmd_admin(_client: Client, message: Message) -> None:
-        if not await _is_owner(message):
-            return
-        text, kb = await _render_admin_panel()
-        await message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+    def _admin_sub_kb(refresh_cb: str = "") -> InlineKeyboardMarkup:
+        row: list[InlineKeyboardButton] = []
+        if refresh_cb:
+            row.append(InlineKeyboardButton("🔁 Refrescar", callback_data=refresh_cb))
+        row.append(InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"))
+        row.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
+        return InlineKeyboardMarkup([row])
 
-    @app.on_message(filters.command("live"))
-    async def cmd_live(_client: Client, message: Message) -> None:
-        if not await _is_owner(message):
-            return
-        wait = await message.reply_text("📡 **Tomando telemetría en vivo...**")
+    async def _render_live_text() -> str:
         snap = await sample_live_resources(
             work_dir=config.work_dir,
             links_dir=config.links_dir,
@@ -195,12 +192,12 @@ def register_admin_handlers(
         active, pending = queue_mgr.get_queue_snapshot()
 
         lines = [
-            "📡 **Telemetría en Tiempo Real (/live)**",
+            "📡 **Monitor en Tiempo Real**",
             f"`{DIVIDER}`",
             f"├ **Uptime:** `{human_duration(snap.uptime_sec)}`",
             f"├ **CPU Bot / Host:** `{snap.bot_tree_cpu_pct:.1f}%` / `{snap.host_cpu_pct:.1f}%`",
             f"├ **RAM Bot / Host:** `{human_size(snap.bot_tree_ram_bytes)}` / `{human_size(snap.host_ram_used_bytes)} de {human_size(snap.host_ram_total_bytes)}`",
-            f"├ **Disco Temporal:** `{human_size(snap.temp_disk_bytes)}` · **Libre:** `{human_size(snap.disk_free_bytes)}`",
+            f"├ **Disco Temp / Libre:** `{human_size(snap.temp_disk_bytes)}` / `{human_size(snap.disk_free_bytes)}`",
             f"└ **Cola:** `{len(active)} activos` · `{len(pending)} en espera`",
         ]
         if active:
@@ -211,23 +208,21 @@ def register_admin_handlers(
                 lines.append(
                     f"• `{j.job_id}` (`{safe_code(j.user_label, 28)}`): `{safe_code(j.stage, 36)}`{res_txt}"
                 )
+        return "\n".join(lines)
 
-        await safe_edit_text(wait, "\n".join(lines), disable_web_page_preview=True)
-
-    @app.on_message(filters.command("usage"))
-    async def cmd_usage(_client: Client, message: Message) -> None:
-        if not await _is_owner(message):
-            return
+    async def _render_usage_text() -> str:
         rep = await db.get_resource_report(limit=5)
         if rep.total_measured == 0:
-            await message.reply_text("📊 Aún no hay trabajos medidos en la base de datos.")
-            return
-
+            return (
+                "📈 **Consumo Real por Trabajo**\n"
+                f"`{DIVIDER}`\n"
+                "└ 📊 Aún no hay trabajos medidos en la base de datos."
+            )
         rec_ram, rec_cpu, rec_disk = recommended_panel_specs(
             rep.max_ram_bytes, rep.max_cpu_pct, rep.max_disk_bytes
         )
         lines = [
-            "📈 **Consumo Real de Recursos por Video (/usage)**",
+            "📈 **Consumo Real por Trabajo**",
             f"`{DIVIDER}`",
             f"├ **Trabajos medidos:** `{rep.total_measured}`",
             f"├ **RAM Pico / Media:** `{human_size(rep.max_ram_bytes)}` / `{human_size(rep.avg_ram_bytes)}`",
@@ -241,7 +236,110 @@ def register_admin_handlers(
                 f"• `{safe_code(item.filename, 28)}` (`{safe_code(item.codec, 12)}/{safe_code(item.resolution, 16)}`): "
                 f"`{human_size(item.peak_ram_bytes)} RAM · {item.peak_cpu_pct:.0f}% CPU · {human_duration(item.elapsed_sec)}`"
             )
-        await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+        return "\n".join(lines)
+
+    def _render_logs_text(errors_only: bool = False) -> str:
+        log_path = config.data_dir / "bot.log"
+        tail = read_last_log_lines(log_path, lines=35, errors_only=errors_only)
+        safe_tail = tail[-3300:].replace("```", "'''")
+        label = "Últimos Errores/Avisos" if errors_only else "Últimas 35 Líneas"
+        return (
+            f"📜 **{label} (`data/bot.log`)**\n"
+            f"`{DIVIDER}`\n"
+            f"```\n{safe_tail}\n```\n"
+            "*(Comandos: `/logs file` para descargar · `/logs err` para errores)*"
+        )
+
+    async def _render_users_text() -> str:
+        users = await db.list_users()
+        lines = [f"👥 **Usuarios Autorizados ({len(users)})**", f"`{DIVIDER}`"]
+        for u in users[:40]:
+            uname = f"@{safe_code(u.username, 32)}" if u.username else "sin alias"
+            tag = " *(Dueño)*" if u.user_id == config.owner_id else ""
+            lines.append(f"• `{u.user_id}` ({uname}){tag}")
+        lines.append("\n*(Usa `/adduser <ID>` o `/deluser <ID>` para gestionar)*")
+        return "\n".join(lines)
+
+    async def _render_incidents_text() -> str:
+        incidents = await db.list_agent_incidents(limit=6) if hasattr(db, "list_agent_incidents") else []
+        diagnostics = await db.list_agent_diagnostics(limit=4) if hasattr(db, "list_agent_diagnostics") else []
+        agent_on = bool(getattr(config, "agent_enabled", False) and getattr(config, "agent_webhook_url", ""))
+        api_on = bool(getattr(config, "agent_api_enabled", False) and getattr(config, "agent_auth_secret", ""))
+        lines = [
+            "🩺 **Diagnósticos e Incidentes**",
+            f"`{DIVIDER}`",
+            f"├ **Webhook:** `{'Activo' if agent_on else 'Local'}` · **API:** `{'ON' if api_on else 'OFF'}`",
+        ]
+        if incidents:
+            lines.append("├ **Últimos incidentes:**")
+            for inc in incidents:
+                lines.append(
+                    f"• `{inc.incident_id}` [`{inc.severity}`] `{safe_code(inc.module, 22)}` — `{safe_code(inc.summary, 90)}`"
+                )
+        else:
+            lines.append("├ **Últimos incidentes:** `Sin incidentes registrados`")
+        if diagnostics:
+            lines.append("└ **Últimos diagnósticos:**")
+            for dg in diagnostics:
+                ref = f" ({dg.incident_id})" if dg.incident_id else ""
+                lines.append(
+                    f"• `{dg.diagnostic_id}`{ref}: `{safe_code(dg.root_cause or dg.summary, 95)}`"
+                )
+        else:
+            lines.append("└ **Últimos diagnósticos:** `Sin diagnósticos recibidos`")
+        return "\n".join(lines)
+
+    def _render_proxy_status_text() -> str:
+        summary = net_guard.get_net_guard().proxy_status_summary()
+        if not summary["enabled"]:
+            return (
+                "🌐 **Pool de Proxies Web: OFF** *(conexión directa)*\n"
+                f"`{DIVIDER}`\n"
+                "├ `/proxy add http://user:pass@ip:puerto`\n"
+                "├ `/proxy set socks5://ip:1080,http://ip2:8080`\n"
+                "└ `/proxy test` · `/proxy off`"
+            )
+        lines = [
+            f"🌐 **Pool de Proxies Web ({summary['count']} configurado/s)**",
+            f"`{DIVIDER}`",
+        ]
+        for idx, item in enumerate(summary["proxies"], start=1):
+            mark = "🟢" if item["is_active"] else ("⏸️" if item["in_cooldown"] else "⚪")
+            lines.append(
+                f"{mark} `#{idx}` `{safe_code(item['masked'], 64)}` *(fallos: {item['failures']})*"
+            )
+        lines.append("\n*(Usa `/proxy test`, `/proxy add <url>`, `/proxy off`)*")
+        return "\n".join(lines)
+
+    @app.on_message(filters.command("admin"))
+    async def cmd_admin(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        text, kb = await _render_admin_panel()
+        await message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+    @app.on_message(filters.command("live"))
+    async def cmd_live(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        wait = await message.reply_text("📡 **Tomando telemetría en vivo...**")
+        await safe_edit_text(
+            wait,
+            await _render_live_text(),
+            reply_markup=_admin_sub_kb("adm:live"),
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command("usage"))
+    async def cmd_usage(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        await safe_reply_text(
+            message,
+            await _render_usage_text(),
+            reply_markup=_admin_sub_kb("adm:usage"),
+            disable_web_page_preview=True,
+        )
 
     @app.on_message(filters.command("logs"))
     async def cmd_logs(_client: Client, message: Message) -> None:
@@ -257,13 +355,10 @@ def register_admin_handlers(
             return
 
         errors_only = bool(args and args[0].lower() in {"err", "error", "errors", "errores"})
-        tail = read_last_log_lines(log_path, lines=35, errors_only=errors_only)
-        safe_tail = tail[-3400:].replace("```", "'''")
-        label = "Últimos Errores/Avisos" if errors_only else "Últimas 35 Líneas"
         await safe_reply_text(
             message,
-            f"📜 **{label} (`data/bot.log`)**\n```\n{safe_tail}\n```\n"
-            "*(Usa `/logs file` para descargar el archivo o `/logs err` para filtrar errores.)*",
+            _render_logs_text(errors_only=errors_only),
+            reply_markup=_admin_sub_kb("adm:logs"),
         )
 
     @app.on_message(filters.command("audit"))
@@ -275,7 +370,12 @@ def register_admin_handlers(
             return
         wait = await message.reply_text("🧪 **Ejecutando auditoría completa de módulos y plugins...**")
         report = await module_auditor.run_full_audit(trigger="manual")
-        await safe_edit_text(wait, format_audit_report(report), disable_web_page_preview=True)
+        await safe_edit_text(
+            wait,
+            format_audit_report(report),
+            reply_markup=_admin_sub_kb("adm:audit"),
+            disable_web_page_preview=True,
+        )
 
     @app.on_message(filters.command("update"))
     async def cmd_update(_client: Client, message: Message) -> None:
@@ -336,29 +436,12 @@ def register_admin_handlers(
         arg = parts[2].strip() if len(parts) >= 3 else ""
 
         if not sub or sub in {"status", "estado", "list"}:
-            summary = net_guard.get_net_guard().proxy_status_summary()
-            if not summary["enabled"]:
-                await safe_reply_text(
-                    message,
-                    "🌐 **Pool de Proxies Web: OFF** *(conexión directa)*\n"
-                    f"`{DIVIDER}`\n"
-                    "• `/proxy add http://user:pass@ip:puerto`\n"
-                    "• `/proxy set socks5://ip:1080,http://ip2:8080`\n"
-                    "• `/proxy test` · `/proxy off`\n"
-                    "*(Solo proxies web HTTP/HTTPS/SOCKS5; los enlaces `t.me/webproxy` son MTProto de Telegram y no aplican.)*",
-                )
-                return
-            lines = [
-                f"🌐 **Pool de Proxies Web ({summary['count']} configurado/s)**",
-                f"`{DIVIDER}`",
-            ]
-            for idx, item in enumerate(summary["proxies"], start=1):
-                mark = "🟢" if item["is_active"] else ("⏸️" if item["in_cooldown"] else "⚪")
-                lines.append(
-                    f"{mark} `#{idx}` `{safe_code(item['masked'], 64)}` *(fallos: {item['failures']})*"
-                )
-            lines.append("\n*(Usa `/proxy test`, `/proxy add <url>`, `/proxy off`)*")
-            await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+            await safe_reply_text(
+                message,
+                _render_proxy_status_text(),
+                reply_markup=_admin_sub_kb("adm:proxy"),
+                disable_web_page_preview=True,
+            )
             return
 
         if sub in {"off", "clear", "disable", "desactivar", "borrar"}:
@@ -427,13 +510,11 @@ def register_admin_handlers(
     async def cmd_users(_client: Client, message: Message) -> None:
         if not await _is_owner(message):
             return
-        users = await db.list_users()
-        lines = [f"👥 **Usuarios en Lista Blanca ({len(users)})**", f"`{DIVIDER}`"]
-        for u in users[:40]:
-            uname = f"@{safe_code(u.username, 32)}" if u.username else "sin alias"
-            tag = " *(Dueño)*" if u.user_id == config.owner_id else ""
-            lines.append(f"• `{u.user_id}` ({uname}){tag}")
-        await safe_reply_text(message, "\n".join(lines))
+        await safe_reply_text(
+            message,
+            await _render_users_text(),
+            reply_markup=_admin_sub_kb("adm:users"),
+        )
 
     @app.on_message(filters.command("adduser"))
     async def cmd_adduser(_client: Client, message: Message) -> None:
@@ -636,33 +717,12 @@ def register_admin_handlers(
     async def cmd_incidents(_client: Client, message: Message) -> None:
         if not await _is_owner(message):
             return
-        incidents = await db.list_agent_incidents(limit=6) if hasattr(db, "list_agent_incidents") else []
-        diagnostics = await db.list_agent_diagnostics(limit=4) if hasattr(db, "list_agent_diagnostics") else []
-        agent_on = bool(getattr(config, "agent_enabled", False) and getattr(config, "agent_webhook_url", ""))
-        api_on = bool(getattr(config, "agent_api_enabled", False) and getattr(config, "agent_auth_secret", ""))
-        lines = [
-            "🩺 **Diagnósticos e Incidentes (IA Externa)**",
-            f"`{DIVIDER}`",
-            f"├ **Webhook saliente:** `{'Activo' if agent_on else 'Solo local'}` · **API agente:** `{'ON' if api_on else 'OFF'}`",
-        ]
-        if incidents:
-            lines.append("├ **Últimos incidentes:**")
-            for inc in incidents:
-                lines.append(
-                    f"• `{inc.incident_id}` [`{inc.severity}`] `{safe_code(inc.module, 22)}` — `{safe_code(inc.summary, 90)}`"
-                )
-        else:
-            lines.append("├ **Últimos incidentes:** `Sin incidentes registrados`")
-        if diagnostics:
-            lines.append("└ **Últimos diagnósticos IA:**")
-            for dg in diagnostics:
-                ref = f" ({dg.incident_id})" if dg.incident_id else ""
-                lines.append(
-                    f"• `{dg.diagnostic_id}`{ref}: `{safe_code(dg.root_cause or dg.summary, 95)}`"
-                )
-        else:
-            lines.append("└ **Últimos diagnósticos IA:** `Sin diagnósticos recibidos`")
-        await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+        await safe_reply_text(
+            message,
+            await _render_incidents_text(),
+            reply_markup=_admin_sub_kb("adm:incidents"),
+            disable_web_page_preview=True,
+        )
 
     @app.on_message(filters.private & filters.text & ~filters.regex(r"^/"), group=-1)
     async def handle_login_steps(_client: Client, message: Message) -> None:
@@ -732,8 +792,14 @@ def register_admin_handlers(
                 await query.answer("Auditor no disponible.", show_alert=True)
                 return
             await query.answer("Auditando módulos...")
+            await safe_edit_text(query.message, "🧪 **Ejecutando auditoría completa de módulos y plugins...**")
             rep = await module_auditor.run_full_audit(trigger="manual")
-            await safe_reply_text(query.message, format_audit_report(rep), disable_web_page_preview=True)
+            await safe_edit_text(
+                query.message,
+                format_audit_report(rep),
+                reply_markup=_admin_sub_kb("adm:audit"),
+                disable_web_page_preview=True,
+            )
             return
         elif action == "pw_install":
             await query.answer("Instalando Playwright fuera de /tmp...", show_alert=False)
@@ -750,7 +816,55 @@ def register_admin_handlers(
             return
         elif action == "live":
             await query.answer("Consultando telemetría en vivo...")
-            await cmd_live(_client, query.message)
+            await safe_edit_text(
+                query.message,
+                await _render_live_text(),
+                reply_markup=_admin_sub_kb("adm:live"),
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "usage":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                await _render_usage_text(),
+                reply_markup=_admin_sub_kb("adm:usage"),
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "logs":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                _render_logs_text(errors_only=False),
+                reply_markup=_admin_sub_kb("adm:logs"),
+            )
+            return
+        elif action == "incidents":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                await _render_incidents_text(),
+                reply_markup=_admin_sub_kb("adm:incidents"),
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "proxy":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                _render_proxy_status_text(),
+                reply_markup=_admin_sub_kb("adm:proxy"),
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "users":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                await _render_users_text(),
+                reply_markup=_admin_sub_kb("adm:users"),
+            )
             return
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)

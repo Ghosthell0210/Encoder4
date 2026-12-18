@@ -222,22 +222,28 @@ from core.ui_helpers import (
     build_compucali_catalog_keyboard,
     build_compucali_search_keyboard,
     build_compress_options_keyboard,
+    build_help_keyboard,
     build_host_folder_keyboard,
     build_ls_keyboard,
     build_main_menu_keyboard,
+    build_search_prompt_keyboard,
     build_series_episodes_keyboard,
     build_series_seasons_keyboard,
     build_server_select_keyboard,
     build_sniffer_chapters_keyboard,
     build_unified_search_keyboard,
     build_url_quality_keyboard,
+    build_user_settings_keyboard,
     build_workspace_saved_keyboard,
     build_youtube_search_keyboard,
     format_apk_ficha_caption,
     format_compucali_ficha_caption,
+    format_help_card,
+    format_home_card,
     format_parts_mode_label,
     format_series_res_label,
     format_server_provider_label,
+    format_user_settings_card,
     format_workspace_saved_card,
     format_youtube_search_summary,
     human_duration,
@@ -346,6 +352,134 @@ def register_user_handlers(
             return "usuario"
         return f"@{u.username}" if u.username else (u.first_name or str(u.id))
 
+    def _clear_user_awaiting_inputs(uid: int) -> bool:
+        had_state = (
+            uid in awaiting_search_users
+            or uid in awaiting_anime_search_users
+            or uid in awaiting_cuevana_search_users
+            or uid in awaiting_apk_search_users
+            or uid in awaiting_youtube_search_users
+            or (uid in awaiting_series_selection)
+        )
+        awaiting_search_users.discard(uid)
+        awaiting_anime_search_users.discard(uid)
+        awaiting_cuevana_search_users.discard(uid)
+        awaiting_apk_search_users.discard(uid)
+        awaiting_youtube_search_users.discard(uid)
+        awaiting_series_selection.pop(uid, None)
+        try:
+            from handlers.books_handlers import awaiting_books_search_users
+
+            if uid in awaiting_books_search_users:
+                had_state = True
+            awaiting_books_search_users.discard(uid)
+        except Exception as exc:
+            logger.debug("No se pudo limpiar estado awaiting_books: %s", exc)
+        try:
+            from handlers.manga_handlers import awaiting_manga_range_users, awaiting_manga_search_users
+
+            if uid in awaiting_manga_search_users or uid in awaiting_manga_range_users:
+                had_state = True
+            awaiting_manga_search_users.discard(uid)
+            awaiting_manga_range_users.pop(uid, None)
+        except Exception as exc:
+            logger.debug("No se pudo limpiar estado awaiting_manga: %s", exc)
+        try:
+            from handlers.pcgames_handlers import awaiting_pcgames_search_users
+
+            if uid in awaiting_pcgames_search_users:
+                had_state = True
+            awaiting_pcgames_search_users.discard(uid)
+        except Exception as exc:
+            logger.debug("No se pudo limpiar estado awaiting_pcgames: %s", exc)
+        return had_state
+
+    async def _build_home_panel(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+        u_rec = await db.get_user(uid)
+        is_owner = uid == config.owner_id
+        auto_on = bool(u_rec and u_rec.auto_mode)
+        active_jobs, pending_jobs = queue_mgr.get_queue_snapshot()
+        default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
+        if hasattr(db, "get_effective_output_channel"):
+            out_cid, out_title = await db.get_effective_output_channel(
+                uid, default_channel_id=default_cid
+            )
+        else:
+            out_cid, out_title = await db.get_output_channel(uid)
+        canal_lbl = (out_title or str(out_cid)) if out_cid else "Este chat"
+        txt = format_home_card(
+            is_owner,
+            auto_mode=auto_on,
+            active_count=len(active_jobs),
+            pending_count=len(pending_jobs),
+            concurrency_limit=queue_mgr.concurrency_limit,
+            canal_label=canal_lbl,
+            session_label=user_session.status_label(),
+        )
+        kb = build_main_menu_keyboard(is_owner=is_owner, auto_mode=auto_on)
+        return txt, kb
+
+    async def _build_settings_panel(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+        u_rec = await db.get_user(uid)
+        auto_on = bool(u_rec and u_rec.auto_mode)
+        has_thumb = bool(u_rec and getattr(u_rec, "custom_thumb_file_id", None))
+        wm_txt = str(getattr(u_rec, "watermark_text", "") or "") if u_rec else ""
+        wm_pos = str(getattr(u_rec, "watermark_pos", "br") or "br") if u_rec else "br"
+        default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
+        if hasattr(db, "get_effective_output_channel"):
+            out_cid, out_title = await db.get_effective_output_channel(
+                uid, default_channel_id=default_cid
+            )
+        else:
+            out_cid, out_title = await db.get_output_channel(uid)
+        canal_lbl = (out_title or str(out_cid)) if out_cid else "Este chat"
+        watched = await db.list_watched_channels(user_id=uid)
+        txt = format_user_settings_card(
+            auto_mode=auto_on,
+            canal_label=canal_lbl,
+            has_thumb=has_thumb,
+            watermark_text=wm_txt,
+            watermark_pos=wm_pos,
+            watched_count=len(watched),
+        )
+        kb = build_user_settings_keyboard(
+            auto_mode=auto_on,
+            has_thumb=has_thumb,
+            has_watermark=bool(wm_txt),
+        )
+        return txt, kb
+
+    async def _build_stats_text() -> str:
+        st = await db.get_stats()
+        saved_pct = (st.total_saved_bytes / st.total_input_bytes * 100.0) if st.total_input_bytes > 0 else 0.0
+        return (
+            "📊 **Estadísticas Globales**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Trabajos completados:** `{st.total_jobs}`\n"
+            f"├ **Entregas vía enlace (>2GB):** `{st.total_link_deliveries}`\n"
+            f"├ **Volumen original:** `{human_size(st.total_input_bytes)}`\n"
+            f"├ **Volumen final:** `{human_size(st.total_output_bytes)}`\n"
+            f"└ **Espacio ahorrado:** `{human_size(st.total_saved_bytes)}` (`{saved_pct:.1f}%`)"
+        )
+
+    def _build_queue_text() -> str:
+        active, pending = queue_mgr.get_queue_snapshot()
+        if not active and not pending:
+            return (
+                "📋 **Estado de la Cola**\n"
+                f"`{DIVIDER}`\n"
+                "└ 📭 La cola está vacía en este momento."
+            )
+        lines = [
+            f"📋 **Cola Activa ({len(active)}/{queue_mgr.concurrency_limit} en curso · {len(pending)} en espera)**",
+            f"`{DIVIDER}`",
+        ]
+        for j in active:
+            lines.append(f"⚙️ `{j.job_id}` · `{safe_code(j.filename, 36)}` — `{safe_code(j.stage, 36)}`")
+        for idx, j in enumerate(pending, start=1):
+            lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{safe_code(j.filename, 36)}`")
+        return "\n".join(lines)
+
     @app.on_message(filters.command("start"))
     async def cmd_start(_client: Client, message: Message) -> None:
         if not await _authorized(message):
@@ -373,77 +507,19 @@ def register_user_handlers(
                     },
                 )
                 return
-        u_rec = await db.get_user(user.id)
-        is_owner = user.id == config.owner_id
-        auto_on = bool(u_rec and u_rec.auto_mode)
-        active_jobs, pending_jobs = queue_mgr.get_queue_snapshot()
-        default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
-        if hasattr(db, "get_effective_output_channel"):
-            out_cid, out_title = await db.get_effective_output_channel(
-                user.id, default_channel_id=default_cid
-            )
-        else:
-            out_cid, out_title = await db.get_output_channel(user.id)
-        canal_lbl = safe_code(out_title or str(out_cid), 28) if out_cid else "Este chat"
-
-        if is_owner:
-            telem = quick_owner_telemetry(config.work_dir, queue_mgr.threads_per_job())
-            await message.reply_text(
-                f"👑 **HydroCompress Pro · Panel del Dueño**\n"
-                f"`{DIVIDER}`\n"
-                "Control total de compresión H.265/AV1, extracción web multi-pista, "
-                "torrents, `/unzip` y compresión incremental verificada en disco.\n\n"
-                f"├ **CPU Host:** `{telem.cpu_pct:.1f}%` · **Hilos FFmpeg:** `{queue_mgr.threads_per_job()}`\n"
-                f"├ **RAM:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}` "
-                f"(Bot `{human_size(telem.bot_ram_bytes)}`)\n"
-                f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}` · **Límite `/unzip`:** `{config.max_extract_gb:.0f} GB`\n"
-                f"├ **Cola:** `{len(active_jobs)}/{queue_mgr.concurrency_limit}` activos · `{len(pending_jobs)}` en espera\n"
-                f"├ **Cuenta 4 GB:** `{user_session.status_label()}` · **Destino:** `{canal_lbl}`\n"
-                f"└ **Modo Lotes (/auto):** `{'Activado' if auto_on else 'Desactivado'}`",
-                reply_markup=build_main_menu_keyboard(is_owner=True, auto_mode=auto_on),
-            )
-            return
-
-        await message.reply_text(
-            f"🎬 **HydroCompress Bot**\n"
-            f"`{DIVIDER}`\n"
-            "Envíame **videos**, **archivos comprimidos**, **enlaces directos/yt-dlp**, "
-            "**páginas web con video** o **enlaces `magnet:?` / `.torrent`**.\n\n"
-            f"├ **Modo Lotes (/auto):** `{'Activado' if auto_on else 'Desactivado'}`\n"
-            f"├ **Cuenta 4 GB:** `{user_session.status_label()}`\n"
-            f"├ **Destino (`/canal`):** `{canal_lbl}`\n"
-            f"└ **Cola en curso:** `{len(active_jobs)}` activos · `{len(pending_jobs)}` en espera",
-            reply_markup=build_main_menu_keyboard(is_owner=False, auto_mode=auto_on),
-        )
+        txt, kb = await _build_home_panel(user.id)
+        await safe_reply_text(message, txt, reply_markup=kb)
 
     @app.on_message(filters.command("help"))
     async def cmd_help(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
-        await message.reply_text(
-            "📖 **Guía Rápida de Comandos**\n"
-            f"`{DIVIDER}`\n"
-            "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
-            "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
-            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + Cuevana3w + Anime + Donghuas + Manga**\n"
-            "• `/cuevana <nombre|url>` → Buscar o abrir películas y series en **Cuevana3w**\n"
-            "• `/futbol` → Agenda de partidos de **Fútbol Libre** y retransmisión en vivo RTMP / DVR\n"
-            "• `/youtube <consulta>` o `@bot <consulta>` → Buscar en **YouTube** (calidad o Audio MP3)\n"
-            "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
-            "• `/manga <nombre>` → Buscar manga/manhwa en **SubManhwa y Olympus** y bajar en `.cbz` o `.zip`\n"
-            "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
-            "• `/pcgames <nombre>` → Buscar y descargar juegos PC de **Gamezfull** (con ficha y servidores)\n"
-            "• `/libros <consulta>` → Buscar y bajar libros legales en español (`titulo:`, `autor:`, `tema:`)\n"
-            "• Envía el **enlace de una serie/donghua** → Temporadas, capítulos y botón 🔔 Seguir estrenos\n"
-            "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
-            "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
-            "• `/ls` → Explorar workspace del servidor y gestionar archivos\n"
-            "• `/auto` → Modo Lotes automático con tu preset guardado\n"
-            "• `/canal <id|@canal|aqui>` → Enviar resultados directo a un grupo o canal\n"
-            "• `/canales [url]` y `/seguir <url>` → Seguir canales en vivo o series en emisión\n"
-            "• `/mediainfo` y `/ss [hd]` → Ficha técnica y capturas (responde a un video)\n"
-            "• `/setthumb` / `/delthumb` · `/setwatermark` / `/delwatermark`\n"
-            "• `/queue` · `/stats` · `/id`"
+        assert message.from_user is not None
+        is_owner = message.from_user.id == config.owner_id
+        await safe_reply_text(
+            message,
+            format_help_card("main", is_owner=is_owner),
+            reply_markup=build_help_keyboard("main", is_owner=is_owner),
         )
 
     @app.on_message(filters.command("id"))
@@ -619,58 +695,39 @@ def register_user_handlers(
     async def cmd_stats(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
-        st = await db.get_stats()
-        saved_pct = (st.total_saved_bytes / st.total_input_bytes * 100.0) if st.total_input_bytes > 0 else 0.0
-        await message.reply_text(
-            "📊 **Estadísticas Globales**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Trabajos completados:** `{st.total_jobs}`\n"
-            f"├ **Entregas vía enlace (>2GB):** `{st.total_link_deliveries}`\n"
-            f"├ **Volumen original:** `{human_size(st.total_input_bytes)}`\n"
-            f"├ **Volumen final:** `{human_size(st.total_output_bytes)}`\n"
-            f"└ **Espacio ahorrado:** `{human_size(st.total_saved_bytes)}` (`{saved_pct:.1f}%`)"
+        await safe_reply_text(
+            message,
+            await _build_stats_text(),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
         )
 
     @app.on_message(filters.command("queue"))
     async def cmd_queue(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
-        active, pending = queue_mgr.get_queue_snapshot()
-        if not active and not pending:
-            await message.reply_text("📭 La cola está vacía en este momento.")
-            return
-        lines = [
-            f"📋 **Estado de la Cola ({len(active)}/{queue_mgr.concurrency_limit} activos, {len(pending)} en espera)**",
-            f"`{DIVIDER}`",
-        ]
-        for j in active:
-            lines.append(f"⚙️ `{j.job_id}` · `{safe_code(j.filename, 36)}` — `{safe_code(j.stage, 36)}`")
-        for idx, j in enumerate(pending, start=1):
-            lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{safe_code(j.filename, 36)}`")
-        await safe_reply_text(message, "\n".join(lines))
+        await safe_reply_text(
+            message,
+            _build_queue_text(),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔄 Refrescar", callback_data="menu:queue"),
+                        InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                    ]
+                ]
+            ),
+        )
 
     @app.on_message(filters.command(["cancel", "cancelar"]))
     async def cmd_cancel(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
         assert message.from_user is not None
-        was_waiting_search = (
-            message.from_user.id in awaiting_search_users
-            or message.from_user.id in awaiting_anime_search_users
-            or message.from_user.id in awaiting_cuevana_search_users
-            or message.from_user.id in awaiting_apk_search_users
-            or message.from_user.id in awaiting_youtube_search_users
-        )
-        was_waiting_series = awaiting_series_selection.pop(message.from_user.id, None) is not None
-        awaiting_search_users.discard(message.from_user.id)
-        awaiting_anime_search_users.discard(message.from_user.id)
-        awaiting_cuevana_search_users.discard(message.from_user.id)
-        awaiting_apk_search_users.discard(message.from_user.id)
-        awaiting_youtube_search_users.discard(message.from_user.id)
+        had_pending_input = _clear_user_awaiting_inputs(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
         if cnt > 0:
             await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
-        elif was_waiting_search or was_waiting_series:
+        elif had_pending_input:
             await message.reply_text("❌ Operación cancelada.")
         else:
             await message.reply_text("ℹ️ No tienes ningún trabajo activo o en cola para cancelar.")
@@ -3196,10 +3253,10 @@ def register_user_handlers(
         filters.text
         & ~filters.command(
             [
-                "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
+                "start", "help", "id", "stats", "queue", "cancel", "cancelar", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "cuevana", "cuevana3", "cuevana3w",
                 "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
-                "youtube", "yt", "apk", "apks", "pcgames", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
+                "youtube", "yt", "apk", "apks", "pcgames", "dodi", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
@@ -3822,75 +3879,271 @@ def register_user_handlers(
         if not await _authorized(query):
             await query.answer("No autorizado.", show_alert=True)
             return
+        uid = query.from_user.id
+        is_owner = uid == config.owner_id
         act = (query.data or "").split(":", 1)[1]
+
+        if act == "home":
+            _clear_user_awaiting_inputs(uid)
+            txt, kb = await _build_home_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer()
+            return
+
+        if act == "cancel_input":
+            _clear_user_awaiting_inputs(uid)
+            txt, kb = await _build_home_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer("Entrada cancelada.")
+            return
+
         if act == "buscar":
-            awaiting_search_users.add(query.from_user.id)
-            await safe_reply_text(
+            _clear_user_awaiting_inputs(uid)
+            awaiting_search_users.add(uid)
+            await safe_edit_text(
                 query.message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + AnimeFLV + Donghuas)**\n"
+                "🔎 **Buscador Unificado**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
-                "(o usa `/buscar nombre`, `/cancel` para cancelar).",
+                "Busca al instante en **CompucaliTV + Cuevana3w + Anime + Donghuas + Manga**.\n\n"
+                "💬 Envíame ahora el **nombre de la película, serie, anime o manga**:",
+                reply_markup=build_search_prompt_keyboard(),
             )
-            await query.answer("Escribe el nombre a buscar.")
+            await query.answer("Escribe el título a buscar.")
             return
+
         if act == "animet":
-            awaiting_anime_search_users.add(query.from_user.id)
-            await safe_reply_text(
+            _clear_user_awaiting_inputs(uid)
+            awaiting_anime_search_users.add(uid)
+            await safe_edit_text(
                 query.message,
-                "🌸 **Buscador Anime (AnimeYT + AnimeFLV)**\n"
+                "🌸 **Buscador de Anime (AnimeYT + AnimeFLV)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre del anime** que quieres buscar "
-                "(o usa `/anime nombre`, `/cancel` para cancelar).",
+                "💬 Envíame ahora el **nombre del anime** que deseas buscar:",
+                reply_markup=build_search_prompt_keyboard(),
             )
-            await query.answer("Escribe el nombre del anime a buscar.")
+            await query.answer("Escribe el nombre del anime.")
             return
+
+        if act == "cuevana":
+            _clear_user_awaiting_inputs(uid)
+            awaiting_cuevana_search_users.add(uid)
+            await safe_edit_text(
+                query.message,
+                "🎥 **Buscador de Cine y Series (Cuevana3w)**\n"
+                f"`{DIVIDER}`\n"
+                "💬 Envíame el **título** o pega un **enlace** de Cuevana3w:",
+                reply_markup=build_search_prompt_keyboard(),
+            )
+            await query.answer("Escribe la película o serie.")
+            return
+
         if act == "apk":
-            awaiting_apk_search_users.add(query.from_user.id)
-            awaiting_search_users.discard(query.from_user.id)
-            awaiting_anime_search_users.discard(query.from_user.id)
-            await safe_reply_text(
+            _clear_user_awaiting_inputs(uid)
+            awaiting_apk_search_users.add(uid)
+            await safe_edit_text(
                 query.message,
                 "📱 **Buscador de APKs y XAPKs (Uptodown + APKPure)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre de la app o juego** que quieres buscar "
-                "(o pega un enlace de Uptodown / APKPure, `/cancel` para salir).",
+                "💬 Envíame el **nombre de la app o juego** (o pega un enlace):",
+                reply_markup=build_search_prompt_keyboard(),
             )
-            await query.answer("Escribe el nombre de la app a buscar.")
+            await query.answer("Escribe el nombre de la app.")
             return
+
         if act == "libros":
             from handlers.books_handlers import awaiting_books_search_users
 
-            awaiting_books_search_users.add(query.from_user.id)
-            awaiting_search_users.discard(query.from_user.id)
-            awaiting_anime_search_users.discard(query.from_user.id)
-            awaiting_apk_search_users.discard(query.from_user.id)
-            await safe_reply_text(
+            _clear_user_awaiting_inputs(uid)
+            awaiting_books_search_users.add(uid)
+            await safe_edit_text(
                 query.message,
-                "📚 **Buscador de Libros Legales (Español)**\n"
+                "📚 **Buscador de Libros en Español**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **título, autor o temática** que quieres buscar\n"
-                "(ej. `Don Quijote`, `autor:Julio Verne`, `tema:astronomía`, `/cancel` para salir).",
+                "💬 Envíame el **título, autor o temática**:\n"
+                "*(Ej: `Don Quijote`, `autor:Julio Verne`, `tema:historia`)*",
+                reply_markup=build_search_prompt_keyboard(),
             )
             await query.answer("Escribe tu búsqueda de libro.")
             return
-        if act == "toggle_auto":
-            u = await db.get_user(query.from_user.id)
-            nxt = not (u.auto_mode if u else False)
-            await db.set_auto_mode(query.from_user.id, nxt)
-            await query.message.edit_reply_markup(
-                build_main_menu_keyboard(query.from_user.id == config.owner_id, auto_mode=nxt)
+
+        if act == "manga":
+            from handlers.manga_handlers import awaiting_manga_search_users
+
+            _clear_user_awaiting_inputs(uid)
+            awaiting_manga_search_users.add(uid)
+            await safe_edit_text(
+                query.message,
+                "📖 **Buscador de Manga / Manhwa (SubManhwa + Olympus)**\n"
+                f"`{DIVIDER}`\n"
+                "💬 Envíame el **nombre del manga** o pega el enlace de la serie:",
+                reply_markup=build_search_prompt_keyboard(),
             )
+            await query.answer("Escribe el nombre del manga.")
+            return
+
+        if act == "pcgames":
+            from handlers.pcgames_handlers import awaiting_pcgames_search_users
+
+            _clear_user_awaiting_inputs(uid)
+            awaiting_pcgames_search_users.add(uid)
+            await safe_edit_text(
+                query.message,
+                "🎮 **Buscador de Juegos PC (Gamezfull + DODI Repacks)**\n"
+                f"`{DIVIDER}`\n"
+                "💬 Envíame el **nombre del juego** o pega su enlace:",
+                reply_markup=build_search_prompt_keyboard(),
+            )
+            await query.answer("Escribe el nombre del juego.")
+            return
+
+        if act == "youtube":
+            _clear_user_awaiting_inputs(uid)
+            awaiting_youtube_search_users.add(uid)
+            await safe_edit_text(
+                query.message,
+                "▶️ **Buscador de YouTube**\n"
+                f"`{DIVIDER}`\n"
+                "💬 Envíame lo que quieres buscar (o pega un enlace de YouTube):",
+                reply_markup=build_search_prompt_keyboard(),
+            )
+            await query.answer("Escribe tu búsqueda de YouTube.")
+            return
+
+        if act == "estrenos":
+            await query.answer("Cargando estrenos...")
+            user_lbl = f"@{query.from_user.username}" if query.from_user.username else (query.from_user.first_name or str(uid))
+            await _present_compucali_catalog(
+                query.message,
+                uid,
+                user_lbl,
+                query.message.chat.id,
+                route_type="estrenos",
+                wait_msg=query.message,
+                site="compucalitv",
+            )
+            return
+
+        if act == "futbol":
+            await query.answer("Abriendo Fútbol Libre...")
+            await safe_edit_text(
+                query.message,
+                "⚽ **Fútbol Libre**\n"
+                f"`{DIVIDER}`\n"
+                "Usa el comando `/futbol` para abrir la agenda de partidos y transmisión en vivo.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
+            )
+            return
+
+        if act == "settings":
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer()
+            return
+
+        if act in {"toggle_auto", "toggle_auto_cfg"}:
+            u = await db.get_user(uid)
+            nxt = not (u.auto_mode if u else False)
+            await db.set_auto_mode(uid, nxt)
+            if act == "toggle_auto_cfg":
+                txt, kb = await _build_settings_panel(uid)
+                await safe_edit_text(query.message, txt, reply_markup=kb)
+            else:
+                txt, kb = await _build_home_panel(uid)
+                await safe_edit_text(query.message, txt, reply_markup=kb)
             await query.answer(f"Modo Lotes {'ON' if nxt else 'OFF'}")
-        elif act == "stats":
-            await cmd_stats(_client, query.message)
+            return
+
+        if act == "del_thumb":
+            await db.set_custom_thumb(uid, None)
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer("🗑️ Miniatura personalizada eliminada.")
+            return
+
+        if act == "del_wm":
+            await db.set_watermark(uid, "")
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer("🗑️ Marca de agua eliminada.")
+            return
+
+        if act == "tip_canal":
+            await safe_edit_text(
+                query.message,
+                "🎯 **Configurar Canal o Grupo Destino (`/canal`)**\n"
+                f"`{DIVIDER}`\n"
+                "├ **En un grupo:** envía `/canal aqui` dentro del grupo.\n"
+                "├ **En un canal:** pon al bot como admin y envía `/canal @tu_canal` o `/canal -100ID`.\n"
+                "└ **Volver al chat privado:** envía `/canal off`.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a Ajustes", callback_data="menu:settings")]]),
+            )
             await query.answer()
-        elif act == "queue":
-            await cmd_queue(_client, query.message)
+            return
+
+        if act == "tip_thumb":
+            await safe_edit_text(
+                query.message,
+                "🖼️ **Miniatura y Marca de Agua**\n"
+                f"`{DIVIDER}`\n"
+                "├ **Miniatura:** responde a una foto con `/setthumb`.\n"
+                "└ **Marca de agua:** envía `/setwatermark br @TuCanal` (`tl|tr|bl|br`).",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a Ajustes", callback_data="menu:settings")]]),
+            )
             await query.answer()
-        elif act == "help":
-            await cmd_help(_client, query.message)
+            return
+
+        if act == "stats":
+            await safe_edit_text(
+                query.message,
+                await _build_stats_text(),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("⚙️ Ajustes", callback_data="menu:settings"),
+                            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                        ]
+                    ]
+                ),
+            )
             await query.answer()
+            return
+
+        if act == "queue":
+            await safe_edit_text(
+                query.message,
+                _build_queue_text(),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("🔄 Refrescar", callback_data="menu:queue"),
+                            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                        ]
+                    ]
+                ),
+            )
+            await query.answer()
+            return
+
+        if act == "help":
+            await safe_edit_text(
+                query.message,
+                format_help_card("main", is_owner=is_owner),
+                reply_markup=build_help_keyboard("main", is_owner=is_owner),
+            )
+            await query.answer()
+            return
+
+        if act.startswith("help_cat:"):
+            cat = act.split(":", 1)[1]
+            if cat == "admin" and not is_owner:
+                cat = "main"
+            await safe_edit_text(
+                query.message,
+                format_help_card(cat, is_owner=is_owner),
+                reply_markup=build_help_keyboard(cat, is_owner=is_owner),
+            )
+            await query.answer()
+            return
 
     @app.on_callback_query(filters.regex(r"^opt:"))
     async def cb_compress_opt(_client: Client, query: CallbackQuery) -> None:
@@ -5115,6 +5368,27 @@ def register_user_handlers(
             await query.answer(f"Historial limpiado ({cleared} registros).", show_alert=True)
 
         channels = await db.list_watched_channels(user_id=uid)
+        if act == "list":
+            if not channels:
+                await safe_edit_text(
+                    query.message,
+                    "📡 **Canales y Series Seguidos**\n"
+                    f"`{DIVIDER}`\n"
+                    "No sigues ningún canal o serie todavía.\n\n"
+                    "├ **En vivo:** `/canales https://twitch.tv/canal`\n"
+                    "└ **Series/Anime:** `/seguir <url_serie>`",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
+                )
+            else:
+                await safe_edit_text(
+                    query.message,
+                    f"📡 **Canales y Series Seguidos ({len(channels)})**\n`{DIVIDER}`\n"
+                    "🔴 En vivo · 📺 Serie/Anime — Toca para gestionar:",
+                    reply_markup=build_channels_keyboard(channels),
+                    disable_web_page_preview=True,
+                )
+            await query.answer()
+            return
         with contextlib.suppress(Exception):
             await query.message.edit_reply_markup(build_channels_keyboard(channels))
         await query.answer()

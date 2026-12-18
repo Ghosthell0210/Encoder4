@@ -175,6 +175,7 @@ def build_futbol_agenda_keyboard(
         tail_row.append(InlineKeyboardButton("⏹️ Detener Live", callback_data=f"fut:stop:{agenda_id}"))
     else:
         tail_row.append(InlineKeyboardButton("⚙️ Config RTMP", callback_data=f"fut:rtmphelp:{agenda_id}"))
+    tail_row.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
     tail_row.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"fut:close:{agenda_id}"))
     rows.append(tail_row)
     return InlineKeyboardMarkup(rows)
@@ -453,12 +454,22 @@ def register_futbol_handlers(
 
         _ACTIVE_LIVE_WATCHER = asyncio.create_task(_loop())
 
-    async def _open_agenda_panel(message: Message, *, show_channels_first: bool = False) -> None:
-        assert message.from_user is not None
-        wait = await message.reply_text(
-            "⚽ <b>Cargando agenda de Fútbol Libre...</b>",
-            parse_mode=ParseMode.HTML,
-        )
+    async def _open_agenda_panel(
+        message: Message,
+        *,
+        show_channels_first: bool = False,
+        user_id_override: int | None = None,
+        edit_existing: bool = False,
+    ) -> None:
+        uid = int(user_id_override or (message.from_user.id if message.from_user else 0))
+        if edit_existing:
+            wait = message
+            await _safe_edit_html(wait, "⚽ <b>Cargando agenda de Fútbol Libre...</b>")
+        else:
+            wait = await message.reply_text(
+                "⚽ <b>Cargando agenda de Fútbol Libre...</b>",
+                parse_mode=ParseMode.HTML,
+            )
         pref_domain = await _get_futbol_domain()
         target_tz = await _get_futbol_tz()
         try:
@@ -473,13 +484,14 @@ def register_futbol_handlers(
                 f"<code>{html.escape(str(exc)[:220])}</code>\n\n"
                 "Si el espejo cambió de dominio, actualiza con:\n"
                 "<code>/futbol dominio https://nuevo-dominio</code>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:home")]]),
             )
             return
 
         _cleanup_agendas()
         agenda_id = secrets.token_hex(4)
         pending_futbol_agendas[agenda_id] = {
-            "user_id": message.from_user.id,
+            "user_id": uid,
             "chat_id": message.chat.id,
             "base_url": active_base,
             "matches": matches,
@@ -488,7 +500,7 @@ def register_futbol_handlers(
             "ts": time.time(),
         }
 
-        rtmp_ready = await _is_rtmp_ready(message.from_user.id)
+        rtmp_ready = await _is_rtmp_ready(uid)
         if show_channels_first:
             txt = (
                 f"📺 <b>Canales 24/7 · Fútbol Libre</b>\n"
@@ -554,7 +566,10 @@ def register_futbol_handlers(
             try:
                 norm_dom = normalize_futbol_domain(parts[2])
             except ValueError as exc:
-                await message.reply_text(f"⚠️ Dominio inválido: `{exc}`")
+                await message.reply_text(
+                    f"⚠️ Dominio inválido: <code>{html.escape(str(exc))}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             await db.set_setting("futbol_domain", norm_dom)
             await message.reply_text(
@@ -825,6 +840,16 @@ def register_futbol_handlers(
 
         if action == "noop":
             await _safe_answer_cb(query)
+            return
+
+        if action == "open":
+            await _safe_answer_cb(query, "Cargando Fútbol Libre...")
+            await _open_agenda_panel(
+                query.message,
+                show_channels_first=False,
+                user_id_override=query.from_user.id if query.from_user else 0,
+                edit_existing=True,
+            )
             return
 
         if action == "stop":

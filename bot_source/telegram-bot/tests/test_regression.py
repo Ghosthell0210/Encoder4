@@ -655,5 +655,92 @@ class TestRegression(unittest.TestCase):
         self.assertIn("ayt:pick:ayt1:1", flat)
 
 
+class TestHydroCompress40UX(unittest.TestCase):
+    def test_unified_hub_help_settings_and_home_navigation(self) -> None:
+        home_user = ui_helpers.format_home_card(
+            False,
+            auto_mode=False,
+            active_count=0,
+            pending_count=0,
+            canal_label="Mi Canal",
+            session_label="Conectada",
+        )
+        home_owner = ui_helpers.format_home_card(
+            True,
+            auto_mode=True,
+            active_count=1,
+            pending_count=2,
+            concurrency_limit=1,
+            canal_label="Mi Canal",
+            session_label="Conectada",
+        )
+        self.assertIn("HydroCompress 4.0", home_user)
+        self.assertIn("Libre (0 en curso)", home_user)
+        self.assertIn("HydroCompress 4.0", home_owner)
+        self.assertNotIn("CPU Host:", home_owner)
+
+        kb_user = ui_helpers.build_main_menu_keyboard(is_owner=False)
+        cbs_user = [getattr(b, "callback_data", "") for row in kb_user.inline_keyboard for b in row]
+        for expected in ("menu:buscar", "menu:animet", "menu:cuevana", "menu:apk", "menu:libros", "menu:manga", "fut:open", "menu:pcgames", "menu:youtube", "menu:estrenos", "ls:open:", "menu:queue", "menu:settings", "ch:list", "menu:help"):
+            self.assertIn(expected, cbs_user)
+        self.assertNotIn("adm:refresh", cbs_user)
+
+        kb_owner = ui_helpers.build_main_menu_keyboard(is_owner=True)
+        cbs_owner = [getattr(b, "callback_data", "") for row in kb_owner.inline_keyboard for b in row]
+        self.assertIn("adm:refresh", cbs_owner)
+
+        # Ayuda interactiva por categorías y ajustes personales
+        self.assertIn("Buscadores", ui_helpers.format_help_card("search", is_owner=False))
+        self.assertIn("🛠️ Comandos Admin", [getattr(b, "text", "") for r in ui_helpers.build_help_keyboard("main", is_owner=True).inline_keyboard for b in r])
+        self.assertNotIn("admin", [getattr(b, "callback_data", "").split(":")[-1] for r in ui_helpers.build_help_keyboard("main", is_owner=False).inline_keyboard for b in r])
+
+        settings_txt = ui_helpers.format_user_settings_card(
+            auto_mode=True, canal_label="-100123", has_thumb=True, watermark_text="@Test", watermark_pos="br", watched_count=2
+        )
+        self.assertIn("Mis Ajustes", settings_txt)
+        settings_cbs = [getattr(b, "callback_data", "") for r in ui_helpers.build_user_settings_keyboard(auto_mode=True, has_thumb=True, has_watermark=True).inline_keyboard for b in r]
+        for expected in ("menu:toggle_auto_cfg", "menu:del_thumb", "menu:del_wm", "menu:home"):
+            self.assertIn(expected, settings_cbs)
+
+        # Admin, /ls y /canales incluyen regreso a menu:home
+        adm_cbs = [getattr(b, "callback_data", "") for r in ui_helpers.build_admin_keyboard("private", 1, 2, "gofile", True).inline_keyboard for b in r]
+        for expected in ("adm:usage", "adm:logs", "adm:incidents", "adm:proxy", "adm:users", "menu:home"):
+            self.assertIn(expected, adm_cbs)
+        ch_cbs = [getattr(b, "callback_data", "") for r in ui_helpers.build_channels_keyboard([]).inline_keyboard for b in r]
+        self.assertIn("menu:home", ch_cbs)
+        ls_cbs = [getattr(b, "callback_data", "") for r in ui_helpers.build_ls_keyboard([], "").inline_keyboard for b in r]
+        self.assertIn("menu:home", ls_cbs)
+
+        # Barra de progreso omite Resolución cuando está vacía (descargas de archivos no-video)
+        file_card = ui_helpers.format_progress_card(title="🌐 Descargando URL", filename="archivo.zip", percent=25.0, done_bytes=25, total_bytes=100, resolution="", job_id="j1")
+        self.assertNotIn("Resolución:", file_card)
+
+    def test_slash_menu_decluttered_and_catchall_cancel_complete(self) -> None:
+        import ast
+        import re
+
+        bot_src = (BOT_ROOT / "bot.py").read_text(encoding="utf-8")
+        m_user = re.search(r"USER_BOT_COMMANDS.*?=\s*\[(.*?)\]", bot_src, re.S)
+        m_owner = re.search(r"OWNER_BOT_COMMANDS.*?=\s*\[(.*?)\]", bot_src, re.S)
+        self.assertIsNotNone(m_user)
+        self.assertIsNotNone(m_owner)
+        user_cmds = re.findall(r'BotCommand\("([^"]+)"', m_user.group(1))
+        owner_only_cmds = re.findall(r'BotCommand\("([^"]+)"', m_owner.group(1))
+        self.assertLessEqual(len(user_cmds), 20)
+        self.assertNotIn("extract", user_cmds)
+        self.assertNotIn("reiniciar", owner_only_cmds)
+        self.assertIn("libros", user_cmds)
+
+        uh_src = (BOT_ROOT / "handlers" / "user_handlers.py").read_text(encoding="utf-8")
+        m_catch = re.search(r"~filters\.command\(\s*\[(.*?)\]\s*\)", uh_src, re.S)
+        self.assertIsNotNone(m_catch)
+        excluded = set(ast.literal_eval("[" + m_catch.group(1) + "]"))
+        for alias in ("cancel", "cancelar", "dodi"):
+            self.assertIn(alias, excluded)
+        for state_name in ("awaiting_books_search_users", "awaiting_manga_search_users", "awaiting_manga_range_users", "awaiting_pcgames_search_users"):
+            self.assertIn(state_name, uh_src)
+
+
 if __name__ == "__main__":
     unittest.main()
+

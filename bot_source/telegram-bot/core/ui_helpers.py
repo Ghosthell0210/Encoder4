@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
+import html as _html
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -252,7 +253,7 @@ def format_progress_card(
     job_id: str = "",
     owner_telemetry: OwnerTelemetry | None = None,
 ) -> str:
-    """Formatea una tarjeta de progreso clara para todos los usuarios + telemetría extra para el dueño."""
+    """Formatea una tarjeta de progreso limpia para todos los usuarios + telemetría extra para el dueño."""
     lines: list[str] = [title, f"`{DIVIDER}`"]
     if filename:
         lines.append(f"├ **Archivo:** `{safe_code(filename, 46)}`")
@@ -267,9 +268,10 @@ def format_progress_card(
 
     spd_lbl = speed_text.strip() or "Calculando..."
     eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
-    res_lbl = resolution.strip() or "Auto"
     lines.append(f"├ **Vel:** `{spd_lbl}` · **ETA:** `{eta_lbl}`")
-    lines.append(f"├ **Resolución:** `{safe_code(res_lbl, 28)}`")
+    res_lbl = resolution.strip()
+    if res_lbl and res_lbl.lower() not in {"archivo", "documento", "n/d"}:
+        lines.append(f"├ **Resolución:** `{safe_code(res_lbl, 28)}`")
     if extra_line:
         lines.append(f"├ {extra_line}")
 
@@ -291,41 +293,264 @@ def format_progress_card(
     return "\n".join(lines)
 
 
-def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineKeyboardMarkup:
-    auto_lbl = "⚡ Modo Lotes: ON" if auto_mode else "⚡ Modo Lotes: OFF"
+def html_esc(value: object, max_len: int = 0) -> str:
+    """Escapa texto para mensajes ParseMode.HTML respetando límite opcional."""
+    txt = str(value if value is not None else "")
+    if max_len > 0 and len(txt) > max_len:
+        txt = txt[: max(1, max_len - 1)].rstrip() + "…"
+    return _html.escape(txt)
+
+
+def build_html_nav_footer(
+    *,
+    back_cb: str = "",
+    back_label: str = "⬅️ Volver",
+    include_home: bool = True,
+    close_cb: str = "",
+    close_label: str = "❌ Cerrar",
+) -> list[InlineKeyboardButton]:
+    """Fila estándar de navegación inferior para teclados unificados."""
+    row: list[InlineKeyboardButton] = []
+    if back_cb:
+        row.append(InlineKeyboardButton(back_label, callback_data=back_cb))
+    if include_home:
+        row.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
+    if close_cb:
+        row.append(InlineKeyboardButton(close_label, callback_data=close_cb))
+    return row
+
+
+def format_status_card(
+    kind: str,
+    title: str,
+    detail: str = "",
+    hint: str = "",
+) -> str:
+    """Tarjeta breve estandarizada para estados (ok, warn, error, info, wait)."""
+    icon_map = {
+        "ok": "✅",
+        "warn": "⚠️",
+        "error": "❌",
+        "info": "ℹ️",
+        "wait": "⏳",
+    }
+    icon = icon_map.get(kind, "ℹ️")
+    lines = [f"{icon} **{title}**"]
+    if detail:
+        lines.append(f"`{DIVIDER}`")
+        lines.append(detail)
+    if hint:
+        lines.append(f"\n💡 _{hint}_")
+    return "\n".join(lines)
+
+
+def format_home_card(
+    is_owner: bool,
+    *,
+    auto_mode: bool = False,
+    active_count: int = 0,
+    pending_count: int = 0,
+    concurrency_limit: int = 1,
+    canal_label: str = "Este chat",
+    session_label: str = "Desconectada",
+) -> str:
+    """Tarjeta compacta de bienvenida y centro de control para /start."""
+    auto_badge = "ON" if auto_mode else "OFF"
+    if active_count or pending_count:
+        queue_badge = f"{active_count}/{concurrency_limit} activos · {pending_count} en espera"
+    else:
+        queue_badge = "Libre (0 en curso)"
+
+    role_hdr = "👑 **HydroCompress 4.0 · Centro de Control**" if is_owner else "🌊 **HydroCompress 4.0**"
+    lines = [
+        role_hdr,
+        f"`{DIVIDER}`",
+        "Envía **videos**, **archivos**, **enlaces**, **torrents** o explora el catálogo:",
+        "",
+        f"├ **Cola:** `{queue_badge}`",
+        f"├ **Destino (`/canal`):** `{safe_code(canal_label, 32)}`",
+        f"├ **Cuenta 4 GB:** `{safe_code(session_label, 32)}`",
+        f"└ **Modo Lotes:** `{auto_badge}`",
+    ]
+    return "\n".join(lines)
+
+
+def build_search_prompt_keyboard(cancel_cb: str = "menu:cancel_input") -> InlineKeyboardMarkup:
+    """Teclado ligero cuando el bot espera una consulta de búsqueda por texto."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                InlineKeyboardButton("❌ Cancelar", callback_data=cancel_cb),
+            ]
+        ]
+    )
+
+
+def format_user_settings_card(
+    *,
+    auto_mode: bool,
+    canal_label: str,
+    has_thumb: bool,
+    watermark_text: str = "",
+    watermark_pos: str = "br",
+    watched_count: int = 0,
+) -> str:
+    """Tarjeta limpia de preferencias personales del usuario."""
+    wm_lbl = f"{safe_code(watermark_text, 28)} ({watermark_pos})" if watermark_text else "Desactivada"
+    return "\n".join(
+        [
+            "⚙️ **Mis Ajustes · HydroCompress**",
+            f"`{DIVIDER}`",
+            f"├ **Modo Lotes (`/auto`):** `{'Activado' if auto_mode else 'Desactivado'}`",
+            f"├ **Canal destino (`/canal`):** `{safe_code(canal_label, 32)}`",
+            f"├ **Vigilancia (`/canales`):** `{watched_count} seguimientos`",
+            f"├ **Miniatura (`/setthumb`):** `{'Personalizada' if has_thumb else 'Automática'}`",
+            f"└ **Marca de agua:** `{wm_lbl}`",
+        ]
+    )
+
+
+def build_user_settings_keyboard(
+    *,
+    auto_mode: bool,
+    has_thumb: bool,
+    has_watermark: bool,
+) -> InlineKeyboardMarkup:
+    auto_lbl = "⚡ Lotes automáticos: ON" if auto_mode else "⚡ Lotes automáticos: OFF"
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto_cfg")],
+        [
+            InlineKeyboardButton("📡 Canales / Series", callback_data="ch:list"),
+            InlineKeyboardButton("📊 Estadísticas", callback_data="menu:stats"),
+        ],
+        [
+            InlineKeyboardButton("🎯 Guía /canal", callback_data="menu:tip_canal"),
+            InlineKeyboardButton("🖼️ Guía Miniatura", callback_data="menu:tip_thumb"),
+        ],
+    ]
+    clear_row: list[InlineKeyboardButton] = []
+    if has_thumb:
+        clear_row.append(InlineKeyboardButton("🗑️ Quitar Miniatura", callback_data="menu:del_thumb"))
+    if has_watermark:
+        clear_row.append(InlineKeyboardButton("🗑️ Quitar Marca", callback_data="menu:del_wm"))
+    if clear_row:
+        rows.append(clear_row)
+    rows.append([InlineKeyboardButton("⬅️ Volver al Menú", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_help_card(category: str = "main", is_owner: bool = False) -> str:
+    """Guía interactiva por categorías para /help."""
+    cat = (category or "main").strip().lower()
+    if cat == "search":
+        return (
+            "🔎 **Guía · Buscadores y Catálogos**\n"
+            f"`{DIVIDER}`\n"
+            "├ `/buscar <texto>` — Cine, Series, Cuevana3w, Anime, Donghuas y Manga\n"
+            "├ `/futbol` — Agenda en vivo, emisión RTMP al canal y grabación DVR\n"
+            "├ `/cuevana <texto|url>` · `/estrenos` · `/ranking`\n"
+            "├ `/anime <nombre>` · `/manga <nombre>` (descarga `.cbz`/`.zip`)\n"
+            "├ `/youtube <texto>` (o `@bot <texto>` en cualquier chat)\n"
+            "└ `/apk <app>` · `/pcgames <juego>` · `/libros <título|autor>`"
+        )
+    if cat == "files":
+        return (
+            "📁 **Guía · Descargas, Compresión y `/ls`**\n"
+            f"`{DIVIDER}`\n"
+            "├ **Video directo** — Abre panel H.265 / AV1 / H.264 / 2-Pass / Remux / MP3\n"
+            "├ **Archivo o enlace no-video** — Descarga directa y guardado en `/ls`\n"
+            "├ `/leech <url|magnet>` — Descarga sin recomprimir\n"
+            "├ `/ls` — Explorador del servidor (enlaces HTTP directos y TTL 48h)\n"
+            "├ `/unzip <ruta|url> [clave]` — Extrae `.zip`, `.rar`, `.7z` y multipartes\n"
+            "└ `/mediainfo` y `/ss [hd]` — Ficha técnica y capturas (responde a un video)"
+        )
+    if cat == "settings":
+        return (
+            "⚙️ **Guía · Ajustes, Canales y Vigilancia**\n"
+            f"`{DIVIDER}`\n"
+            "├ `/auto` — Encola videos seguidos automáticamente con tu preset\n"
+            "├ `/canal <id|@canal|aqui|off>` — Define el chat/canal destino\n"
+            "├ `/canales [url]` y `/seguir <url>` — Alertas y descarga de estrenos\n"
+            "├ `/setthumb` · `/delthumb` — Miniatura personalizada (responde a foto)\n"
+            "└ `/setwatermark [tl|tr|bl|br] texto` · `/delwatermark` — Marca de agua"
+        )
+    if cat == "admin" and is_owner:
+        return (
+            "🛠️ **Guía · Administración (Dueño)**\n"
+            f"`{DIVIDER}`\n"
+            "├ `/admin` — Panel principal, acceso, hilos, alertas y subida >2 GB\n"
+            "├ `/live` · `/usage` · `/logs [err|file]` — Monitor y consumo Pelican\n"
+            "├ `/audit` · `/incidentes` — Diagnóstico integral de módulos\n"
+            "├ `/users` · `/adduser` · `/deluser` — Lista blanca de acceso\n"
+            "├ `/proxy` · `/seturl` · `/setdump` · `/login` · `/logout`\n"
+            "└ `/update` · `/restart` · `/purge` · `/cancelall`"
+        )
+    return (
+        "❓ **Guía Rápida · HydroCompress 4.0**\n"
+        f"`{DIVIDER}`\n"
+        "Envía directamente cualquier **video**, **archivo comprimido**, **enlace web** o **magnet**.\n\n"
+        "├ **Cola y Estado:** `/queue` · `/stats` · `/cancel` · `/id`\n"
+        "├ **Explorador Servidor:** `/ls` · `/unzip` · `/leech`\n"
+        "└ **Menú Principal:** `/start`\n\n"
+        "👇 *Elige una categoría para ver los detalles:*"
+    )
+
+
+def build_help_keyboard(active_cat: str = "main", is_owner: bool = False) -> InlineKeyboardMarkup:
+    def _lbl(key: str, text: str) -> str:
+        return f"• {text} •" if active_cat == key else text
+
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("🔎 Buscador (Cine y Anime)", callback_data="menu:buscar"),
-            InlineKeyboardButton("🌸 Buscar Anime", callback_data="menu:animet"),
+            InlineKeyboardButton(_lbl("main", "🏠 Resumen"), callback_data="menu:help_cat:main"),
+            InlineKeyboardButton(_lbl("search", "🔎 Buscadores"), callback_data="menu:help_cat:search"),
         ],
         [
-            InlineKeyboardButton("📱 Buscar APKs", callback_data="menu:apk"),
-            InlineKeyboardButton("📚 Buscar Libros", callback_data="menu:libros"),
+            InlineKeyboardButton(_lbl("files", "📁 Archivos /ls"), callback_data="menu:help_cat:files"),
+            InlineKeyboardButton(_lbl("settings", "⚙️ Ajustes"), callback_data="menu:help_cat:settings"),
+        ],
+    ]
+    if is_owner:
+        rows.append([InlineKeyboardButton(_lbl("admin", "🛠️ Comandos Admin"), callback_data="menu:help_cat:admin")])
+    rows.append([InlineKeyboardButton("⬅️ Volver al Menú", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🔎 Buscar Todo", callback_data="menu:buscar"),
+            InlineKeyboardButton("🌸 Anime", callback_data="menu:animet"),
+            InlineKeyboardButton("🎥 Cuevana", callback_data="menu:cuevana"),
         ],
         [
-            InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
-            InlineKeyboardButton("📋 Cola Activa", callback_data="menu:queue"),
+            InlineKeyboardButton("📱 APKs", callback_data="menu:apk"),
+            InlineKeyboardButton("📚 Libros", callback_data="menu:libros"),
+            InlineKeyboardButton("📖 Manga", callback_data="menu:manga"),
         ],
         [
-            InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto"),
-            InlineKeyboardButton("📁 Explorador /ls", callback_data="ls:open:"),
+            InlineKeyboardButton("⚽ Fútbol en Vivo", callback_data="fut:open"),
+            InlineKeyboardButton("🎮 Juegos PC", callback_data="menu:pcgames"),
+            InlineKeyboardButton("▶️ YouTube", callback_data="menu:youtube"),
         ],
         [
-            InlineKeyboardButton("📡 Canales en Vivo", callback_data="ch:list"),
-            InlineKeyboardButton("❓ Guía y Comandos", callback_data="menu:help"),
+            InlineKeyboardButton("🔥 Estrenos", callback_data="menu:estrenos"),
+            InlineKeyboardButton("📁 Archivos /ls", callback_data="ls:open:"),
+            InlineKeyboardButton("📋 Cola", callback_data="menu:queue"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ Mis Ajustes", callback_data="menu:settings"),
+            InlineKeyboardButton("📡 Canales", callback_data="ch:list"),
+            InlineKeyboardButton("❓ Guía", callback_data="menu:help"),
         ],
     ]
     if is_owner:
         rows.append(
             [
-                InlineKeyboardButton("🛠️ Panel Admin", callback_data="adm:refresh"),
+                InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"),
                 InlineKeyboardButton("📈 Monitor /live", callback_data="adm:live"),
-            ]
-        )
-        rows.append(
-            [
-                InlineKeyboardButton("🧪 Auditoría /audit", callback_data="adm:audit"),
-                InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
+                InlineKeyboardButton("🔄 Actualizar", callback_data="adm:update"),
             ]
         )
     return InlineKeyboardMarkup(rows)
@@ -921,7 +1146,17 @@ def build_admin_keyboard(
                 InlineKeyboardButton("🧪 Auditar Módulos", callback_data="adm:audit"),
             ],
             [
-                InlineKeyboardButton("🌐 Instalar Playwright", callback_data="adm:pw_install"),
+                InlineKeyboardButton("📈 En Vivo (/live)", callback_data="adm:live"),
+                InlineKeyboardButton("📊 Consumo (/usage)", callback_data="adm:usage"),
+                InlineKeyboardButton("📜 Logs", callback_data="adm:logs"),
+            ],
+            [
+                InlineKeyboardButton("🩺 Incidentes", callback_data="adm:incidents"),
+                InlineKeyboardButton("🌐 Proxies", callback_data="adm:proxy"),
+                InlineKeyboardButton("👥 Usuarios", callback_data="adm:users"),
+            ],
+            [
+                InlineKeyboardButton("🌐 Playwright", callback_data="adm:pw_install"),
                 InlineKeyboardButton("🧹 Purgar Temps", callback_data="adm:purge"),
             ],
             [
@@ -930,6 +1165,7 @@ def build_admin_keyboard(
             ],
             [
                 InlineKeyboardButton("🔁 Refrescar", callback_data="adm:refresh"),
+                InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
             ],
         ]
     )
@@ -966,10 +1202,11 @@ def build_channels_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeybo
         )
     rows.append(
         [
-            InlineKeyboardButton("🔄 Comprobar Todos Ahora", callback_data="ch:check_all"),
+            InlineKeyboardButton("🔄 Comprobar Todos", callback_data="ch:check_all"),
             InlineKeyboardButton("🧹 Limpiar Historial", callback_data="ch:clear_hist"),
         ]
     )
+    rows.append([InlineKeyboardButton("🏠 Menú", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1169,7 +1406,12 @@ def build_ls_keyboard(
             row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
             rows.append(row)
 
-    rows.append([InlineKeyboardButton("🔄 Refrescar /ls", callback_data=f"ls:open:{rel_path}")])
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Refrescar", callback_data=f"ls:open:{rel_path}"),
+            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 

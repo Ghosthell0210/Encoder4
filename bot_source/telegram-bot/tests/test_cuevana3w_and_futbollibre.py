@@ -219,6 +219,136 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_gatonplay_star_wars_iv_xl_gl_and_enlaces_publicos_fallback(self) -> None:
+        sw_html = """
+        <html><head><meta property='og:image' content='https://image.tmdb.org/t/p/w780/sw4.jpg'></head>
+        <body>
+          <div class="data"><h1>Star Wars: Episodio IV – Una nueva esperanza 1977 [Latino &#8211; Ingles]</h1></div>
+          <div class="wp-content">
+            <p style="text-align: center;"><span style="color: #ffffff;"><strong>Peso:</strong></span> 4.37 GB</p>
+            <p><a href="https://pastes.gatonplayseries.com/?v=sb9j4-49voucle8" target="_blank" rel="noopener"><img loading="lazy" src="https://gatonplayseries.com/wp-content/uploads/2020/09/EV7.png" alt="" width="250" height="80" /></a></p>
+            <p><a href="https://xl.gl/J18tv" target="_blank" rel="noopener"><img loading="lazy" src="https://www.gatonplayseries.com/wp-content/uploads/2020/10/ENLACES-PUBLICOS.png" alt="" width="250" height="80" /></a></p>
+            <p class="ql-align-center"><span style="color: #ffffff;"><strong>Contraseña:</strong></span> <span style="color: #00ffff;"><strong>*St@°£3#°D¡/°W¿#(“°&amp;)£[“@$4R¬&lt;%}?*</strong></span></p>
+          </div>
+        </body></html>
+        """
+        post = gatonplayseries.parse_gatonplay_post_html(
+            sw_html,
+            "https://www.gatonplayseries.com/peliculas/star-wars-episodio-iv-una-nueva-esperanza-1977-latino-dual/",
+        )
+        self.assertEqual(post.size_text, "4.37 GB")
+        self.assertEqual(post.password, "*St@°£3#°D¡/°W¿#(“°&)£[“@$4R¬<%}?*")
+        self.assertEqual(post.public_shortener_urls, ["https://xl.gl/J18tv"])
+        self.assertEqual(post.vip_paste_urls, ["https://pastes.gatonplayseries.com/?v=sb9j4-49voucle8"])
+        hint = gatonplayseries.format_gatonplay_manual_hint(post)
+        self.assertIn("https://xl.gl/J18tv", hint)
+        self.assertNotIn("requiere cuenta VIP", hint)
+        cands = gatonplayseries.list_gatonplay_server_candidates(post)
+        self.assertEqual(cands[0].url, "https://xl.gl/J18tv")
+
+        # Dominio acortador futuro desconocido envuelto en ENLACES-PUBLICOS.png
+        future_html = """
+        <html><body>
+          <div class="data"><h1>Demo 2026 [Latino]</h1></div>
+          <div class="wp-content">
+            <p><a href="https://pastes.gatonplayseries.com/?v=vip999"><img src="https://gatonplayseries.com/EV7.png" /></a></p>
+            <p><a href="https://newshort.example/abc12"><img src="https://www.gatonplayseries.com/wp-content/uploads/2020/10/ENLACES-PUBLICOS.png" /></a></p>
+          </div>
+        </body></html>
+        """
+        future_post = gatonplayseries.parse_gatonplay_post_html(
+            future_html, "https://www.gatonplayseries.com/peliculas/demo-2026-latino/"
+        )
+        self.assertEqual(future_post.public_shortener_urls, ["https://newshort.example/abc12"])
+
+    def test_gatonplay_free_paste_pastepel_and_gate_detection(self) -> None:
+        fp_url = "https://pastepel.gatonplayseries.com/?v=sw1977free"
+        self.assertTrue(gatonplayseries.is_gatonplay_free_paste_url(fp_url))
+        self.assertFalse(gatonplayseries.is_gatonplay_paste_url(fp_url))
+
+        fp_html = """
+        <html><head><title>Paste Free - Gatonplayseries</title></head><body>
+          <h3>STAR WARS: EPISODIO IV - UNA NUEVA ESPERANZA 1977</h3>
+          <a href="https://www.mediafire.com/file/abc123def456/SW4.rar/file">Mediafire.com</a>
+          <div data-url="https://mega.nz/file/ZZZ#secretkey">Mega</div>
+          <a href="https://www.facebook.com/gatonplayseries">FB</a>
+        </body></html>
+        """
+        links = gatonplayseries.parse_gatonplay_free_paste_html(fp_html, fp_url)
+        self.assertIn("https://www.mediafire.com/file/abc123def456/SW4.rar/file", links)
+        self.assertIn("https://mega.nz/file/ZZZ#secretkey", links)
+        self.assertFalse(any("facebook.com" in u for u in links))
+
+        self.assertEqual(
+            gatonplayseries._detect_gatonplay_shortener_gate(
+                "<div>Click Any Ad/s wait 10 Sec. &amp; Back, Then Scroll Down fore Next Step</div>"
+            ),
+            "ad_click",
+        )
+        self.assertEqual(
+            gatonplayseries._detect_gatonplay_shortener_gate('<div class="cf-turnstile"></div>'),
+            "turnstile",
+        )
+        self.assertEqual(
+            gatonplayseries._detect_gatonplay_shortener_gate('<div class="g-recaptcha"></div>'),
+            "captcha",
+        )
+        self.assertEqual(
+            gatonplayseries._detect_gatonplay_shortener_gate('<button id="startImg">I\'M NOT ROBOT</button>'),
+            "",
+        )
+
+        async def _run() -> None:
+            handler = GatonplayseriesHandler()
+            self.assertTrue(handler.matches(fp_url))
+            with patch.object(gatonplayseries, "_fetch_gatonplay_html", AsyncMock(return_value=fp_html)):
+                opts = await handler.get_options(fp_url)
+                self.assertEqual(len(opts), 2)
+                self.assertTrue(all(o.is_direct_file for o in opts))
+
+                probe = await uploader.probe_url_info(fp_url, Path("/tmp"))
+                self.assertEqual(probe.extractor_key, "gatonplay")
+                self.assertEqual(len(probe.server_candidates), 2)
+
+            # Fast-fail sin clic en anuncios dentro de resolve_gatonplay_shortener_via_browser
+            fake_locator = MagicMock()
+            fake_locator.first = fake_locator
+            fake_locator.count = AsyncMock(return_value=1)
+            fake_locator.is_visible = AsyncMock(return_value=True)
+            fake_locator.click = AsyncMock()
+
+            fake_page = MagicMock()
+            fake_page.url = "https://ai.jobars2.com/2026/09/post.html"
+            fake_page.goto = AsyncMock()
+            fake_page.content = AsyncMock(
+                return_value="<div>Click Any Ad/s wait 10 Sec. & Back, Then Scroll Down fore Next Step</div>"
+            )
+            fake_page.locator = MagicMock(return_value=fake_locator)
+
+            fake_ctx = MagicMock()
+            fake_ctx.pages = [fake_page]
+            fake_ctx.add_init_script = AsyncMock()
+            fake_ctx.close = AsyncMock()
+
+            fake_pw = MagicMock()
+            fake_pw.chromium.launch_persistent_context = AsyncMock(return_value=fake_ctx)
+            fake_cm = MagicMock()
+            fake_cm.__aenter__ = AsyncMock(return_value=fake_pw)
+            fake_cm.__aexit__ = AsyncMock(return_value=False)
+
+            fake_pr_mod = MagicMock(async_playwright=MagicMock(return_value=fake_cm))
+            with patch.dict(sys.modules, {"patchright": MagicMock(), "patchright.async_api": fake_pr_mod}), \
+                 patch.object(gatonplayseries, "_ensure_patchright_ready_once", AsyncMock()), \
+                 patch.object(gatonplayseries, "_select_browser_engine", return_value=("patchright", None, False)):
+                with self.assertRaises(gatonplayseries.GatonplayShortenerError) as err_ctx:
+                    await gatonplayseries.resolve_gatonplay_shortener_via_browser(
+                        "https://zflexlink.com/drHi", timeout_sec=30.0
+                    )
+            self.assertIn("anuncio", str(err_ctx.exception).lower())
+            fake_locator.click.assert_not_awaited()
+
+        asyncio.run(_run())
+
     def test_gatonplay_unified_search_and_keyboard(self) -> None:
         gp_item = gatonplayseries.GatonplaySearchResult(
             post_id="gp12",

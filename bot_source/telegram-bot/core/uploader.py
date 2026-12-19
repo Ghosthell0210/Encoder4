@@ -31,6 +31,7 @@ from config import BotConfig, normalize_public_base_url
 try:
     from core.compucalitv import (
         COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS,
+        CompucaliServerCandidate,
         extract_archive_passwords_from_text,
         extract_multipart_part_info,
         fetch_compucalitv_page_passwords,
@@ -43,6 +44,7 @@ try:
         sort_compucalitv_hosts_by_health,
     )
 except ImportError:
+    CompucaliServerCandidate = None  # type: ignore
     COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS = (  # type: ignore
         "www.compucalitv.com",
         "compucalitv.com",
@@ -148,8 +150,10 @@ try:
     from core.gatonplayseries import (
         GatonplayShortenerError,
         GatonplayVipRequiredError,
+        fetch_gatonplay_free_paste_links,
         fetch_gatonplay_post,
         format_gatonplay_manual_hint,
+        is_gatonplay_free_paste_url,
         is_gatonplay_paste_url,
         is_gatonplay_url,
         list_gatonplay_server_candidates,
@@ -161,10 +165,13 @@ except ImportError:
         pass
     class GatonplayShortenerError(RuntimeError):  # type: ignore
         pass
+    fetch_gatonplay_free_paste_links = None  # type: ignore
     fetch_gatonplay_post = None  # type: ignore
     format_gatonplay_manual_hint = None  # type: ignore
     resolve_gatonplay_shortener_via_browser = None  # type: ignore
     def is_gatonplay_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_gatonplay_free_paste_url(url: str) -> bool:  # type: ignore
         return False
     def is_gatonplay_paste_url(url: str) -> bool:  # type: ignore
         return False
@@ -2260,23 +2267,61 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
         except Exception as exc:
             logger.debug("Probe dedicado AnimeFLV falló (%s): %s", url[:60], exc)
 
+    if is_gatonplay_free_paste_url(url) and fetch_gatonplay_free_paste_links is not None:
+        fp_links = await fetch_gatonplay_free_paste_links(url)
+        if not fp_links:
+            raise GatonplayShortenerError(
+                "No se encontraron enlaces directos de MediaFire/Mega en este enlace de pastepel.gatonplayseries.com. "
+                "Pega directamente el enlace final del servidor."
+            )
+        fp_cands = [
+            CompucaliServerCandidate(
+                index=idx,
+                kind="host",
+                provider=identify_file_host(u) or "host",
+                label=format_compucali_provider_label("", u),
+                url=u,
+                height=1080,
+                quality="1080p",
+                matches_height=True,
+                button_label=f"🟢 {format_compucali_provider_label('', u)}"[:46],
+            )
+            for idx, u in enumerate(fp_links)
+        ]
+        return UrlProbeResult(
+            url=url,
+            title="Gatonplayseries (Paste Free)",
+            extractor_key="gatonplay",
+            qualities=[UrlQualityOption(format_id=fp_links[0], height=1080, label="1080p")],
+            rescued_by_playwright=True,
+            servers=[format_compucali_provider_label("", u) for u in fp_links],
+            server_candidates=fp_cands,
+            extra_meta={"free_paste_links": list(fp_links)},
+        )
+
     if is_gatonplay_paste_url(url):
         raise GatonplayVipRequiredError(
             "Este enlace de pastes.gatonplayseries.com requiere cuenta VIP. "
-            "Usa el enlace público de la ficha o pega aquí el enlace de MediaFire/Mega."
+            "Usa el enlace público de la ficha o pega aquí el enlace de pastepel.gatonplayseries.com / MediaFire / Mega."
         )
 
     if is_gatonplay_url(url) and fetch_gatonplay_post is not None:
         try:
             gp_post = await fetch_gatonplay_post(url)
             if gp_post is not None:
+                gp_free_pastes = list(getattr(gp_post, "free_paste_urls", None) or [])
                 qualities_gp: list[UrlQualityOption] = []
                 primary_url = (
                     gp_post.direct_host_urls[0]
                     if gp_post.direct_host_urls
-                    else (gp_post.public_shortener_urls[0] if gp_post.public_shortener_urls else gp_post.url)
+                    else (
+                        gp_free_pastes[0]
+                        if gp_free_pastes
+                        else (gp_post.public_shortener_urls[0] if gp_post.public_shortener_urls else gp_post.url)
+                    )
                 )
-                if gp_post.direct_host_urls or gp_post.public_shortener_urls:
+                has_public_gp = bool(gp_post.direct_host_urls or gp_free_pastes or gp_post.public_shortener_urls)
+                if has_public_gp:
                     qualities_gp.append(
                         UrlQualityOption(format_id=primary_url, height=1080, label="1080p")
                     )
@@ -2289,6 +2334,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     extra_gp["archive_password"] = gp_post.password
                 if gp_post.size_text:
                     extra_gp["size_text"] = gp_post.size_text
+                if gp_free_pastes:
+                    extra_gp["free_paste_links"] = gp_free_pastes
                 if gp_post.public_shortener_urls:
                     extra_gp["public_links"] = list(gp_post.public_shortener_urls)
                 if gp_post.vip_paste_urls:
@@ -2301,7 +2348,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     media_id=str(gp_post.post_id),
                     qualities=qualities_gp,
                     audio_tracks=audio_opts_gp,
-                    rescued_by_playwright=bool(gp_post.direct_host_urls or gp_post.public_shortener_urls),
+                    rescued_by_playwright=has_public_gp,
                     poster_url=getattr(gp_post, "poster_url", "") or "",
                     overview=getattr(gp_post, "overview", "") or "",
                     year=getattr(gp_post, "year", "") or "",
@@ -4852,10 +4899,43 @@ async def download_from_url(
             tail_afv = afv_errs[-1] if afv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{afv_post.title}' desde AnimeFLV ({tail_afv}).")
 
+    if is_gatonplay_free_paste_url(url) and fetch_gatonplay_free_paste_links is not None:
+        await _emit_stage("Leyendo enlaces de Paste Free (Gatonplayseries)...")
+        fp_targets = await fetch_gatonplay_free_paste_links(url)
+        if not fp_targets:
+            raise GatonplayShortenerError(
+                "No se encontraron enlaces directos de MediaFire/Mega en pastepel.gatonplayseries.com."
+            )
+        fp_errs: list[str] = []
+        for host_u in fp_targets[:4]:
+            h_lbl = format_compucali_provider_label("", host_u)
+            await _emit_stage(f"Descargando desde {h_lbl} (Paste Free)...")
+            try:
+                if is_mega_url(host_u):
+                    res = await download_mega_url(
+                        _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
+                    )
+                else:
+                    res = await _download_host_with_recovery(
+                        host_u,
+                        host_hint=identify_file_host(host_u),
+                        cur_headers={**extra_headers, "Referer": url},
+                        cur_filename_hint=filename_hint,
+                    )
+                if res is not None:
+                    return res
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as exc:
+                logger.warning("Descarga Paste Free falló en %s: %s", h_lbl, exc)
+                fp_errs.append(f"{h_lbl}: {str(exc)[:100]}")
+        tail_fp = fp_errs[-1] if fp_errs else "sin servidores operativos"
+        raise GatonplayShortenerError(f"No se pudo descargar desde Paste Free ({tail_fp}).")
+
     if is_gatonplay_paste_url(url):
         raise GatonplayVipRequiredError(
             "Este enlace de pastes.gatonplayseries.com requiere cuenta VIP. "
-            "Usa el botón 'Enlaces Públicos' de la ficha o pega el enlace final de MediaFire/Mega."
+            "Usa el botón 'Enlaces Públicos' de la ficha o pega el enlace de pastepel.gatonplayseries.com / MediaFire / Mega."
         )
 
     if is_gatonplay_url(url) and fetch_gatonplay_post is not None:
@@ -4875,11 +4955,12 @@ async def download_from_url(
         ]
         pref_u = (preferred_source_url or "").strip()
         if pref_u and pref_u not in excluded_gp:
-            pref_kind = (
-                "host"
-                if identify_file_host(pref_u) in {"mega", "pixeldrain", "gofile", "mediafire", "gdrive"}
-                else "shortener"
-            )
+            if identify_file_host(pref_u) in {"mega", "pixeldrain", "gofile", "mediafire", "gdrive"}:
+                pref_kind = "host"
+            elif is_gatonplay_free_paste_url(pref_u):
+                pref_kind = "free_paste"
+            else:
+                pref_kind = "shortener"
             planned_gp = [(pref_kind, pref_u)] + [(k, u) for k, u in planned_gp if u.strip() != pref_u]
 
         gp_errs: list[str] = []
@@ -4891,6 +4972,19 @@ async def download_from_url(
             target_hosts: list[str] = []
             if cand_kind == "host":
                 target_hosts = [cand_u]
+            elif cand_kind == "free_paste" and fetch_gatonplay_free_paste_links is not None:
+                await _emit_stage("Extrayendo enlaces de Paste Free (Gatonplayseries)...")
+                try:
+                    target_hosts = await fetch_gatonplay_free_paste_links(cand_u)
+                except (JobCancelledError, ValueError):
+                    raise
+                except GatonplayVipRequiredError as exc:
+                    gp_errs.append(str(exc))
+                    continue
+                except Exception as exc:
+                    logger.warning("Fallo leyendo Paste Free Gatonplayseries: %s", exc)
+                    gp_errs.append(f"Paste Free: {str(exc)[:120]}")
+                    continue
             elif resolve_gatonplay_shortener_via_browser is not None:
                 await _emit_stage(f"Resolviendo enlace público {srv_lbl} (Gatonplayseries)...")
                 try:

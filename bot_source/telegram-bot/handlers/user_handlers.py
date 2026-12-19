@@ -137,6 +137,7 @@ try:
         GatonplayVipRequiredError,
         fetch_gatonplay_post,
         format_gatonplay_manual_hint,
+        is_gatonplay_free_paste_url,
         is_gatonplay_paste_url,
         is_gatonplay_url,
         list_gatonplay_server_candidates,
@@ -152,6 +153,8 @@ except ImportError:
     list_gatonplay_server_candidates = None  # type: ignore
     search_gatonplay = None  # type: ignore
     def is_gatonplay_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_gatonplay_free_paste_url(url: str) -> bool:  # type: ignore
         return False
     def is_gatonplay_paste_url(url: str) -> bool:  # type: ignore
         return False
@@ -2472,19 +2475,27 @@ def register_user_handlers(
                 if not meta_hint.get("servers") and getattr(gp_post, "servers", None):
                     meta_hint["servers"] = list(gp_post.servers)
                 meta_hint.setdefault("source_site", "gatonplay")
-                if not gp_post.direct_host_urls and not gp_post.public_shortener_urls and gp_post.vip_paste_urls:
-                    hint_txt = (
-                        format_gatonplay_manual_hint(gp_post)
-                        if format_gatonplay_manual_hint is not None
-                        else "Esta ficha solo tiene enlace VIP."
+                if (
+                    not gp_post.direct_host_urls
+                    and not (getattr(gp_post, "free_paste_urls", None) or [])
+                    and not gp_post.public_shortener_urls
+                    and gp_post.vip_paste_urls
+                ):
+                    vip_lines = [
+                        f"🔒 **Solo enlace VIP en Gatonplayseries**",
+                        f"`{DIVIDER}`",
+                        f"├ **Título:** `{safe_code(gp_post.title, 72, fallback='Título')}`",
+                    ]
+                    if gp_post.size_text:
+                        vip_lines.append(f"├ **Peso:** `{safe_code(gp_post.size_text, 24)}`")
+                    if gp_post.password:
+                        vip_lines.append(f"├ **Contraseña RAR:** `{safe_code(gp_post.password, 80)}`")
+                    vip_lines.append("├ **Estado:** `Esta ficha solo tiene enlace en pastes.gatonplayseries.com (requiere cuenta VIP).`")
+                    vip_lines.append("└ **Qué hacer:** Ábrelo en tu navegador y pega aquí el enlace de `pastepel.gatonplayseries.com` o MediaFire/Mega.")
+                    vip_kb = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🔓 Abrir paste VIP", url=gp_post.vip_paste_urls[0])]]
                     )
-                    await safe_edit_panel(
-                        wait,
-                        f"🔒 **Solo enlace VIP en Gatonplayseries**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Título:** `{safe_code(gp_post.title, 56, fallback='Título')}`\n"
-                        f"└ {safe_code(hint_txt, 260)}",
-                    )
+                    await safe_edit_panel(wait, "\n".join(vip_lines), reply_markup=vip_kb)
                     return
 
         if is_apk_store_url(url) and fetch_apk_app_details is not None:
@@ -2980,7 +2991,11 @@ def register_user_handlers(
             return
         awaiting_gaton_search_users.discard(message.from_user.id)
         m_u = URL_REGEX.search(arg)
-        if m_u and (is_gatonplay_url(m_u.group(0)) or is_gatonplay_paste_url(m_u.group(0))):
+        if m_u and (
+            is_gatonplay_url(m_u.group(0))
+            or is_gatonplay_free_paste_url(m_u.group(0))
+            or is_gatonplay_paste_url(m_u.group(0))
+        ):
             opts = await _load_user_opts(message.from_user.id)
             await _analyze_and_present_url(
                 message,

@@ -47,6 +47,9 @@ GATONPLAY_HOSTS: frozenset[str] = frozenset({
 GATONPLAY_PASTE_HOSTS: frozenset[str] = frozenset({
     "pastes.gatonplayseries.com",
 })
+GATONPLAY_FREE_PASTE_HOSTS: frozenset[str] = frozenset({
+    "pastepel.gatonplayseries.com",
+})
 GATONPLAY_SHORTENER_HOSTS: frozenset[str] = frozenset({
     "zflexlink.com",
     "www.zflexlink.com",
@@ -54,6 +57,9 @@ GATONPLAY_SHORTENER_HOSTS: frozenset[str] = frozenset({
     "www.zflexlinks.com",
     "r2short.com",
     "www.r2short.com",
+    "xl.gl",
+    "www.xl.gl",
+    "g.xl.gl",
 })
 
 _DIRECT_HOSTS: frozenset[str] = frozenset({
@@ -120,7 +126,7 @@ class GatonplayVipRequiredError(RuntimeError):
 
 
 class GatonplayShortenerError(RuntimeError):
-    """Error cuando el acortador público (zflexlink/r2short) no se pudo resolver automáticamente."""
+    """Error cuando el acortador público (zflexlink/r2short/xl.gl) no se pudo resolver automáticamente."""
 
 
 @dataclass(slots=True)
@@ -139,7 +145,7 @@ class GatonplaySearchResult:
 @dataclass(slots=True)
 class GatonplayLinkCandidate:
     url: str
-    kind: str  # "host" | "shortener" | "vip_paste"
+    kind: str  # "host" | "free_paste" | "shortener" | "vip_paste"
     label: str = ""
     host: str = ""
     password: str = ""
@@ -166,6 +172,7 @@ class GatonplayPost:
     password: str = ""
     servers: list[str] = field(default_factory=list)
     direct_host_urls: list[str] = field(default_factory=list)
+    free_paste_urls: list[str] = field(default_factory=list)
     public_shortener_urls: list[str] = field(default_factory=list)
     vip_paste_urls: list[str] = field(default_factory=list)
     links: list[GatonplayLinkCandidate] = field(default_factory=list)
@@ -219,6 +226,14 @@ def is_gatonplay_paste_url(url: str) -> bool:
     return host in GATONPLAY_PASTE_HOSTS
 
 
+def is_gatonplay_free_paste_url(url: str) -> bool:
+    clean = (url or "").strip()
+    if not clean.startswith(("http://", "https://")):
+        return False
+    host = (urlparse(clean).hostname or "").lower()
+    return host in GATONPLAY_FREE_PASTE_HOSTS
+
+
 def is_gatonplay_shortener_url(url: str) -> bool:
     clean = (url or "").strip()
     if not clean.startswith(("http://", "https://")):
@@ -234,6 +249,51 @@ def is_gatonplay_vip_paste_html(html_text: str) -> bool:
         or "cuenta vip" in low
         or "pastes.gatonplayseries.com/login" in low
     )
+
+
+def _detect_gatonplay_shortener_gate(html_text: str, page_url: str = "") -> str:
+    """Detecta bloqueos no automatizables (anuncio obligatorio, Turnstile o CAPTCHA)."""
+    _ = page_url
+    low = (html_text or "").lower()
+    if any(
+        mk in low
+        for mk in (
+            "click any ad",
+            "wait 10 sec",
+            "scroll down fore next step",
+            "scroll down for next step",
+        )
+    ):
+        return "ad_click"
+    if any(mk in low for mk in ("cf-turnstile", "challenges.cloudflare.com")):
+        return "turnstile"
+    if any(mk in low for mk in ("g-recaptcha", "h-captcha")):
+        return "captcha"
+    return ""
+
+
+def parse_gatonplay_free_paste_html(html_text: str, page_url: str = "") -> list[str]:
+    """Extrae enlaces de MediaFire/Mega/etc. desde un paste gratuito (pastepel.gatonplayseries.com)."""
+    base_u = page_url or "https://pastepel.gatonplayseries.com/"
+    raw = html_text or ""
+    found: list[str] = []
+    seen: set[str] = set()
+    candidates = re.findall(
+        r'(?:href|data-href|data-url)\s*=\s*["\'](https?://[^"\']+)["\']',
+        raw,
+        re.I,
+    )
+    candidates.extend(
+        re.findall(r'location\.href\s*=\s*["\'](https?://[^"\']+)["\']', raw, re.I)
+    )
+    for raw_u in candidates:
+        u = _clean_url_attr(raw_u, base_u)
+        if not u or u in seen or _is_ignored_external_host(u):
+            continue
+        if identify_file_host(u) in _DIRECT_HOSTS:
+            seen.add(u)
+            found.append(u)
+    return sort_urls_by_host_health(found) if found else []
 
 
 def parse_gatonplay_url(url: str) -> tuple[str, str]:
@@ -755,15 +815,43 @@ def parse_gatonplay_post_html(html_text: str, page_url: str) -> GatonplayPost:
 
     # Clasificación de enlaces externos
     direct_host_urls: list[str] = []
+    free_paste_urls: list[str] = []
     public_shortener_urls: list[str] = []
     vip_paste_urls: list[str] = []
     links: list[GatonplayLinkCandidate] = []
     servers: list[str] = []
     seen_u: set[str] = set()
 
+    # Detecta cualquier acortador envuelto en el botón ENLACES-PUBLICOS.png (incluso dominios futuros)
+    public_button_urls: set[str] = set()
+    for btn_href, btn_inner in re.findall(
+        r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>',
+        wp_html,
+        re.I,
+    ):
+        if re.search(r"ENLACES[-_ ]?PUBLICOS", btn_inner, re.I):
+            bu = _clean_url_attr(btn_href, val_url)
+            if bu and not is_gatonplay_paste_url(bu) and not _is_ignored_external_host(bu):
+                public_button_urls.add(bu)
+
     for href_raw in re.findall(r'href=["\'](https?://[^"\']+)["\']', wp_html, re.I):
         u = _clean_url_attr(href_raw, val_url)
         if not u or u in seen_u:
+            continue
+        if is_gatonplay_free_paste_url(u):
+            seen_u.add(u)
+            free_paste_urls.append(u)
+            if "Paste Free" not in servers:
+                servers.append("Paste Free")
+            links.append(
+                GatonplayLinkCandidate(
+                    url=u,
+                    kind="free_paste",
+                    label="Paste Free (sin VIP)",
+                    host="pastepel.gatonplayseries.com",
+                    password=password,
+                )
+            )
             continue
         if is_gatonplay_paste_url(u):
             seen_u.add(u)
@@ -778,7 +866,7 @@ def parse_gatonplay_post_html(html_text: str, page_url: str) -> GatonplayPost:
                 )
             )
             continue
-        if is_gatonplay_shortener_url(u):
+        if is_gatonplay_shortener_url(u) or u in public_button_urls:
             seen_u.add(u)
             public_shortener_urls.append(u)
             s_host = (urlparse(u).hostname or "").lower().removeprefix("www.")
@@ -837,6 +925,7 @@ def parse_gatonplay_post_html(html_text: str, page_url: str) -> GatonplayPost:
         password=password,
         servers=servers,
         direct_host_urls=direct_host_urls,
+        free_paste_urls=free_paste_urls,
         public_shortener_urls=public_shortener_urls,
         vip_paste_urls=vip_paste_urls,
         links=links,
@@ -868,11 +957,26 @@ async def search_gatonplay(query: str, limit: int = 12) -> list[GatonplaySearchR
     return items[:limit] if limit > 0 else items
 
 
+async def fetch_gatonplay_free_paste_links(url: str) -> list[str]:
+    """Obtiene enlaces de MediaFire/Mega desde una página pastepel.gatonplayseries.com sin VIP."""
+    if not is_gatonplay_free_paste_url(url):
+        return []
+    val_url = _validate_external_url(url)
+    html_text = await _fetch_gatonplay_html(val_url)
+    if not html_text:
+        return []
+    if is_gatonplay_vip_paste_html(html_text):
+        raise GatonplayVipRequiredError(
+            "Este enlace de paste exige una cuenta VIP. Pega directamente el enlace de MediaFire/Mega."
+        )
+    return parse_gatonplay_free_paste_html(html_text, val_url)
+
+
 async def fetch_gatonplay_post(url: str) -> GatonplayPost | None:
     if is_gatonplay_paste_url(url):
         raise GatonplayVipRequiredError(
             "Este enlace de pastes.gatonplayseries.com requiere una cuenta VIP. "
-            "Usa el botón de 'Enlaces Públicos' de la ficha o pega el enlace final de MediaFire/Mega."
+            "Usa el botón de 'Enlaces Públicos' de la ficha o pega el enlace de pastepel.gatonplayseries.com / MediaFire / Mega."
         )
     if not is_gatonplay_url(url):
         return None
@@ -887,7 +991,7 @@ async def fetch_gatonplay_post(url: str) -> GatonplayPost | None:
     if not html_text:
         return None
     post = parse_gatonplay_post_html(html_text, val_url)
-    if post.direct_host_urls or post.public_shortener_urls or post.vip_paste_urls:
+    if post.direct_host_urls or post.free_paste_urls or post.public_shortener_urls or post.vip_paste_urls:
         _POST_CACHE[cache_key] = (time.monotonic(), post)
     return post
 
@@ -899,11 +1003,15 @@ def format_gatonplay_manual_hint(post: GatonplayPost) -> str:
         lines.append(f"Peso: {post.size_text}")
     if post.password:
         lines.append(f"Contraseña RAR: {post.password}")
+    if post.free_paste_urls:
+        lines.append(f"Paste Free: {post.free_paste_urls[0]}")
     if post.public_shortener_urls:
         lines.append(f"Enlaces públicos: {post.public_shortener_urls[0]}")
-    if post.vip_paste_urls and not post.public_shortener_urls:
+    if post.vip_paste_urls and not post.public_shortener_urls and not post.free_paste_urls:
         lines.append("El enlace de esta ficha requiere cuenta VIP en pastes.gatonplayseries.com.")
-    lines.append("Ábrelo en tu navegador y pega aquí el enlace de MediaFire/Mega para descargarlo.")
+    lines.append(
+        "Ábrelo en tu navegador y pega aquí el enlace de pastepel.gatonplayseries.com o MediaFire/Mega para descargarlo."
+    )
     return " | ".join(lines)
 
 
@@ -999,13 +1107,25 @@ async def resolve_gatonplay_shortener_via_browser(
                 await page.goto(val_url, wait_until="domcontentloaded", timeout=25000)
                 deadline = time.monotonic() + max(20.0, float(timeout_sec))
                 clicks = 0
-                captcha_seen = False
+                gate_seen = ""
+                seen_free_pastes: set[str] = set()
 
                 while time.monotonic() < deadline and clicks < 18:
                     cur_url = str(getattr(page, "url", "") or "")
                     _collect_host_urls([cur_url])
                     if found_hosts:
                         return found_hosts
+
+                    if is_gatonplay_free_paste_url(cur_url) and cur_url not in seen_free_pastes:
+                        seen_free_pastes.add(cur_url)
+                        try:
+                            fp_links = await fetch_gatonplay_free_paste_links(cur_url)
+                            if fp_links:
+                                return fp_links
+                        except GatonplayVipRequiredError:
+                            raise
+                        except Exception as exc:
+                            logger.warning("Lectura Paste Free desde navegador falló (%s): %s", _safe_log_url(cur_url), exc)
 
                     try:
                         body_html = await page.content()
@@ -1019,15 +1139,32 @@ async def resolve_gatonplay_shortener_via_browser(
                             "El enlace público redirigió a un paste que exige cuenta VIP."
                         )
 
-                    low_b = body_html.lower()
-                    if any(mk in low_b for mk in ("g-recaptcha", "h-captcha", "cf-turnstile", "challenges.cloudflare.com")):
-                        captcha_seen = True
+                    if is_gatonplay_free_paste_url(cur_url):
+                        fp_dom = parse_gatonplay_free_paste_html(body_html, cur_url)
+                        if fp_dom:
+                            return fp_dom
+
+                    gate = _detect_gatonplay_shortener_gate(body_html, cur_url)
+                    if gate:
+                        gate_seen = gate
                         break
 
                     hrefs = re.findall(r'href=["\'](https?://[^"\']+)["\']', body_html, re.I)
                     _collect_host_urls(hrefs)
                     if found_hosts:
                         return found_hosts
+
+                    for href_c in hrefs:
+                        if is_gatonplay_free_paste_url(href_c) and href_c not in seen_free_pastes:
+                            seen_free_pastes.add(href_c)
+                            try:
+                                fp_links = await fetch_gatonplay_free_paste_links(href_c)
+                                if fp_links:
+                                    return fp_links
+                            except GatonplayVipRequiredError:
+                                raise
+                            except Exception as exc:
+                                logger.warning("Fallo obteniendo enlaces de Paste Free (%s): %s", _safe_log_url(href_c), exc)
 
                     # Avanzar botones conocidos de blogs safelink (step1 / nextPost / get link)
                     for sel in (
@@ -1053,7 +1190,17 @@ async def resolve_gatonplay_shortener_via_browser(
 
                     await asyncio.sleep(2.5)
 
-                if captcha_seen:
+                if gate_seen == "ad_click":
+                    raise GatonplayShortenerError(
+                        "El acortador público exige hacer clic en un anuncio (espera de 10 s) para avanzar. "
+                        f"Ábrelo en tu navegador y pega aquí el enlace de pastepel.gatonplayseries.com o MediaFire/Mega: {short_url}"
+                    )
+                if gate_seen == "turnstile":
+                    raise GatonplayShortenerError(
+                        "El acortador público solicitó verificación Cloudflare Turnstile. "
+                        f"Ábrelo en tu navegador y pega aquí el enlace de pastepel.gatonplayseries.com o MediaFire/Mega: {short_url}"
+                    )
+                if gate_seen == "captcha":
                     raise GatonplayShortenerError(
                         "El acortador público solicitó verificación humana (CAPTCHA). "
                         f"Ábrelo manualmente: {short_url}"
@@ -1130,6 +1277,8 @@ def list_gatonplay_server_candidates(
 
     for du in direct_urls:
         _add(du, "host", "🟢")
+    for fp in getattr(post, "free_paste_urls", None) or []:
+        _add(fp, "embed", "🟡", prefix="Paste Free")
     for su in shorteners:
         s_host = (urlparse(su).hostname or "").lower().removeprefix("www.")
         _add(su, "embed", "🔗", prefix=f"Público ({s_host})")
@@ -1145,5 +1294,6 @@ def plan_gatonplay_download_candidates(
         post, max_height=max_height, audio_lang=audio_lang
     )
     planned: list[tuple[str, str]] = [("host", u) for u in direct_urls]
+    planned.extend(("free_paste", u) for u in (getattr(post, "free_paste_urls", None) or []))
     planned.extend(("shortener", u) for u in shorteners)
     return planned

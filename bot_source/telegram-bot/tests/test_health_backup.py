@@ -73,15 +73,18 @@ async def _fake_aiosqlite_connect(path: str) -> _SqliteAsyncConn:
     return _SqliteAsyncConn(path)
 
 
-if "aiosqlite" not in sys.modules:
+_LOCAL_ASQL = types.ModuleType("aiosqlite")
+_LOCAL_ASQL.Connection = _SqliteAsyncConn  # type: ignore[attr-defined]
+_LOCAL_ASQL.Row = sqlite3.Row  # type: ignore[attr-defined]
+_LOCAL_ASQL.connect = _fake_aiosqlite_connect  # type: ignore[attr-defined]
+
+if "aiosqlite" not in sys.modules or not hasattr(sys.modules["aiosqlite"], "connect"):
     try:
-        importlib.import_module("aiosqlite")
+        _real_asql = importlib.import_module("aiosqlite")
+        if not hasattr(_real_asql, "connect"):
+            raise ImportError("bare stub")
     except ImportError:
-        _asql = types.ModuleType("aiosqlite")
-        _asql.Connection = _SqliteAsyncConn  # type: ignore[attr-defined]
-        _asql.Row = sqlite3.Row  # type: ignore[attr-defined]
-        _asql.connect = _fake_aiosqlite_connect  # type: ignore[attr-defined]
-        sys.modules["aiosqlite"] = _asql
+        sys.modules["aiosqlite"] = _LOCAL_ASQL
 
 import hydrogram.errors as _herr  # noqa: E402
 
@@ -116,16 +119,31 @@ class _FakeUser:
 
 
 class _FakeMessage:
-    def __init__(self, user_id: int, text: str = "") -> None:
+    def __init__(self, user_id: int, text: str = "", *, document=None, reply_to_message=None) -> None:
         self.from_user = _FakeUser(user_id)
         self.text = text
         self.chat = types.SimpleNamespace(id=user_id)
+        self.document = document
+        self.reply_to_message = reply_to_message
+        self._payload_bytes = b""
         self.replies: list[str] = []
+        self.reply_markups: list[object] = []
         self.edits: list[str] = []
         self.documents: list[tuple[str, str, bytes]] = []
+        self.stopped = False
 
-    async def reply_text(self, text: str, **_kwargs):
+    def stop_propagation(self) -> None:
+        self.stopped = True
+
+    async def download(self, file_name: str = ""):
+        dest = Path(file_name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(self._payload_bytes)
+        return str(dest)
+
+    async def reply_text(self, text: str, reply_markup=None, **_kwargs):
         self.replies.append(text)
+        self.reply_markups.append(reply_markup)
         child = _FakeMessage(self.from_user.id, text)
         self._last_child = child
         return child
@@ -194,6 +212,14 @@ class _FakeConfig:
 
 
 class TestHealthBackup(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_db_aiosqlite = database.aiosqlite
+        if not hasattr(self._orig_db_aiosqlite, "connect"):
+            database.aiosqlite = _LOCAL_ASQL  # type: ignore[assignment]
+
+    def tearDown(self) -> None:
+        database.aiosqlite = self._orig_db_aiosqlite
+
     def test_sanitize_and_build_safe_backup_excludes_all_secrets(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
@@ -461,6 +487,250 @@ class TestHealthBackup(unittest.TestCase):
                     toggle_q = _FakeQuery(42, "adm:health_alerts")
                     await cb_admin(client, toggle_q)  # type: ignore[operator]
                     self.assertEqual(await db.get_setting("error_alerts", "1"), "0")
+                finally:
+                    await db.close()
+
+        asyncio.run(_run())
+
+    def test_historial_query_filters_sanitization_and_prune(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = _FakeConfig(root)
+                db = database.Database(cfg.db_path)
+                await db.init(
+                    owner_id=42,
+                    default_access_mode="private",
+                    default_concurrent_jobs=1,
+                    default_max_threads=2,
+                    default_uploader="gofile",
+                )
+                try:
+                    await db.record_processed_item(
+                        "k1",
+                        title="Real Madrid Highlights.mp4",
+                        source_url="https://cdn.example.com/hls/live.m3u8?token=leak_999",
+                        file_size=50 * 1024 * 1024,
+                        action_kind="leech",
+                        category="file",
+                    )
+                    await db.record_processed_item(
+                        "k2",
+                        title="Pelicula Demo 2026.mp4",
+                        source_url="https://example.org/peli",
+                        file_size=200 * 1024 * 1024,
+                        action_kind="compress",
+                        category="movie",
+                    )
+                    await db.record_processed_item(
+                        "k_old",
+                        title="Viejo Archivo 2025.mkv",
+                        source_url="https://example.org/old",
+                        file_size=10 * 1024 * 1024,
+                        action_kind="compress",
+                        category="file",
+                    )
+                    # Envejecer k_old a 40 días atrás
+                    import time as _time
+                    await db.conn.execute(
+                        "UPDATE processed_history SET created_at = ? WHERE item_key = ?;",
+                        (int(_time.time()) - 40 * 86400, "k_old"),
+                    )
+                    await db.conn.commit()
+
+                    all_items, cnt_all, total_b = await db.query_processed_history(filter_kind="all")
+                    self.assertEqual(cnt_all, 3)
+                    self.assertEqual(len(all_items), 3)
+                    self.assertEqual(total_b, 260 * 1024 * 1024)
+
+                    leech_items, cnt_leech, _ = await db.query_processed_history(filter_kind="leech")
+                    self.assertEqual(cnt_leech, 1)
+                    self.assertEqual(leech_items[0].item_key, "k1")
+
+                    search_items, cnt_s, _ = await db.query_processed_history(query="Highlights")
+                    self.assertEqual(cnt_s, 1)
+                    self.assertEqual(search_items[0].item_key, "k1")
+
+                    self.assertEqual(await db.count_old_processed_history(30), 1)
+
+                    client = _FakeClient()
+                    admin_handlers.register_admin_handlers(
+                        app=client,  # type: ignore[arg-type]
+                        config=cfg,  # type: ignore[arg-type]
+                        db=db,
+                        queue_mgr=types.SimpleNamespace(concurrency_limit=1),  # type: ignore[arg-type]
+                        user_session=types.SimpleNamespace(status_label=lambda: "OFF", login_in_progress=False),  # type: ignore[arg-type]
+                    )
+                    cmd_hist = client.commands[("historial", "history")]
+                    cb_admin = client.callbacks[0]
+
+                    # No dueño denegado
+                    stranger = _FakeMessage(99, "/historial")
+                    await cmd_hist(client, stranger)  # type: ignore[operator]
+                    self.assertTrue(any("Solo el dueño" in r for r in stranger.replies))
+
+                    # Dueño consulta /historial y nunca ve ?token=leak_999
+                    owner_msg = _FakeMessage(42, "/historial")
+                    await cmd_hist(client, owner_msg)  # type: ignore[operator]
+                    rendered = owner_msg.replies[-1]
+                    self.assertIn("Historial de Procesados", rendered)
+                    self.assertIn("Real Madrid Highlights.mp4", rendered)
+                    self.assertNotIn("leak_999", rendered)
+
+                    # Filtro Leech por callback
+                    q_leech = _FakeQuery(42, "adm:hist_f:leech")
+                    await cb_admin(client, q_leech)  # type: ignore[operator]
+                    self.assertIn("Total:** `1`", q_leech.message.edits[-1])
+
+                    # Limpiar >30 días pide confirmación y luego poda solo k_old
+                    q_prune = _FakeQuery(42, "adm:hist_prune")
+                    await cb_admin(client, q_prune)  # type: ignore[operator]
+                    self.assertIn("Limpiar Historial Antiguo", q_prune.message.edits[-1])
+
+                    q_prune_ok = _FakeQuery(42, "adm:hist_prune_ok")
+                    await cb_admin(client, q_prune_ok)  # type: ignore[operator]
+                    _, remaining, _ = await db.query_processed_history()
+                    self.assertEqual(remaining, 2)
+                finally:
+                    await db.close()
+
+        asyncio.run(_run())
+
+    def test_restore_json_merge_preserves_existing_and_blocks_secrets(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = _FakeConfig(root)
+                db = database.Database(cfg.db_path)
+                await db.init(
+                    owner_id=42,
+                    default_access_mode="private",
+                    default_concurrent_jobs=1,
+                    default_max_threads=2,
+                    default_uploader="gofile",
+                )
+                try:
+                    # Datos actuales que NO deben perderse ni sobrescribirse
+                    await db.set_setting("user_session_string", "LIVE_SESSION_KEEP")
+                    await db.set_setting("futbol_tz", "America/Caracas")
+                    await db.add_user(99, 42, "amigo_actual")
+                    await db.add_futbol_favorite(
+                        user_id=42,
+                        chat_id=42,
+                        keyword="Real Madrid",
+                        keyword_norm="real madrid",
+                    )
+
+                    now_ts = 1_800_000_000
+                    backup_payload = {
+                        "schema_version": 1,
+                        "exported_at": "2026-12-19T00:00:00Z",
+                        "settings": {
+                            "user_session_string": "HIJACK_SESSION",
+                            "futbol_rtmp_key": "HIJACK_RTMP",
+                            "custom_token": "HIJACK_TOK",
+                            "futbol_tz": "Europe/Madrid",  # ya existe -> se conserva America/Caracas
+                            "futbol_domain": "https://futbollibrehoy.org/?token=secret_q",
+                        },
+                        "users": [
+                            {"user_id": 99, "username": "otro_nombre", "added_by": 42, "added_at": 1000},
+                            {"user_id": 101, "username": "nuevo_amigo", "added_by": 42, "added_at": 1000, "auto_mode": True},
+                        ],
+                        "watched_channels": [
+                            {
+                                "user_id": 42,
+                                "chat_id": 42,
+                                "channel_url": "https://example.com/live/ch_new?token=leak_ch",
+                                "channel_name": "Canal Nuevo",
+                                "post_action": "raw",
+                                "enabled": True,
+                            }
+                        ],
+                        "futbol_favorites": [
+                            {"user_id": 42, "chat_id": 42, "keyword": "Real Madrid", "keyword_norm": "real madrid"},
+                            {"user_id": 42, "chat_id": 42, "keyword": "Lakers", "keyword_norm": "lakers", "action": "dvr"},
+                        ],
+                        "futbol_schedules": [
+                            {
+                                "schedule_id": "old1",
+                                "user_id": 42,
+                                "chat_id": 42,
+                                "event_key": "ev_past",
+                                "match_title": "Pasado",
+                                "start_ts": now_ts - 7200,
+                                "status": "pending",
+                            },
+                            {
+                                "schedule_id": "fut1",
+                                "user_id": 42,
+                                "chat_id": 42,
+                                "event_key": "ev_future",
+                                "match_title": "Lakers vs Celtics",
+                                "sport": "NBA",
+                                "time_str": "21:00",
+                                "start_ts": now_ts + 7200,
+                                "lead_minutes": 10,
+                                "action": "alert",
+                                "status": "pending",
+                                "source": "manual",
+                            },
+                        ],
+                    }
+
+                    # Primero verificamos flujo completo vía handler /restore con documento adjunto
+                    client = _FakeClient()
+                    admin_handlers.register_admin_handlers(
+                        app=client,  # type: ignore[arg-type]
+                        config=cfg,  # type: ignore[arg-type]
+                        db=db,
+                        queue_mgr=types.SimpleNamespace(concurrency_limit=1),  # type: ignore[arg-type]
+                        user_session=types.SimpleNamespace(status_label=lambda: "OFF", login_in_progress=False),  # type: ignore[arg-type]
+                    )
+                    cmd_restore = client.commands[("restore", "restaurar")]
+
+                    # No dueño denegado
+                    stranger_r = _FakeMessage(99, "/restore")
+                    await cmd_restore(client, stranger_r)  # type: ignore[operator]
+                    self.assertTrue(any("Solo el dueño" in r for r in stranger_r.replies))
+
+                    # Dueño ejecuta validate_and_merge_backup_payload con reloj fijo para validar schedule futuro
+                    rep = await health_backup.validate_and_merge_backup_payload(db, backup_payload, now_ts=now_ts)
+                    self.assertEqual(rep.skipped_sensitive_or_unknown, 3)
+                    self.assertEqual(rep.settings_added, 1)
+                    self.assertEqual(rep.settings_skipped_existing, 1)
+                    self.assertEqual(rep.users_added, 1)
+                    self.assertEqual(rep.users_skipped_existing, 1)
+                    self.assertEqual(rep.channels_added, 1)
+                    self.assertEqual(rep.favorites_added, 1)
+                    self.assertEqual(rep.favorites_skipped_existing, 1)
+                    self.assertEqual(rep.schedules_added, 1)
+                    self.assertEqual(rep.skipped_invalid_or_expired, 1)
+
+                    # Verifica que secretos y datos actuales no fueron alterados
+                    self.assertEqual(await db.get_setting("user_session_string", ""), "LIVE_SESSION_KEEP")
+                    self.assertEqual(await db.get_setting("futbol_rtmp_key", ""), "")
+                    self.assertEqual(await db.get_setting("futbol_tz", ""), "America/Caracas")
+                    self.assertEqual(await db.get_setting("futbol_domain", ""), "https://futbollibrehoy.org")
+                    amigo = await db.get_user(99)
+                    self.assertIsNotNone(amigo)
+                    assert amigo is not None
+                    self.assertEqual(amigo.username, "amigo_actual")
+                    nuevo = await db.get_user(101)
+                    self.assertIsNotNone(nuevo)
+                    assert nuevo is not None
+                    self.assertTrue(nuevo.auto_mode)
+
+                    # Verifica también /restore respondiendo a un .json y limpieza del temporal en work_dir
+                    doc_msg = _FakeMessage(
+                        42,
+                        "",
+                        document=types.SimpleNamespace(file_name="backup.json", file_size=512),
+                    )
+                    doc_msg._payload_bytes = json.dumps(backup_payload).encode("utf-8")
+                    restore_reply = _FakeMessage(42, "/restore", reply_to_message=doc_msg)
+                    await cmd_restore(client, restore_reply)  # type: ignore[operator]
+                    self.assertTrue(any("Restauración Segura Completada" in r for r in restore_reply.replies))
+                    self.assertEqual(list(cfg.work_dir.glob("restore_*.json")), [])
                 finally:
                     await db.close()
 

@@ -1260,6 +1260,114 @@ class Database:
         await self._conn.commit()
         return cursor.rowcount
 
+    async def query_processed_history(
+        self,
+        *,
+        filter_kind: str = "all",
+        query: str = "",
+        limit: int = 6,
+        offset: int = 0,
+    ) -> tuple[list[ProcessedHistoryRecord], int, int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        fk = (filter_kind or "all").strip().lower()
+        if fk == "compress":
+            clauses.append("LOWER(action_kind) = 'compress'")
+        elif fk == "leech":
+            clauses.append("LOWER(action_kind) = 'leech'")
+        elif fk == "video":
+            clauses.append("LOWER(category) IN ('movie', 'series', 'anime')")
+        elif fk == "other":
+            clauses.append(
+                "(LOWER(action_kind) NOT IN ('compress', 'leech') "
+                "AND LOWER(category) NOT IN ('movie', 'series', 'anime'))"
+            )
+
+        q_clean = " ".join((query or "").split()).strip()
+        if q_clean:
+            clauses.append("(title LIKE ? OR source_site LIKE ? OR source_url LIKE ?)")
+            like_q = f"%{q_clean}%"
+            params.extend([like_q, like_q, like_q])
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.conn.execute(
+            f"SELECT COUNT(*) AS cnt, COALESCE(SUM(file_size), 0) AS total_bytes FROM processed_history {where};",
+            params,
+        ) as c_cur:
+            c_row = await c_cur.fetchone()
+        total_cnt = int(c_row["cnt"]) if c_row else 0
+        total_bytes = int(c_row["total_bytes"]) if c_row else 0
+
+        cap = max(1, min(30, int(limit)))
+        off = max(0, int(offset))
+        async with self.conn.execute(
+            f"SELECT * FROM processed_history {where} ORDER BY created_at DESC LIMIT ? OFFSET ?;",
+            [*params, cap, off],
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_processed(r) for r in rows], total_cnt, total_bytes
+
+    async def count_old_processed_history(self, older_than_days: int = 30) -> int:
+        days = max(1, int(older_than_days))
+        cutoff = int(time.time()) - days * 86400
+        async with self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM processed_history WHERE created_at < ?;",
+            (cutoff,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return int(row["cnt"]) if row else 0
+
+    async def prune_processed_history(self, older_than_days: int = 30) -> int:
+        days = max(1, int(older_than_days))
+        cutoff = int(time.time()) - days * 86400
+        cursor = await self.conn.execute(
+            "DELETE FROM processed_history WHERE created_at < ?;",
+            (cutoff,),
+        )
+        await self._conn.commit()
+        return int(cursor.rowcount or 0)
+
+    async def insert_user_if_missing(
+        self,
+        user_id: int,
+        *,
+        username: str = "",
+        added_by: int = 0,
+        added_at: int = 0,
+        send_as_document: bool = False,
+        auto_mode: bool = False,
+        watermark_text: str = "",
+        watermark_pos: str = "br",
+        output_channel_id: int | None = None,
+        output_channel_title: str = "",
+    ) -> bool:
+        """Inserta usuario solo si no existe (fusión no destructiva para /restore)."""
+        ts = int(added_at) if int(added_at or 0) > 0 else int(time.time())
+        clean_pos = watermark_pos if watermark_pos in {"tl", "tr", "bl", "br"} else "br"
+        cur = await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO users (
+                user_id, username, added_by, added_at,
+                send_as_document, auto_mode, watermark_text, watermark_pos,
+                output_channel_id, output_channel_title
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                int(user_id),
+                str(username or "").lstrip("@")[:64],
+                int(added_by or 0),
+                ts,
+                1 if send_as_document else 0,
+                1 if auto_mode else 0,
+                str(watermark_text or "")[:64],
+                clean_pos,
+                int(output_channel_id) if output_channel_id is not None else None,
+                str(output_channel_title or "")[:120],
+            ),
+        )
+        await self._conn.commit()
+        return (cur.rowcount or 0) > 0
+
     async def upsert_queued_job(
         self,
         job_id: str,

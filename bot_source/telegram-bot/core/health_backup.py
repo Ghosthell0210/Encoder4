@@ -210,6 +210,304 @@ def write_backup_json_temp(work_dir: Path, payload: dict[str, Any]) -> Path:
     return out_path
 
 
+MAX_RESTORE_JSON_BYTES = 5 * 1024 * 1024
+
+
+@dataclass(slots=True)
+class RestoreMergeReport:
+    schema_version: int
+    exported_at: str
+    settings_added: int = 0
+    settings_skipped_existing: int = 0
+    users_added: int = 0
+    users_skipped_existing: int = 0
+    channels_added: int = 0
+    channels_skipped_existing: int = 0
+    favorites_added: int = 0
+    favorites_skipped_existing: int = 0
+    schedules_added: int = 0
+    schedules_skipped_existing: int = 0
+    skipped_sensitive_or_unknown: int = 0
+    skipped_invalid_or_expired: int = 0
+
+
+def _clean_safe_setting_value(key: str, raw_val: Any) -> str:
+    val = str(raw_val if raw_val is not None else "").strip()
+    if key == "access_mode":
+        if val not in {"private", "public"}:
+            raise ValueError("access_mode inválido")
+        return val
+    if key == "error_alerts":
+        if val not in {"0", "1"}:
+            raise ValueError("error_alerts inválido")
+        return val
+    if key in {"max_concurrent_jobs", "max_threads", "dump_chat_id"}:
+        num = int(val)
+        if key == "max_concurrent_jobs":
+            return str(max(1, min(8, num)))
+        if key == "max_threads":
+            return str(max(1, min(32, num)))
+        return str(num)
+    if key == "large_file_uploader":
+        if val not in {"gofile", "buzzheavier", "direct_http", "split"}:
+            raise ValueError("large_file_uploader inválido")
+        return val
+    if key in {"futbol_domain", "public_download_base_url"}:
+        if not val:
+            return ""
+        safe_url = _validate_external_url(val)
+        return sanitize_url_for_log(safe_url)
+    if key == "futbol_tz":
+        return val[:64]
+    raise ValueError(f"Clave no permitida: {key}")
+
+
+async def validate_and_merge_backup_payload(
+    db: Database,
+    raw_data: Any,
+    *,
+    now_ts: int | None = None,
+) -> RestoreMergeReport:
+    """Valida el respaldo JSON y combina datos nuevos en SQLite sin borrar ni sobrescribir existentes."""
+    if not isinstance(raw_data, dict):
+        raise ValueError("El archivo JSON debe contener un objeto raíz.")
+
+    raw_ver = raw_data.get("schema_version")
+    try:
+        schema_ver = int(raw_ver)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("El campo 'schema_version' no es válido.") from exc
+    if schema_ver != BACKUP_SCHEMA_VERSION:
+        raise ValueError(f"Versión de esquema no soportada ({schema_ver}).")
+
+    report = RestoreMergeReport(
+        schema_version=schema_ver,
+        exported_at=str(raw_data.get("exported_at") or "")[:32],
+    )
+    ref_now = int(now_ts if now_ts is not None else time.time())
+
+    # 1. Settings (lista blanca + bloqueo de secretos, solo rellena faltantes/vacíos)
+    raw_settings = raw_data.get("settings")
+    if isinstance(raw_settings, dict):
+        existing_settings = await db.get_all_settings()
+        for raw_k, raw_v in raw_settings.items():
+            key = str(raw_k or "").strip()
+            if is_sensitive_setting_key(key) or key not in SAFE_BACKUP_SETTING_KEYS:
+                report.skipped_sensitive_or_unknown += 1
+                continue
+            cur_val = str(existing_settings.get(key, "") or "").strip()
+            if cur_val:
+                report.settings_skipped_existing += 1
+                continue
+            try:
+                clean_val = _clean_safe_setting_value(key, raw_v)
+            except Exception as exc:
+                logger.warning("Ajuste inválido omitido en /restore (%s): %s", key, exc)
+                report.skipped_invalid_or_expired += 1
+                continue
+            if not clean_val:
+                continue
+            await db.set_setting(key, clean_val)
+            report.settings_added += 1
+
+    # 2. Usuarios autorizados (solo agrega faltantes)
+    raw_users = raw_data.get("users")
+    if isinstance(raw_users, list):
+        for item in raw_users[:500]:
+            if not isinstance(item, dict):
+                report.skipped_invalid_or_expired += 1
+                continue
+            try:
+                uid = int(item.get("user_id") or 0)
+            except (TypeError, ValueError):
+                report.skipped_invalid_or_expired += 1
+                continue
+            if uid == 0:
+                report.skipped_invalid_or_expired += 1
+                continue
+            out_cid_raw = item.get("output_channel_id")
+            out_cid: int | None = None
+            if out_cid_raw is not None and str(out_cid_raw).strip() != "":
+                try:
+                    out_cid = int(out_cid_raw)
+                except (TypeError, ValueError):
+                    out_cid = None
+            inserted = await db.insert_user_if_missing(
+                uid,
+                username=str(item.get("username") or ""),
+                added_by=int(item.get("added_by") or 0),
+                added_at=int(item.get("added_at") or 0),
+                send_as_document=bool(item.get("send_as_document", False)),
+                auto_mode=bool(item.get("auto_mode", False)),
+                watermark_text=str(item.get("watermark_text") or ""),
+                watermark_pos=str(item.get("watermark_pos") or "br"),
+                output_channel_id=out_cid,
+                output_channel_title=str(item.get("output_channel_title") or ""),
+            )
+            if inserted:
+                report.users_added += 1
+            else:
+                report.users_skipped_existing += 1
+
+    # 3. Canales / series seguidos (solo agrega URLs válidas no registradas)
+    raw_channels = raw_data.get("watched_channels")
+    if isinstance(raw_channels, list):
+        existing_ch = await db.list_watched_channels()
+        seen_ch = {
+            (int(w.user_id), sanitize_url_for_log(w.channel_url))
+            for w in existing_ch
+        }
+        for item in raw_channels[:500]:
+            if not isinstance(item, dict):
+                report.skipped_invalid_or_expired += 1
+                continue
+            try:
+                uid = int(item.get("user_id") or 0)
+                cid = int(item.get("chat_id") or uid)
+                safe_url = sanitize_url_for_log(_validate_external_url(str(item.get("channel_url") or "")))
+            except Exception as exc:
+                logger.warning("Canal inválido omitido en /restore: %s", exc)
+                report.skipped_invalid_or_expired += 1
+                continue
+            if uid == 0 or not safe_url:
+                report.skipped_invalid_or_expired += 1
+                continue
+            key_pair = (uid, safe_url)
+            if key_pair in seen_ch:
+                report.channels_skipped_existing += 1
+                continue
+            max_h_raw = item.get("max_height")
+            max_h = int(max_h_raw) if isinstance(max_h_raw, int) and max_h_raw > 0 else None
+            rec = await db.add_watched_channel(
+                user_id=uid,
+                chat_id=cid,
+                channel_url=safe_url,
+                channel_name=str(item.get("channel_name") or ""),
+                post_action=str(item.get("post_action") or "raw"),
+                max_height=max_h,
+                watch_kind=str(item.get("watch_kind") or "live"),
+                last_episode_num=max(0, int(item.get("last_episode_num") or 0)),
+                audio_lang=str(item.get("audio_lang") or ""),
+            )
+            if item.get("enabled") is False:
+                await db.toggle_watched_channel(rec.id)
+            seen_ch.add(key_pair)
+            report.channels_added += 1
+
+    # 4. Favoritos /futbol (solo agrega palabras clave faltantes)
+    raw_favs = raw_data.get("futbol_favorites")
+    if isinstance(raw_favs, list):
+        existing_favs = await db.list_futbol_favorites()
+        seen_favs = {
+            (int(f.user_id), str(f.keyword_norm or "").strip().lower())
+            for f in existing_favs
+        }
+        for item in raw_favs[:500]:
+            if not isinstance(item, dict):
+                report.skipped_invalid_or_expired += 1
+                continue
+            kw = str(item.get("keyword") or "").strip()[:60]
+            kw_norm = str(item.get("keyword_norm") or kw).strip().lower()[:60]
+            try:
+                uid = int(item.get("user_id") or 0)
+                cid = int(item.get("chat_id") or uid)
+            except (TypeError, ValueError):
+                report.skipped_invalid_or_expired += 1
+                continue
+            if uid == 0 or not kw or not kw_norm:
+                report.skipped_invalid_or_expired += 1
+                continue
+            if (uid, kw_norm) in seen_favs:
+                report.favorites_skipped_existing += 1
+                continue
+            th_raw = item.get("target_height")
+            th = int(th_raw) if isinstance(th_raw, int) and th_raw > 0 else None
+            fav = await db.add_futbol_favorite(
+                user_id=uid,
+                chat_id=cid,
+                keyword=kw,
+                keyword_norm=kw_norm,
+                lead_minutes=int(item.get("lead_minutes") or 10),
+                action=str(item.get("action") or "alert"),
+                target_height=th,
+            )
+            if item.get("enabled") is False:
+                await db.toggle_futbol_favorite(fav.id, user_id=uid)
+            seen_favs.add((uid, kw_norm))
+            report.favorites_added += 1
+
+    # 5. Programaciones /futbol (solo futuras pendientes no existentes)
+    raw_scheds = raw_data.get("futbol_schedules")
+    if isinstance(raw_scheds, list):
+        existing_scheds = await db.list_futbol_schedules(limit=200)
+        seen_scheds = {
+            (int(s.user_id), str(s.event_key or "").strip())
+            for s in existing_scheds
+        }
+        for item in raw_scheds[:300]:
+            if not isinstance(item, dict):
+                report.skipped_invalid_or_expired += 1
+                continue
+            try:
+                uid = int(item.get("user_id") or 0)
+                cid = int(item.get("chat_id") or uid)
+                start_ts = int(item.get("start_ts") or 0)
+            except (TypeError, ValueError):
+                report.skipped_invalid_or_expired += 1
+                continue
+            ev_key = str(item.get("event_key") or "").strip()[:160]
+            sched_id = str(item.get("schedule_id") or "").strip()[:32]
+            match_title = str(item.get("match_title") or "").strip()[:120]
+            status = str(item.get("status") or "pending").strip().lower()
+            if uid == 0 or not ev_key or not sched_id or not match_title:
+                report.skipped_invalid_or_expired += 1
+                continue
+            if status != "pending" or start_ts < (ref_now - 300):
+                report.skipped_invalid_or_expired += 1
+                continue
+            if (uid, ev_key) in seen_scheds:
+                report.schedules_skipped_existing += 1
+                continue
+            th_raw = item.get("target_height")
+            th = int(th_raw) if isinstance(th_raw, int) and th_raw > 0 else None
+            await db.upsert_futbol_schedule(
+                schedule_id=sched_id,
+                user_id=uid,
+                chat_id=cid,
+                event_key=ev_key,
+                match_title=match_title,
+                sport=str(item.get("sport") or "")[:48],
+                time_str=str(item.get("time_str") or "")[:24],
+                start_ts=start_ts,
+                lead_minutes=int(item.get("lead_minutes") or 10),
+                action=str(item.get("action") or "alert"),
+                target_height=th,
+                channel_hint=str(item.get("channel_hint") or "")[:64],
+                source=str(item.get("source") or "manual"),
+            )
+            seen_scheds.add((uid, ev_key))
+            report.schedules_added += 1
+
+    return report
+
+
+def format_restore_report(report: RestoreMergeReport) -> str:
+    """Formatea el resumen de restauración por combinación aditiva."""
+    exp_tag = f" (`{report.exported_at}`)" if report.exported_at else ""
+    return (
+        f"♻️ **Restauración Segura Completada (Fusión)**{exp_tag}\n"
+        f"`{DIVIDER}`\n"
+        f"├ **Ajustes seguros:** `+{report.settings_added}` nuevos · `{report.settings_skipped_existing}` ya existentes\n"
+        f"├ **Usuarios:** `+{report.users_added}` nuevos · `{report.users_skipped_existing}` ya existentes\n"
+        f"├ **Canales/Series:** `+{report.channels_added}` nuevos · `{report.channels_skipped_existing}` ya existentes\n"
+        f"├ **Favoritos /futbol:** `+{report.favorites_added}` nuevos · `{report.favorites_skipped_existing}` ya existentes\n"
+        f"├ **Programados futuros:** `+{report.schedules_added}` nuevos · `{report.schedules_skipped_existing}` ya existentes\n"
+        f"├ **Claves sensibles/desconocidas bloqueadas:** `{report.skipped_sensitive_or_unknown}`\n"
+        f"└ **Entradas inválidas o caducadas omitidas:** `{report.skipped_invalid_or_expired}`\n\n"
+        "_Los datos previos del bot se mantuvieron intactos._"
+    )
+
+
 @dataclass(slots=True)
 class HealthCheckResult:
     key: str

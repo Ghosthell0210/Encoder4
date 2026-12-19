@@ -164,6 +164,8 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("audit", "Auditar salud de módulos y plugins"),
     BotCommand("salud", "Estado de salud, disco, proxies y dominios"),
     BotCommand("backup", "Exportar respaldo JSON seguro (sin secretos)"),
+    BotCommand("historial", "Consultar, filtrar y limpiar historial"),
+    BotCommand("restore", "Combinar respaldo JSON sin borrar datos"),
     BotCommand("incidentes", "Historial de incidentes y diagnósticos"),
     BotCommand("users", "Gestionar lista blanca de acceso"),
     BotCommand("proxy", "Configurar o probar proxies web"),

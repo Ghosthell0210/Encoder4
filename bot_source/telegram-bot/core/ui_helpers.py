@@ -1160,6 +1160,10 @@ def build_admin_keyboard(
                 InlineKeyboardButton("💾 Backup JSON", callback_data="adm:backup"),
             ],
             [
+                InlineKeyboardButton("📜 Historial", callback_data="adm:hist"),
+                InlineKeyboardButton("♻️ Restaurar JSON", callback_data="adm:restore"),
+            ],
+            [
                 InlineKeyboardButton("🌐 Playwright", callback_data="adm:pw_install"),
                 InlineKeyboardButton("🧹 Purgar Temps", callback_data="adm:purge"),
             ],

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timezone
+import json
 import logging
 import secrets
 import shutil
@@ -21,9 +23,13 @@ from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
 from core.git_updater import pull_from_github_detailed
 from core.health_backup import (
+    MAX_RESTORE_JSON_BYTES,
     HealthMonitor,
     build_safe_backup_payload,
+    format_restore_report,
     is_sensitive_setting_key,
+    sanitize_url_for_log,
+    validate_and_merge_backup_payload,
     write_backup_json_temp,
 )
 from core.logger_setup import read_last_log_lines
@@ -804,12 +810,222 @@ def register_admin_handlers(
             return
         await _send_safe_backup(message)
 
+    history_state: dict[str, Any] = {"filter": "all", "query": "", "page": 0}
+    history_search_until = 0.0
+    restore_wait_until = 0.0
+    _hist_per_page = 6
+
+    def _hist_filter_label(fk: str) -> str:
+        return {
+            "all": "Todos",
+            "compress": "Comprimir",
+            "leech": "Leech",
+            "video": "Cine/Series",
+            "other": "Otros",
+        }.get(fk, "Todos")
+
+    async def _render_history_view() -> tuple[str, InlineKeyboardMarkup]:
+        fk = str(history_state.get("filter") or "all")
+        q = str(history_state.get("query") or "").strip()
+        page = max(0, int(history_state.get("page") or 0))
+        items, total_cnt, total_bytes = await db.query_processed_history(
+            filter_kind=fk,
+            query=q,
+            limit=_hist_per_page,
+            offset=page * _hist_per_page,
+        )
+        total_pages = max(1, (total_cnt + _hist_per_page - 1) // _hist_per_page)
+        if page >= total_pages:
+            page = total_pages - 1
+            history_state["page"] = page
+            items, total_cnt, total_bytes = await db.query_processed_history(
+                filter_kind=fk,
+                query=q,
+                limit=_hist_per_page,
+                offset=page * _hist_per_page,
+            )
+
+        q_tag = f" · Búsqueda: `{safe_code(q, 24)}`" if q else ""
+        lines = [
+            f"📜 **Historial de Procesados** *(solo dueño)*",
+            f"`{DIVIDER}`",
+            f"├ **Filtro:** `{_hist_filter_label(fk)}`{q_tag}",
+            f"└ **Total:** `{total_cnt}` elemento(s) · `{human_size(total_bytes)}` *(pág. {page + 1}/{total_pages})*",
+        ]
+        if not items:
+            lines.append("\n_No hay registros que coincidan con este filtro o búsqueda._")
+        else:
+            lines.append("")
+            for idx, rec in enumerate(items, start=page * _hist_per_page + 1):
+                dt_txt = (
+                    datetime.fromtimestamp(rec.created_at, tz=timezone.utc).strftime("%d/%m %H:%M")
+                    if rec.created_at > 0
+                    else "N/D"
+                )
+                act = (rec.action_kind or rec.category or "archivo").upper()
+                site_part = f" · {rec.source_site}" if rec.source_site else ""
+                size_part = human_size(rec.file_size) if rec.file_size > 0 else "0 B"
+                src_clean = sanitize_url_for_log(rec.source_url) if rec.source_url else ""
+                src_part = f" · `{safe_code(src_clean, 48)}`" if src_clean else ""
+                lines.append(
+                    f"`{idx}.` **{safe_code(rec.title or rec.item_key, 44)}**\n"
+                    f"   └ `{act}{site_part}` · `{size_part}` · `{dt_txt} UTC`{src_part}"
+                )
+
+        def _fbtn(kind: str, label: str) -> InlineKeyboardButton:
+            mark = "✅ " if fk == kind else ""
+            return InlineKeyboardButton(f"{mark}{label}", callback_data=f"adm:hist_f:{kind}")
+
+        rows: list[list[InlineKeyboardButton]] = [
+            [_fbtn("all", "Todos"), _fbtn("compress", "Comprimir"), _fbtn("leech", "Leech")],
+            [_fbtn("video", "Cine/Series"), _fbtn("other", "Otros")],
+        ]
+        util_row = [InlineKeyboardButton("🔎 Buscar", callback_data="adm:hist_search")]
+        if q:
+            util_row.append(InlineKeyboardButton("✖️ Limpiar búsqueda", callback_data="adm:hist_clearq"))
+        util_row.append(InlineKeyboardButton("🧹 Limpiar +30d", callback_data="adm:hist_prune"))
+        rows.append(util_row)
+
+        nav_page: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_page.append(InlineKeyboardButton("◀️ Anterior", callback_data=f"adm:hist_p:{page - 1}"))
+        nav_page.append(InlineKeyboardButton("🔄", callback_data=f"adm:hist_p:{page}"))
+        if page + 1 < total_pages:
+            nav_page.append(InlineKeyboardButton("Siguiente ▶️", callback_data=f"adm:hist_p:{page + 1}"))
+        rows.append(nav_page)
+        rows.append([
+            InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"),
+            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+        ])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def _process_restore_document(doc_msg: Message, status_target: Message) -> None:
+        doc = getattr(doc_msg, "document", None)
+        if doc is None:
+            await safe_reply_text(status_target, "⚠️ No se encontró ningún archivo adjunto `.json`.")
+            return
+        fname = str(getattr(doc, "file_name", "") or "backup.json").strip()
+        fsize = int(getattr(doc, "file_size", 0) or 0)
+        if not fname.lower().endswith(".json"):
+            await safe_reply_text(status_target, "⚠️ El respaldo debe ser un archivo con extensión `.json`.")
+            return
+        if fsize > MAX_RESTORE_JSON_BYTES:
+            await safe_reply_text(
+                status_target,
+                f"⚠️ El archivo excede el máximo permitido (`{human_size(MAX_RESTORE_JSON_BYTES)}`).",
+            )
+            return
+
+        config.work_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = config.work_dir / f"restore_{secrets.token_hex(4)}.json"
+        try:
+            if hasattr(doc_msg, "download"):
+                downloaded = await doc_msg.download(file_name=str(temp_path))
+                if downloaded and Path(str(downloaded)).exists():
+                    temp_path = Path(str(downloaded))
+            else:
+                downloaded = await app.download_media(doc_msg, file_name=str(temp_path))
+                if downloaded and Path(str(downloaded)).exists():
+                    temp_path = Path(str(downloaded))
+            if not temp_path.is_file():
+                await safe_reply_text(status_target, "❌ No se pudo descargar el archivo `.json` a la carpeta temporal.")
+                return
+            if temp_path.stat().st_size > MAX_RESTORE_JSON_BYTES:
+                await safe_reply_text(
+                    status_target,
+                    f"⚠️ El archivo descargado supera `{human_size(MAX_RESTORE_JSON_BYTES)}`.",
+                )
+                return
+            raw_obj = json.loads(temp_path.read_text(encoding="utf-8"))
+            report = await validate_and_merge_backup_payload(db, raw_obj)
+            await safe_reply_text(
+                status_target,
+                format_restore_report(report),
+                reply_markup=_admin_sub_kb("adm:refresh"),
+                disable_web_page_preview=True,
+            )
+        except json.JSONDecodeError as exc:
+            logger.warning("JSON corrupto recibido en /restore: %s", exc)
+            await safe_reply_text(status_target, f"❌ **JSON inválido:** `{safe_code(exc, 160)}`")
+        except ValueError as exc:
+            logger.warning("Respaldo rechazado en /restore: %s", exc)
+            await safe_reply_text(status_target, f"⚠️ **Respaldo no válido:** `{safe_code(exc, 180)}`")
+        except Exception as exc:
+            logger.warning("Error inesperado en /restore: %s", exc)
+            await safe_reply_text(status_target, f"❌ **Error al restaurar:** `{safe_code(exc, 180)}`")
+        finally:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError as exc:
+                    logger.warning("No se pudo eliminar temporal de /restore %s: %s", temp_path.name, exc)
+
+    @app.on_message(filters.command(["historial", "history"]))
+    async def cmd_historial(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        parts = (message.text or "").split(None, 1)
+        if len(parts) >= 2:
+            history_state["query"] = parts[1].strip()[:60]
+            history_state["page"] = 0
+        else:
+            history_state["page"] = 0
+        text, kb = await _render_history_view()
+        await safe_reply_text(message, text, reply_markup=kb, disable_web_page_preview=True)
+
+    @app.on_message(filters.command(["restore", "restaurar"]))
+    async def cmd_restore(_client: Client, message: Message) -> None:
+        nonlocal restore_wait_until
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        args = (message.text or "").split()[1:]
+        if args and args[0].lower() in {"cancel", "cancelar", "off"}:
+            restore_wait_until = 0.0
+            await safe_reply_text(message, "❎ Espera de archivo `/restore` cancelada.")
+            return
+        rep = getattr(message, "reply_to_message", None)
+        if rep is not None and getattr(rep, "document", None) is not None:
+            restore_wait_until = 0.0
+            await _process_restore_document(rep, message)
+            return
+        restore_wait_until = time.monotonic() + 120.0
+        await safe_reply_text(
+            message,
+            "♻️ **Restaurar Respaldo JSON (Modo Fusión)**\n"
+            f"`{DIVIDER}`\n"
+            "Envíame ahora el archivo `.json` exportado con `/backup` *(o responde a un `.json` con `/restore`)*.\n"
+            "• Solo agrega datos nuevos sin borrar tu configuración ni usuarios actuales.\n"
+            "• Expira en 2 minutos (` /restore cancel` para cancelar).",
+        )
+
+    @app.on_message(filters.private & filters.document, group=-1)
+    async def handle_restore_document(_client: Client, message: Message) -> None:
+        nonlocal restore_wait_until
+        if not await _is_owner(message):
+            return
+        if time.monotonic() >= restore_wait_until:
+            return
+        restore_wait_until = 0.0
+        await _process_restore_document(message, message)
+        message.stop_propagation()
 
     @app.on_message(filters.private & filters.text & ~filters.regex(r"^/"), group=-1)
     async def handle_login_steps(_client: Client, message: Message) -> None:
+        nonlocal history_search_until
         if not await _is_owner(message):
             return
         if not user_session.login_in_progress:
+            if time.monotonic() < history_search_until:
+                history_search_until = 0.0
+                q_txt = (message.text or "").strip()[:60]
+                if q_txt:
+                    history_state["query"] = q_txt
+                    history_state["page"] = 0
+                    txt, kb = await _render_history_view()
+                    await safe_reply_text(message, txt, reply_markup=kb, disable_web_page_preview=True)
+                    message.stop_propagation()
             return
         text = (message.text or "").strip()
         if not text:
@@ -983,6 +1199,77 @@ def register_admin_handlers(
         elif action == "backup":
             await query.answer("Generando backup JSON seguro...")
             await _send_safe_backup(query.message)
+            return
+        elif action == "hist":
+            await query.answer()
+            text, kb = await _render_history_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("hist_f:"):
+            fk = action.split(":", 1)[1].strip().lower()
+            history_state["filter"] = fk if fk in {"all", "compress", "leech", "video", "other"} else "all"
+            history_state["page"] = 0
+            await query.answer()
+            text, kb = await _render_history_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("hist_p:"):
+            raw_p = action.split(":", 1)[1].strip()
+            history_state["page"] = max(0, int(raw_p)) if raw_p.isdigit() else 0
+            await query.answer()
+            text, kb = await _render_history_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action == "hist_clearq":
+            history_state["query"] = ""
+            history_state["page"] = 0
+            await query.answer("Búsqueda limpiada.")
+            text, kb = await _render_history_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action == "hist_search":
+            history_search_until = time.monotonic() + 120.0
+            await query.answer("Envía el texto a buscar en el chat.")
+            await safe_reply_text(
+                query.message,
+                "🔎 Escribe ahora el **título, sitio o enlace** que quieres buscar en `/historial` *(o usa `/historial <texto>`)*.",
+            )
+            return
+        elif action == "hist_prune":
+            old_cnt = await db.count_old_processed_history(30)
+            if old_cnt <= 0:
+                await query.answer("No hay registros con más de 30 días.", show_alert=True)
+                return
+            await query.answer()
+            confirm_kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"✅ Confirmar borrado ({old_cnt})", callback_data="adm:hist_prune_ok")],
+                    [InlineKeyboardButton("❌ Cancelar", callback_data="adm:hist")],
+                ]
+            )
+            await safe_edit_text(
+                query.message,
+                f"🧹 **Limpiar Historial Antiguo**\n"
+                f"`{DIVIDER}`\n"
+                f"Se eliminarán `{old_cnt}` registro(s) con más de **30 días** de antigüedad.\n"
+                "Los archivos ya subidos a Telegram o `/ls` no se ven afectados.",
+                reply_markup=confirm_kb,
+            )
+            return
+        elif action == "hist_prune_ok":
+            deleted = await db.prune_processed_history(30)
+            history_state["page"] = 0
+            await query.answer(f"Eliminados {deleted} registros antiguos.")
+            text, kb = await _render_history_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action == "restore":
+            restore_wait_until = time.monotonic() + 120.0
+            await query.answer("Envía el archivo .json de respaldo en privado.")
+            await safe_reply_text(
+                query.message,
+                "♻️ Envía ahora el archivo `.json` generado por `/backup` *(modo fusión: no borra datos actuales)*.",
+            )
             return
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)

@@ -20,6 +20,12 @@ from core import net_guard
 from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
 from core.git_updater import pull_from_github_detailed
+from core.health_backup import (
+    HealthMonitor,
+    build_safe_backup_payload,
+    is_sensitive_setting_key,
+    write_backup_json_temp,
+)
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import (
     ModuleAuditor,
@@ -60,6 +66,7 @@ def register_admin_handlers(
     self_healer: SelfHealingSupervisor | None = None,
     on_restart_requested: Callable[[], Awaitable[None]] | None = None,
     direct_store: Any | None = None,
+    health_monitor: HealthMonitor | None = None,
 ) -> None:
     """Registra todos los comandos y callbacks de administración exclusivos para OWNER_ID."""
 
@@ -723,6 +730,81 @@ def register_admin_handlers(
             disable_web_page_preview=True,
         )
 
+    def _build_health_kb(alerts_on: bool) -> InlineKeyboardMarkup:
+        toggle_lbl = "🔔 Alertas: ON" if alerts_on else "🔕 Alertas: OFF"
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔄 Comprobar ahora", callback_data="adm:health_now"),
+                    InlineKeyboardButton(toggle_lbl, callback_data="adm:health_alerts"),
+                ],
+                [
+                    InlineKeyboardButton("💾 Exportar Backup JSON", callback_data="adm:backup"),
+                ],
+                [
+                    InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"),
+                    InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                ],
+            ]
+        )
+
+    async def _render_health_view(*, run_now: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+        alerts_on = (await db.get_setting("error_alerts", "1")) == "1"
+        if health_monitor is None:
+            return (
+                "🩺 **Salud del Bot y Dominios**\n"
+                f"`{DIVIDER}`\n"
+                "└ ⚠️ El monitor de salud no está inicializado en este entorno.",
+                _build_health_kb(alerts_on),
+            )
+        if run_now or not health_monitor.get_last_results():
+            await health_monitor.run_checks(include_system=True, include_network=True, notify=False)
+        text = health_monitor.format_health_report(alerts_enabled=alerts_on)
+        return text, _build_health_kb(alerts_on)
+
+    async def _send_safe_backup(target_msg: Message) -> None:
+        temp_path: Path | None = None
+        try:
+            payload = await build_safe_backup_payload(db)
+            leaked = [k for k in payload.get("settings", {}) if is_sensitive_setting_key(k)]
+            if leaked:
+                raise RuntimeError(f"Bloqueado respaldo por clave sensible detectada: {leaked}")
+            temp_path = write_backup_json_temp(config.work_dir, payload)
+            caption = (
+                "💾 **Respaldo JSON Seguro** *(solo dueño)*\n"
+                f"├ Ajustes seguros: `{len(payload['settings'])}` *(omitidas sensibles: `{payload['omitted_sensitive_keys_count']}`)*\n"
+                f"├ Usuarios: `{len(payload['users'])}` · Canales seguidos: `{len(payload['watched_channels'])}`\n"
+                f"├ Favoritos /futbol: `{len(payload['futbol_favorites'])}` · Programados: `{len(payload['futbol_schedules'])}`\n"
+                "└ _Sin tokens, contraseñas, cookies, claves RTMP, proxies ni sesiones._"
+            )
+            await target_msg.reply_document(str(temp_path), caption=caption)
+        except Exception as exc:
+            logger.warning("Error generando o enviando respaldo JSON seguro: %s", exc)
+            await safe_reply_text(target_msg, f"❌ **No se pudo generar el respaldo:** `{safe_code(exc, 180)}`")
+        finally:
+            if temp_path is not None and temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError as exc:
+                    logger.warning("No se pudo eliminar el backup temporal %s: %s", temp_path.name, exc)
+
+    @app.on_message(filters.command(["salud", "health"]))
+    async def cmd_salud(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        wait = await safe_reply_text(message, "🩺 **Comprobando disco, RAM, proxies y dominios...**")
+        text, kb = await _render_health_view(run_now=True)
+        await safe_edit_text(wait, text, reply_markup=kb, disable_web_page_preview=True)
+
+    @app.on_message(filters.command(["backup", "respaldo"]))
+    async def cmd_backup(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        await _send_safe_backup(message)
+
+
     @app.on_message(filters.private & filters.text & ~filters.regex(r"^/"), group=-1)
     async def handle_login_steps(_client: Client, message: Message) -> None:
         if not await _is_owner(message):
@@ -864,6 +946,43 @@ def register_admin_handlers(
                 await _render_users_text(),
                 reply_markup=_admin_sub_kb("adm:users"),
             )
+            return
+        elif action == "health":
+            await query.answer("Consultando salud...")
+            text, kb = await _render_health_view(run_now=False)
+            await safe_edit_text(
+                query.message,
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "health_now":
+            await query.answer("Comprobando salud en tiempo real...")
+            text, kb = await _render_health_view(run_now=True)
+            await safe_edit_text(
+                query.message,
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "health_alerts":
+            cur = await db.get_setting("error_alerts", "1")
+            nxt = "0" if cur == "1" else "1"
+            await db.set_setting("error_alerts", nxt)
+            await query.answer("Alertas activadas." if nxt == "1" else "Alertas silenciadas.")
+            text, kb = await _render_health_view(run_now=False)
+            await safe_edit_text(
+                query.message,
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+            return
+        elif action == "backup":
+            await query.answer("Generando backup JSON seguro...")
+            await _send_safe_backup(query.message)
             return
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)

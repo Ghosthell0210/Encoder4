@@ -1156,6 +1156,10 @@ def build_admin_keyboard(
                 InlineKeyboardButton("👥 Usuarios", callback_data="adm:users"),
             ],
             [
+                InlineKeyboardButton("🩺 Salud (/salud)", callback_data="adm:health"),
+                InlineKeyboardButton("💾 Backup JSON", callback_data="adm:backup"),
+            ],
+            [
                 InlineKeyboardButton("🌐 Playwright", callback_data="adm:pw_install"),
                 InlineKeyboardButton("🧹 Purgar Temps", callback_data="adm:purge"),
             ],

@@ -100,6 +100,7 @@ from core.host_extractors import close_shared_host_sessions
 from core.mega_mkv import close_shared_megamkv_sessions
 from core.olympus_manga import close_shared_olympus_sessions
 from core.futbol_scheduler import FutbolScheduler
+from core.health_backup import HealthMonitor
 from core.rtmp_streamer import RtmpLiveManager
 from core.submanhwa import close_shared_submanhwa_sessions
 from core.job_log_capture import install_job_log_handler
@@ -161,6 +162,8 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("usage", "Consumo real de recursos por trabajo"),
     BotCommand("logs", "Ver últimos registros o bot.log"),
     BotCommand("audit", "Auditar salud de módulos y plugins"),
+    BotCommand("salud", "Estado de salud, disco, proxies y dominios"),
+    BotCommand("backup", "Exportar respaldo JSON seguro (sin secretos)"),
     BotCommand("incidentes", "Historial de incidentes y diagnósticos"),
     BotCommand("users", "Gestionar lista blanca de acceso"),
     BotCommand("proxy", "Configurar o probar proxies web"),
@@ -411,6 +414,11 @@ async def main() -> None:
         else:
             raise SystemExit(RESTART_EXIT_CODE)
 
+    health_monitor = HealthMonitor(
+        client=app,
+        config=config,
+        db=db,
+    )
     register_admin_handlers(
         app,
         config,
@@ -421,6 +429,7 @@ async def main() -> None:
         self_healer=self_healer,
         on_restart_requested=_request_clean_restart,
         direct_store=direct_store,
+        health_monitor=health_monitor,
     )
     register_user_handlers(
         app,
@@ -472,6 +481,7 @@ async def main() -> None:
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
     await futbol_scheduler.start()
+    await health_monitor.start()
     await self_healer.start()
     startup_audit_task = asyncio.create_task(self_healer.handle_startup_notices(module_auditor))
     heavy_bootstrap_task = asyncio.create_task(_bootstrap_heavy_packages(config))
@@ -511,6 +521,7 @@ async def main() -> None:
         startup_audit_task.cancel()
         console_task.cancel()
         await self_healer.stop()
+        await health_monitor.stop()
         await live_monitor.stop()
         await futbol_scheduler.stop()
         await rtmp_manager.stop()

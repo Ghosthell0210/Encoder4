@@ -1353,19 +1353,65 @@ def build_ls_keyboard(
     rel_path: str,
     *,
     show_link_btn: bool = True,
+    capture_mode: bool = False,
+    select_mode: bool = False,
+    selected_rels: set[str] | None = None,
+    page: int = 0,
+    page_size: int = 12,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    if rel_path:
+    sel_set = selected_rels or set()
+    total_items = len(entries)
+    eff_size = max(1, int(page_size or 12))
+    total_pages = max(1, (total_items + eff_size - 1) // eff_size)
+    cur_page = max(0, min(int(page or 0), total_pages - 1))
+    start_idx = cur_page * eff_size
+    end_idx = min(total_items, start_idx + eff_size)
+
+    cap_lbl = "📥 Captura: ON" if capture_mode else "📥 Captura: OFF"
+    if select_mode:
+        rows.append(
+            [
+                InlineKeyboardButton("✅ Todos", callback_data="ls:selall"),
+                InlineKeyboardButton("✖️ Ninguno", callback_data="ls:selnone"),
+                InlineKeyboardButton("↩️ Salir", callback_data="ls:selmode:0"),
+            ]
+        )
+    else:
+        top_row = [InlineKeyboardButton(cap_lbl, callback_data="ls:capmode")]
+        if total_items > 0:
+            top_row.append(InlineKeyboardButton("☑️ Seleccionar", callback_data="ls:selmode:1"))
+        rows.append(top_row)
+
+    if rel_path and not select_mode:
         parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
         rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
 
-    for idx, entry in enumerate(entries[:16]):
+    for idx in range(start_idx, end_idx):
+        entry = entries[idx]
+        if select_mode:
+            checked = entry.rel_path in sel_set
+            mark = "☑" if checked else "☐"
+            icon = "📁" if entry.is_dir else ("🗜️" if entry.is_archive else ("🎬" if entry.is_video else "📄"))
+            sz_lbl = "" if entry.is_dir else f" ({human_size(entry.size)})"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{mark} {icon} {entry.name[:28]}{sz_lbl}",
+                        callback_data=f"ls:sel:{idx}",
+                    )
+                ]
+            )
+            continue
+
         rem_sec = int(getattr(entry, "ttl_remaining_sec", 0) or 0)
         ttl_tag = f"·⏳{max(1, (rem_sec + 3599) // 3600)}h" if rem_sec > 0 else ""
         if entry.is_dir:
             rows.append(
                 [
-                    InlineKeyboardButton(f"📁 {entry.name[:32]}", callback_data=f"ls:open:{entry.rel_path}"),
+                    InlineKeyboardButton(f"📁 {entry.name[:26]}", callback_data=f"ls:open:{entry.rel_path}"),
+                    InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
+                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
                 ]
             )
         elif entry.is_archive:
@@ -1406,13 +1452,102 @@ def build_ls_keyboard(
             row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
             rows.append(row)
 
-    rows.append(
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if cur_page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ls:page:{cur_page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"{cur_page + 1}/{total_pages}", callback_data="ls:noop"))
+        if cur_page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ls:page:{cur_page + 1}"))
+        rows.append(nav_row)
+
+    if select_mode:
+        sel_cnt = len(sel_set)
+        if sel_cnt > 0:
+            rows.append(
+                [InlineKeyboardButton(f"📦 Encapsular ({sel_cnt})", callback_data="ls:pack")]
+            )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton("🔄 Refrescar", callback_data=f"ls:open:{rel_path}"),
+                InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_ls_pack_config_keyboard(
+    fmt: str,
+    level: str,
+    has_password: bool,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo para configurar formato, compresión, nombre y clave del paquete /ls."""
+    norm_fmt = "7z" if fmt == "7z" else "zip"
+    norm_lvl = level if level in {"store", "normal", "max"} else "store"
+    zip_lbl = "✅ ZIP" if norm_fmt == "zip" else "ZIP"
+    z7_lbl = "✅ 7z" if norm_fmt == "7z" else "7z"
+    st_lbl = "✅ Rápido" if norm_lvl == "store" else "Rápido"
+    nm_lbl = "✅ Normal" if norm_lvl == "normal" else "Normal"
+    mx_lbl = "✅ Máximo" if norm_lvl == "max" else "Máximo"
+    pwd_lbl = "🔐 Cambiar/quitar clave" if has_password else "🔓 Poner clave"
+    return InlineKeyboardMarkup(
         [
-            InlineKeyboardButton("🔄 Refrescar", callback_data=f"ls:open:{rel_path}"),
-            InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            [
+                InlineKeyboardButton(zip_lbl, callback_data="ls:pkfmt:zip"),
+                InlineKeyboardButton(z7_lbl, callback_data="ls:pkfmt:7z"),
+            ],
+            [
+                InlineKeyboardButton(st_lbl, callback_data="ls:pklvl:store"),
+                InlineKeyboardButton(nm_lbl, callback_data="ls:pklvl:normal"),
+                InlineKeyboardButton(mx_lbl, callback_data="ls:pklvl:max"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Renombrar", callback_data="ls:pkname"),
+                InlineKeyboardButton(pwd_lbl, callback_data="ls:pkpwd"),
+            ],
+            [
+                InlineKeyboardButton("🚀 Crear paquete", callback_data="ls:pkgo"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ Volver a selección", callback_data="ls:selmode:1"),
+            ],
         ]
     )
+
+
+def build_ls_pack_done_keyboard(
+    pack_tok: str,
+    orig_count: int,
+    orig_size_bytes: int,
+    *,
+    show_originals_actions: bool = True,
+    show_link_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    """Botones post-empaque en /ls: mantener o borrar originales, enviar o generar enlace."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if show_originals_actions and orig_count > 0:
+        freed_lbl = human_size(orig_size_bytes) if orig_size_bytes > 0 else f"{orig_count} ítem(s)"
+        rows.append(
+            [
+                InlineKeyboardButton("✅ Mantener originales", callback_data=f"ls:pkkeep:{pack_tok}"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🗑️ Borrar originales ({freed_lbl})",
+                    callback_data=f"ls:pkdel:{pack_tok}",
+                ),
+            ]
+        )
+    act_row = [InlineKeyboardButton("📤 Enviar paquete", callback_data=f"ls:pksend:{pack_tok}")]
+    if show_link_btn:
+        act_row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:pklink:{pack_tok}"))
+    rows.append(act_row)
+    rows.append([InlineKeyboardButton("📁 Ir a /ls", callback_data="ls:open:")])
     return InlineKeyboardMarkup(rows)
+
 
 
 def build_compucali_search_keyboard(

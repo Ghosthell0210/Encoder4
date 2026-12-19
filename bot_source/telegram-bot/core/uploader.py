@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import mimetypes
+import os
 import re
 import secrets
 import shlex
@@ -2961,6 +2962,62 @@ async def _stream_direct_http_or_curl(
     return out_path
 
 
+_YOUTUBE_FALLBACK_CLIENTS = ("tv_embedded", "android_vr", "ios", "mweb", "web")
+
+
+def _is_youtube_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    except Exception:
+        return False
+    return host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "youtube-nocookie.com"}
+
+
+def _is_youtube_bot_check_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "sign in to confirm you",
+            "not a bot",
+            "confirm your age",
+            "login required",
+            "accounts.google.com",
+            "cookies are no longer valid",
+            "po token",
+            "bot detection",
+        )
+    )
+
+
+def _find_youtube_cookies_file(bin_dir: Path | None = None) -> Path | None:
+    """Busca un archivo opcional de cookies de YouTube fuera de carpetas públicas."""
+    candidates: list[Path] = []
+    env_ck = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+    if env_ck:
+        candidates.append(Path(env_ck))
+    if bin_dir is not None:
+        root_guess = bin_dir.resolve().parent
+        candidates.append(root_guess / "data" / "youtube_cookies.txt")
+    base_dir = Path(__file__).resolve().parent.parent
+    candidates.append(base_dir / "data" / "youtube_cookies.txt")
+    for cand in candidates:
+        try:
+            low_parts = {p.lower() for p in cand.parts}
+            if "public" in low_parts or "assets" in low_parts:
+                continue
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _is_login_redirect_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return "unsupported url" in low and "accounts.google.com" in low
+
+
 async def _run_ytdlp_download(
     ytdlp: str,
     url: str,
@@ -2973,6 +3030,7 @@ async def _run_ytdlp_download(
     on_progress: DownloadProgressCb | None = None,
     audio_lang: str | None = None,
     audio_only: bool = False,
+    youtube_player_client: str | None = None,
 ) -> tuple[int, Path | None, str]:
     url = _validate_external_url(url)
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", audio_lang or "")
@@ -3030,6 +3088,8 @@ async def _run_ytdlp_download(
             "--no-playlist",
             "-o", out_tpl,
         ])
+        if youtube_player_client:
+            cmd.extend(["--extractor-args", f"youtube:player_client={youtube_player_client}"])
         if impersonate:
             cmd.extend(["--impersonate", "chrome"])
         if cookies_file and cookies_file.is_file():
@@ -5395,6 +5455,12 @@ async def download_from_url(
 
     ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     last_err = ""
+    yt_mode = _is_youtube_url(url)
+    if yt_mode and cookies_file is None:
+        yt_ck = _find_youtube_cookies_file(bin_dir)
+        if yt_ck is not None:
+            cookies_file = yt_ck
+
     if ytdlp:
         rc, file_out, err_log = await _run_ytdlp_download(
             ytdlp,
@@ -5412,6 +5478,35 @@ async def download_from_url(
         if rc == 0 and file_out is not None:
             return file_out
         last_err = err_log
+        yt_real_err = err_log if yt_mode else ""
+
+        # Reintentos específicos de YouTube con clientes alternativos (preservando desempate VP9)
+        if yt_mode:
+            for yt_client in _YOUTUBE_FALLBACK_CLIENTS:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                logger.info("Reintentando YouTube con player_client=%s...", yt_client)
+                rc_yt, file_yt, err_yt = await _run_ytdlp_download(
+                    ytdlp,
+                    url,
+                    dest_dir,
+                    cancel_event,
+                    max_height,
+                    extra_headers,
+                    cookies_file=cookies_file,
+                    impersonate=False,
+                    on_progress=on_progress,
+                    audio_lang=audio_lang,
+                    audio_only=audio_only,
+                    youtube_player_client=yt_client,
+                )
+                if rc_yt == 0 and file_yt is not None:
+                    return file_yt
+                if err_yt and "no such option" not in err_yt.lower():
+                    if not _is_login_redirect_error(err_yt):
+                        last_err = err_yt
+                        if not yt_real_err:
+                            yt_real_err = err_yt
 
         # Reintento 2: yt-dlp con TLS browser impersonation (curl-cffi) ante HTTP 403
         if await asyncio.to_thread(ensure_curl_cffi, bin_dir):
@@ -5431,8 +5526,18 @@ async def download_from_url(
             )
             if rc_imp == 0 and file_imp is not None:
                 return file_imp
-            if err_imp and "no such option" not in err_imp.lower():
+            if err_imp and "no such option" not in err_imp.lower() and not _is_login_redirect_error(err_imp):
                 last_err = err_imp
+                if yt_mode and not yt_real_err:
+                    yt_real_err = err_imp
+
+        if yt_mode and _is_youtube_bot_check_error(yt_real_err or last_err):
+            raw_tail = (yt_real_err or last_err).splitlines()[-1][:160]
+            ck_hint = (
+                "Configura cookies válidas en data/youtube_cookies.txt (o YOUTUBE_COOKIES_FILE) o un proxy, "
+                "y verifica que yt-dlp esté actualizado."
+            )
+            raise RuntimeError(f"YouTube bloqueó la descarga desde esta IP ({raw_tail}). {ck_hint}")
 
     # Reintento 3: Rescate obligatorio con Playwright Chromium + Multi-Embed + Cookies + FFmpeg fallback
     logger.info("Activando rescate Playwright Chromium para %s...", url[:80])
@@ -5476,7 +5581,10 @@ async def download_from_url(
             )
             if rc_pw == 0 and file_pw is not None:
                 return file_pw
-            last_err = err_pw or last_err
+            if err_pw and not _is_login_redirect_error(err_pw):
+                last_err = err_pw
+            elif not last_err and err_pw:
+                last_err = err_pw
 
             if has_curl_cffi():
                 rc_pw2, file_pw2, err_pw2 = await _run_ytdlp_download(
@@ -5495,7 +5603,8 @@ async def download_from_url(
                 if rc_pw2 == 0 and file_pw2 is not None:
                     return file_pw2
                 if err_pw2 and "no such option" not in err_pw2.lower():
-                    last_err = err_pw2
+                    if not _is_login_redirect_error(err_pw2) or not last_err:
+                        last_err = err_pw2
 
         if allow_ffmpeg_any or any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
             resolved_stream = _validate_external_url(

@@ -263,6 +263,7 @@ _IFRAME_SRC_RE = re.compile(
 
 _EMBED_SKIP_RE = re.compile(
     r"(?:recaptcha|hcaptcha|cloudflare|doubleclick|googlesyndication|googletagmanager|google-analytics|"
+    r"accounts\.google\.com/(?:v\d+/)?(?:signin|ServiceLogin|rejected|o/oauth2)|"
     r"facebook\.com/plugins|disqus\.com|chatango|twitter\.com|platform\.twitter|addthis|sharethis|histats|yandex)",
     re.IGNORECASE,
 )
@@ -1065,7 +1066,7 @@ async def sniff_web_media(
                             ".bigPlay",
                             "button[aria-label*='Play' i]",
                             ".vjs-big-play-button",
-                            "[class*='play' i]",
+                            "button[class*='play' i], a[class*='play' i], div[class*='play' i], span[class*='play' i]",
                         )
                         for target_frame in [page.main_frame, *page.frames]:
                             if _has_hd_or_master_media(captured_media):
@@ -1075,9 +1076,11 @@ async def sniff_web_media(
                                     loc = target_frame.locator(selector).first
                                     if await loc.count() > 0:
                                         in_ignored = await loc.evaluate(
-                                            "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i], [class*='trailer' i], .--t\"))"
+                                            "el => ['SCRIPT','STYLE','META','LINK','NOSCRIPT','HEAD'].includes(el.tagName) || Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i], [class*='trailer' i], .--t\"))"
                                         )
                                         if in_ignored:
+                                            continue
+                                        if not await loc.is_visible():
                                             continue
                                         await loc.click(timeout=1500, force=True)
                                         await _wait_media_slice(1.5)

@@ -1034,3 +1034,219 @@ async def extract_archive(
             if not p.is_symlink():
                 extracted.append(p)
     return sorted(extracted)
+
+
+def sanitize_archive_stem(name: str, fallback: str = "lote") -> str:
+    """Limpia un nombre de archivo base para empaquetado seguro dentro de /ls."""
+    raw = (name or "").strip()
+    for ext in (".7z", ".zip", ".rar", ".tar.gz", ".tar"):
+        if raw.lower().endswith(ext):
+            raw = raw[: -len(ext)].strip()
+    cleaned = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", "_", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:96]
+
+
+def measure_workspace_items(
+    workspace_root: Path,
+    rel_paths: list[str],
+) -> tuple[int, int]:
+    """Calcula (bytes_totales, cantidad_archivos) de rutas válidas dentro de /ls sin seguir symlinks."""
+    total_bytes = 0
+    total_files = 0
+    seen: set[Path] = set()
+    for rel in rel_paths:
+        try:
+            target = resolve_workspace_path(workspace_root, rel)
+        except PermissionError:
+            continue
+        if not target.exists() or target.is_symlink() or target in seen:
+            continue
+        seen.add(target)
+        if target.is_file():
+            with contextlib.suppress(OSError):
+                total_bytes += target.stat(follow_symlinks=False).st_size
+                total_files += 1
+        elif target.is_dir():
+            for r_dir, _, files in os.walk(target, followlinks=False):
+                for fn in files:
+                    p = Path(r_dir) / fn
+                    if p.is_symlink():
+                        continue
+                    with contextlib.suppress(OSError):
+                        total_bytes += p.stat(follow_symlinks=False).st_size
+                        total_files += 1
+    return total_bytes, total_files
+
+
+def _zip_pack_sync(
+    workspace_root: Path,
+    sources: list[Path],
+    tmp_out: Path,
+    level: str,
+) -> None:
+    comp_map = {
+        "store": zipfile.ZIP_STORED,
+        "normal": zipfile.ZIP_DEFLATED,
+        "max": zipfile.ZIP_DEFLATED,
+    }
+    comp_method = comp_map.get(level, zipfile.ZIP_DEFLATED)
+    comp_lvl = 0 if level == "store" else (9 if level == "max" else 6)
+    root_res = workspace_root.resolve()
+    tmp_res = tmp_out.resolve()
+
+    with zipfile.ZipFile(
+        tmp_out,
+        mode="w",
+        compression=comp_method,
+        compresslevel=comp_lvl if comp_method == zipfile.ZIP_DEFLATED else None,
+        allowZip64=True,
+    ) as zf:
+        for src in sources:
+            if src.is_symlink():
+                continue
+            if src.is_file():
+                if src.resolve() == tmp_res:
+                    continue
+                arcname = src.relative_to(root_res).as_posix()
+                zf.write(src, arcname=arcname)
+            elif src.is_dir():
+                for r_dir, _, files in os.walk(src, followlinks=False):
+                    for fn in files:
+                        p = Path(r_dir) / fn
+                        if p.is_symlink():
+                            continue
+                        if p.resolve() == tmp_res:
+                            continue
+                        arcname = p.relative_to(root_res).as_posix()
+                        zf.write(p, arcname=arcname)
+
+
+async def create_workspace_archive(
+    workspace_root: Path,
+    rel_paths: list[str],
+    output_rel_dir: str,
+    archive_name: str,
+    bin_dir: Path,
+    *,
+    fmt: str = "zip",
+    level: str = "store",
+    password: str | None = None,
+    timeout_sec: float = 900.0,
+    min_free_reserve_bytes: int = 256 * 1024 * 1024,
+) -> Path:
+    """Empaqueta archivos/carpetas seleccionados de /ls en un ZIP o 7z seguro sin exponer contraseñas."""
+    norm_fmt = (fmt or "zip").strip().lower()
+    if norm_fmt not in {"zip", "7z"}:
+        raise ValueError(f"Formato no soportado: {norm_fmt}")
+    norm_level = (level or "store").strip().lower()
+    if norm_level not in {"store", "normal", "max"}:
+        norm_level = "store"
+
+    root_res = workspace_root.resolve()
+    dest_dir = resolve_workspace_path(root_res, output_rel_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    sources: list[Path] = []
+    seen: set[Path] = set()
+    for rel in rel_paths:
+        target = resolve_workspace_path(root_res, rel)
+        if target == root_res:
+            raise ValueError("No se puede empaquetar la raíz completa del workspace.")
+        if not target.exists() or target.is_symlink():
+            continue
+        resolved_t = target.resolve()
+        if resolved_t in seen:
+            continue
+        seen.add(resolved_t)
+        sources.append(resolved_t)
+
+    if not sources:
+        raise ValueError("No hay archivos válidos seleccionados para empaquetar.")
+
+    stem = sanitize_archive_stem(archive_name, fallback=f"lote_{time.strftime('%Y%m%d_%H%M')}")
+    out_path = unique_workspace_path(dest_dir, f"{stem}.{norm_fmt}")
+    # Evitar auto-inclusión si alguien seleccionó una carpeta que contiene el destino
+    tmp_out = out_path.with_name(f".{out_path.name}.tmp_{os.getpid()}")
+
+    total_src_bytes, _ = measure_workspace_items(
+        root_res,
+        [str(p.relative_to(root_res)) for p in sources],
+    )
+    usage = shutil.disk_usage(dest_dir)
+    est_needed = int(total_src_bytes * (1.05 if norm_level == "store" else 1.0)) + min_free_reserve_bytes
+    if total_src_bytes > 0 and usage.free < est_needed:
+        raise RuntimeError(
+            f"Espacio insuficiente en disco para crear el paquete (libre: {usage.free // (1024**2)} MB, requerido aprox.: {est_needed // (1024**2)} MB)."
+        )
+
+    seven_bin = await asyncio.to_thread(ensure_7zz, bin_dir)
+    clean_pwd = (password or "").strip()
+
+    try:
+        if norm_fmt == "7z" and not seven_bin:
+            raise RuntimeError("El binario 7zz no está disponible en este servidor para crear archivos .7z.")
+        if clean_pwd and not seven_bin:
+            raise RuntimeError("Se requiere 7zz para crear paquetes protegidos con contraseña.")
+
+        if seven_bin:
+            mx_map = {"store": "0", "normal": "5", "max": "9"}
+            cmd = [
+                seven_bin,
+                "a",
+                f"-t{norm_fmt}",
+                f"-mx={mx_map[norm_level]}",
+                "-y",
+                "-bd",
+                "-bb0",
+            ]
+            if clean_pwd:
+                cmd.append(f"-p{clean_pwd}")
+                if norm_fmt == "7z":
+                    cmd.append("-mhe=on")
+                else:
+                    cmd.append("-mem=AES256")
+            cmd.append(str(tmp_out))
+            cmd.extend(p.relative_to(root_res).as_posix() for p in sources)
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(root_res),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except asyncio.TimeoutError as exc:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                raise RuntimeError(
+                    f"Tiempo límite ({int(timeout_sec)}s) agotado creando {out_path.name}."
+                ) from exc
+
+            if proc.returncode != 0:
+                detail_raw = (err_b or out_b).decode("utf-8", errors="replace").strip()
+                if clean_pwd:
+                    detail_raw = detail_raw.replace(clean_pwd, "***")
+                detail = detail_raw[:240] or f"código {proc.returncode}"
+                logger.warning("Fallo creando paquete %s con 7zz: %s", out_path.name, detail)
+                raise RuntimeError(f"Error empaquetando {out_path.name}: {detail}")
+        else:
+            await asyncio.to_thread(_zip_pack_sync, root_res, sources, tmp_out, norm_level)
+
+        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"El paquete {out_path.name} resultó vacío o no se pudo crear.")
+
+        tmp_out.replace(out_path)
+        return out_path
+    except Exception:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError as rm_exc:
+                logger.warning("No se pudo limpiar temporal %s: %s", tmp_out, rm_exc)
+        raise
+

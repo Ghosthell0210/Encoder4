@@ -28,12 +28,15 @@ except ImportError:
 from config import BotConfig
 from core.archive_tools import (
     WorkspaceEntry,
+    create_workspace_archive,
     extract_archive,
     is_archive_file,
     list_workspace_dir,
+    measure_workspace_items,
     register_workspace_ttl,
     remove_workspace_ttl,
     resolve_workspace_path,
+    sanitize_archive_stem,
     unique_workspace_path,
 )
 try:
@@ -234,6 +237,8 @@ from core.ui_helpers import (
     build_help_keyboard,
     build_host_folder_keyboard,
     build_ls_keyboard,
+    build_ls_pack_config_keyboard,
+    build_ls_pack_done_keyboard,
     build_main_menu_keyboard,
     build_search_prompt_keyboard,
     build_series_episodes_keyboard,
@@ -321,6 +326,11 @@ def register_user_handlers(
     awaiting_youtube_search_users: set[int] = set()
     awaiting_series_selection: dict[int, tuple[str, int, int]] = {}
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
+    pending_ls_select: dict[int, dict[str, Any]] = {}
+    pending_ls_pack_results: dict[str, dict[str, Any]] = {}
+    awaiting_ls_pack_name: set[int] = set()
+    awaiting_ls_pack_pwd: set[int] = set()
+    ls_capture_cache: dict[int, bool] = {}
     bot_username_cache: dict[str, str] = {"val": ""}
 
     async def _resolve_bot_username(client_obj: Any) -> str:
@@ -376,6 +386,10 @@ def register_user_handlers(
         awaiting_apk_search_users.discard(uid)
         awaiting_youtube_search_users.discard(uid)
         awaiting_series_selection.pop(uid, None)
+        if uid in awaiting_ls_pack_name or uid in awaiting_ls_pack_pwd:
+            had_state = True
+        awaiting_ls_pack_name.discard(uid)
+        awaiting_ls_pack_pwd.discard(uid)
         try:
             from handlers.books_handlers import awaiting_books_search_users
 
@@ -1065,18 +1079,132 @@ def register_user_handlers(
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    async def _show_ls(chat_target: Message, user_id: int, rel_path: str = "", edit: bool = False) -> None:
+    async def _get_ls_capture_mode(user_id: int) -> bool:
+        if user_id in ls_capture_cache:
+            return ls_capture_cache[user_id]
+        enabled = False
+        if hasattr(db, "get_setting"):
+            try:
+                raw_val = await db.get_setting(f"ls_capture_mode:{user_id}", "0")
+                enabled = str(raw_val or "0").strip().lower() in {"1", "true", "on", "si", "sí"}
+            except Exception as exc:
+                logger.warning("No se pudo leer ls_capture_mode para %s: %s", user_id, exc)
+        ls_capture_cache[user_id] = enabled
+        return enabled
+
+    async def _set_ls_capture_mode(user_id: int, enabled: bool) -> None:
+        ls_capture_cache[user_id] = bool(enabled)
+        if hasattr(db, "set_setting"):
+            try:
+                await db.set_setting(f"ls_capture_mode:{user_id}", "1" if enabled else "0")
+            except Exception as exc:
+                logger.warning("No se pudo guardar ls_capture_mode para %s: %s", user_id, exc)
+
+    def _get_ls_sel_ctx(user_id: int, rel_path: str = "") -> dict[str, Any]:
+        ctx = pending_ls_select.get(user_id)
+        if ctx is None:
+            ctx = {
+                "rel_path": rel_path,
+                "page": 0,
+                "select_mode": False,
+                "selected": set(),
+                "fmt": "zip",
+                "level": "store",
+                "name": "",
+                "password": "",
+            }
+            pending_ls_select[user_id] = ctx
+        return ctx
+
+    def _default_pack_name(rel_path: str, selected_rels: set[str]) -> str:
+        if len(selected_rels) == 1:
+            only = next(iter(selected_rels))
+            return sanitize_archive_stem(Path(only).name, fallback=f"lote_{time.strftime('%Y%m%d_%H%M')}")
+        if rel_path:
+            return sanitize_archive_stem(Path(rel_path).name, fallback=f"lote_{time.strftime('%Y%m%d_%H%M')}")
+        return f"lote_{time.strftime('%Y%m%d_%H%M')}"
+
+    async def _show_ls_pack_config(chat_target: Message, user_id: int, edit: bool = True) -> None:
+        ctx = _get_ls_sel_ctx(user_id)
+        sel_rels = set(ctx.get("selected") or set())
+        if not sel_rels:
+            await _show_ls(chat_target, user_id, rel_path=str(ctx.get("rel_path") or ""), edit=edit)
+            return
+        total_b, total_f = measure_workspace_items(config.workspace_dir, sorted(sel_rels))
+        fmt = "7z" if ctx.get("fmt") == "7z" else "zip"
+        lvl = str(ctx.get("level") or "store")
+        lvl_lbl = {"store": "Rápido (sin compresión)", "normal": "Normal", "max": "Máximo"}.get(lvl, lvl)
+        name_stem = sanitize_archive_stem(
+            str(ctx.get("name") or _default_pack_name(str(ctx.get("rel_path") or ""), sel_rels))
+        )
+        ctx["name"] = name_stem
+        pwd_lbl = "Sí (oculta)" if ctx.get("password") else "Sin clave"
+        text = (
+            f"📦 **Encapsular elementos de `/ls`**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Seleccionados:** `{len(sel_rels)}` elemento(s) (`{total_f}` archivo(s))\n"
+            f"├ **Peso aprox.:** `{human_size(total_b)}`\n"
+            f"├ **Archivo salida:** `{safe_code(f'{name_stem}.{fmt}', 72)}`\n"
+            f"├ **Formato:** `{fmt.upper()}` · **Nivel:** `{lvl_lbl}`\n"
+            f"└ **Contraseña:** `{pwd_lbl}`"
+        )
+        kb = build_ls_pack_config_keyboard(fmt, lvl, bool(ctx.get("password")))
+        if edit:
+            with contextlib.suppress(Exception):
+                await safe_edit_text(chat_target, text, reply_markup=kb)
+        else:
+            await safe_reply_text(chat_target, text, reply_markup=kb)
+
+    async def _show_ls(
+        chat_target: Message,
+        user_id: int,
+        rel_path: str = "",
+        edit: bool = False,
+        *,
+        reset_page: bool = False,
+    ) -> None:
         entries = list_workspace_dir(config.workspace_dir, rel_path, data_dir=config.data_dir)
         pending_ls_state[user_id] = (rel_path, entries)
+        ctx = _get_ls_sel_ctx(user_id, rel_path)
+        if ctx.get("rel_path") != rel_path:
+            ctx["rel_path"] = rel_path
+            ctx["page"] = 0
+            ctx["selected"] = set()
+        elif reset_page:
+            ctx["page"] = 0
+        valid_rels = {e.rel_path for e in entries}
+        ctx["selected"] = {r for r in (ctx.get("selected") or set()) if r in valid_rels}
+        capture_on = await _get_ls_capture_mode(user_id)
+        select_mode = bool(ctx.get("select_mode"))
+        selected_rels: set[str] = ctx["selected"]
+        cur_page = int(ctx.get("page") or 0)
+        total_dir_bytes = sum(int(e.size or 0) for e in entries if not e.is_dir)
         loc = f"/{rel_path}" if rel_path else "/"
+        cap_txt = "ON (todo se guarda aquí)" if capture_on else "OFF (solo no-videos)"
+        extra_sel = ""
+        if select_mode:
+            sel_b, sel_f = measure_workspace_items(config.workspace_dir, sorted(selected_rels))
+            extra_sel = (
+                f"├ **Modo selección:** `ACTIVO`\n"
+                f"├ **Marcados:** `{len(selected_rels)}` (`{sel_f}` archivo(s) · `{human_size(sel_b)}`)\n"
+            )
         text = (
             f"📁 **Explorador Workspace (`/ls`)**\n"
             f"`{DIVIDER}`\n"
             f"├ **Ruta actual:** `{safe_code(loc, 96)}`\n"
-            f"├ **Elementos:** `{len(entries)}`\n"
+            f"├ **Elementos:** `{len(entries)}` · **Archivos sueltos:** `{human_size(total_dir_bytes)}`\n"
+            f"├ **Modo Captura:** `{cap_txt}`\n"
+            f"{extra_sel}"
             f"└ **Auto-borrado:** `48h` desde el guardado (o elimina con 🗑️)"
         )
-        kb = build_ls_keyboard(entries, rel_path)
+        kb = build_ls_keyboard(
+            entries,
+            rel_path,
+            capture_mode=capture_on,
+            select_mode=select_mode,
+            selected_rels=selected_rels,
+            page=cur_page,
+        )
         if edit:
             with contextlib.suppress(Exception):
                 await safe_edit_text(chat_target, text, reply_markup=kb)
@@ -1091,9 +1219,46 @@ def register_user_handlers(
         parts = (message.text or "").split(maxsplit=1)
         rel = parts[1].strip() if len(parts) > 1 else ""
         try:
-            await _show_ls(message, message.from_user.id, rel_path=rel, edit=False)
+            await _show_ls(message, message.from_user.id, rel_path=rel, edit=False, reset_page=True)
         except PermissionError as exc:
             await safe_reply_text(message, f"⛔ {safe_code(exc, 180)}")
+
+    @app.on_message(filters.command("lsmodo"))
+    async def cmd_lsmodo(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        uid = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in {"on", "1", "si", "sí", "activar", "todo"}:
+            new_state = True
+        elif arg in {"off", "0", "no", "desactivar", "salir"}:
+            new_state = False
+        else:
+            new_state = not (await _get_ls_capture_mode(uid))
+        await _set_ls_capture_mode(uid, new_state)
+        if new_state:
+            await safe_reply_text(
+                message,
+                "📥 **Modo Captura `/ls` ACTIVADO**\n"
+                f"`{DIVIDER}`\n"
+                "Todo lo que envíes ahora (incluidos **videos**, animaciones y `.zip/.rar/.7z` sin auto-extraer) "
+                "se guardará directo en `/ls`.\n"
+                "Usa `/lsmodo` otra vez o el botón en `/ls` para volver al modo normal.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:"), InlineKeyboardButton("⏹ Desactivar", callback_data="ls:capmode")]]
+                ),
+            )
+        else:
+            await safe_reply_text(
+                message,
+                "📤 **Modo Captura `/ls` DESACTIVADO**\n"
+                "Vuelves al comportamiento normal: documentos no-video se guardan en `/ls` y los videos abren el menú de compresión.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]
+                ),
+            )
 
     @app.on_message(filters.command(["unzip", "extract"]))
     async def cmd_extract(_client: Client, message: Message) -> None:
@@ -1298,6 +1463,38 @@ def register_user_handlers(
 
         if message.document and fname.lower().endswith(".torrent"):
             await message.reply_text(f"🚫 {TORRENT_DISABLED_MSG}")
+            return
+
+        uid_media = message.from_user.id if message.from_user is not None else 0
+        capture_all_on = bool(uid_media and await _get_ls_capture_mode(uid_media))
+
+        if capture_all_on:
+            assert message.from_user is not None
+            wait = await safe_reply_text(message, f"📥 **Capturando en `/ls`...** (`{safe_code(fname, 40)}`)")
+            dest_file = unique_workspace_path(config.workspace_dir, fname)
+            dl_res = await app.download_media(message, file_name=str(dest_file))
+            if not dl_res or not dest_file.exists():
+                await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(fname, 40)}` desde Telegram.")
+                return
+            register_workspace_ttl(config.workspace_dir, config.data_dir, dest_file)
+            saved_sz = dest_file.stat().st_size or fsize
+            await safe_edit_text(
+                wait,
+                f"📥 **Guardado en `/ls` (Modo Captura ON)**\n"
+                f"├ **Archivo:** `{safe_code(dest_file.name, 56)}`\n"
+                f"└ **Tamaño:** `{human_size(saved_sz)}`",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("📁 Ver /ls", callback_data="ls:open:"),
+                            InlineKeyboardButton("☑️ Encapsular", callback_data="ls:selmode:1"),
+                        ],
+                        [
+                            InlineKeyboardButton("⏹ Desactivar captura", callback_data="ls:capmode"),
+                        ],
+                    ]
+                ),
+            )
             return
 
         if message.document and is_archive_file(Path(fname)):
@@ -3261,7 +3458,7 @@ def register_user_handlers(
                 "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
                 "youtube", "yt", "apk", "apks", "pcgames", "dodi", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
-                "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
+                "ls", "lsmodo", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
                 "seturl", "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
             ]
@@ -3272,6 +3469,31 @@ def register_user_handlers(
             return
         assert message.from_user is not None
         text = (message.text or "").strip()
+
+        if message.from_user.id in awaiting_ls_pack_name:
+            awaiting_ls_pack_name.discard(message.from_user.id)
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls_pack_config(message, message.from_user.id, edit=False)
+                return
+            ctx_pk = _get_ls_sel_ctx(message.from_user.id)
+            ctx_pk["name"] = sanitize_archive_stem(text.splitlines()[0].strip())
+            await _show_ls_pack_config(message, message.from_user.id, edit=False)
+            return
+
+        if message.from_user.id in awaiting_ls_pack_pwd:
+            awaiting_ls_pack_pwd.discard(message.from_user.id)
+            with contextlib.suppress(Exception):
+                await message.delete()
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls_pack_config(message, message.from_user.id, edit=False)
+                return
+            ctx_pk = _get_ls_sel_ctx(message.from_user.id)
+            if text.lower() in {"sin", "none", "-", "quitar", "borrar"}:
+                ctx_pk["password"] = ""
+            else:
+                ctx_pk["password"] = text.splitlines()[0].strip()
+            await _show_ls_pack_config(message, message.from_user.id, edit=False)
+            return
 
         if (
             text
@@ -5390,6 +5612,298 @@ def register_user_handlers(
         arg = parts[2] if len(parts) > 2 else ""
         uid = query.from_user.id
 
+        if act == "noop":
+            await query.answer()
+            return
+
+        if act == "capmode":
+            cur_cap = await _get_ls_capture_mode(uid)
+            await _set_ls_capture_mode(uid, not cur_cap)
+            rel_cur, _ = pending_ls_state.get(uid, ("", []))
+            await _show_ls(query.message, uid, rel_path=rel_cur, edit=True)
+            await query.answer(
+                "Modo Captura ON: todo se guardará en /ls."
+                if not cur_cap
+                else "Modo Captura OFF: vuelve el flujo normal."
+            )
+            return
+
+        if act == "selmode":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            enabled = arg == "1"
+            ctx_sel["select_mode"] = enabled
+            if not enabled:
+                ctx_sel["selected"] = set()
+                ctx_sel["password"] = ""
+            rel_cur = str(ctx_sel.get("rel_path") or "")
+            await _show_ls(query.message, uid, rel_path=rel_cur, edit=True)
+            await query.answer()
+            return
+
+        if act == "page":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["page"] = int(arg) if arg.isdigit() else 0
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer()
+            return
+
+        if act == "selall":
+            rel_cur, entries_cur = pending_ls_state.get(
+                uid,
+                ("", list_workspace_dir(config.workspace_dir, "", data_dir=config.data_dir)),
+            )
+            ctx_sel = _get_ls_sel_ctx(uid, rel_cur)
+            ctx_sel["select_mode"] = True
+            ctx_sel["selected"] = {e.rel_path for e in entries_cur}
+            await _show_ls(query.message, uid, rel_path=rel_cur, edit=True)
+            await query.answer(f"{len(ctx_sel['selected'])} elemento(s) marcados.")
+            return
+
+        if act == "selnone":
+            rel_cur, _ = pending_ls_state.get(uid, ("", []))
+            ctx_sel = _get_ls_sel_ctx(uid, rel_cur)
+            ctx_sel["selected"] = set()
+            await _show_ls(query.message, uid, rel_path=rel_cur, edit=True)
+            await query.answer("Selección limpiada.")
+            return
+
+        if act == "pack":
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer()
+            return
+
+        if act == "pkfmt":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["fmt"] = "7z" if arg == "7z" else "zip"
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer(f"Formato: {ctx_sel['fmt'].upper()}")
+            return
+
+        if act == "pklvl":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["level"] = arg if arg in {"store", "normal", "max"} else "store"
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer(f"Nivel: {ctx_sel['level']}")
+            return
+
+        if act == "pkname":
+            awaiting_ls_pack_pwd.discard(uid)
+            awaiting_ls_pack_name.add(uid)
+            await safe_reply_text(
+                query.message,
+                "✏️ Envía el nuevo **nombre** para el paquete (sin extensión), o escribe `cancelar`.",
+            )
+            await query.answer()
+            return
+
+        if act == "pkpwd":
+            awaiting_ls_pack_name.discard(uid)
+            awaiting_ls_pack_pwd.add(uid)
+            await safe_reply_text(
+                query.message,
+                "🔐 Envía la **contraseña** para cifrar el paquete (borraré tu mensaje por seguridad), "
+                "escribe `sin` para quitarla o `cancelar` para volver.",
+            )
+            await query.answer()
+            return
+
+        if act == "pkgo":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            sel_rels = sorted(set(ctx_sel.get("selected") or set()))
+            if not sel_rels:
+                await query.answer("No hay elementos seleccionados.", show_alert=True)
+                await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+                return
+            fmt = "7z" if ctx_sel.get("fmt") == "7z" else "zip"
+            lvl = str(ctx_sel.get("level") or "store")
+            out_rel_dir = str(ctx_sel.get("rel_path") or "")
+            arch_name = str(ctx_sel.get("name") or _default_pack_name(out_rel_dir, set(sel_rels)))
+            pwd_val = str(ctx_sel.get("password") or "") or None
+            orig_bytes, orig_files = measure_workspace_items(config.workspace_dir, sel_rels)
+            await safe_edit_text(
+                query.message,
+                f"📦 **Encapsulando `{len(sel_rels)}` elemento(s) (`{orig_files}` archivo(s))...**\n"
+                f"├ **Formato:** `{fmt.upper()}` · **Nivel:** `{lvl}`\n"
+                f"└ **Tamaño origen:** `{human_size(orig_bytes)}`",
+            )
+            try:
+                packed_path = await create_workspace_archive(
+                    config.workspace_dir,
+                    sel_rels,
+                    out_rel_dir,
+                    arch_name,
+                    config.bin_dir,
+                    fmt=fmt,
+                    level=lvl,
+                    password=pwd_val,
+                )
+            except Exception as exc:
+                await safe_edit_text(
+                    query.message,
+                    f"❌ **No se pudo crear el paquete:**\n`{safe_code(exc, 240)}`\n\n"
+                    "Tus archivos originales siguen intactos en `/ls`.",
+                    reply_markup=build_ls_pack_config_keyboard(fmt, lvl, bool(pwd_val)),
+                )
+                return
+
+            exp_at = register_workspace_ttl(config.workspace_dir, config.data_dir, packed_path)
+            pack_rel = packed_path.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
+            pack_sz = packed_path.stat().st_size
+            pack_tok = secrets.token_hex(4)
+            if len(pending_ls_pack_results) > 80:
+                for old_k in list(pending_ls_pack_results.keys())[:20]:
+                    pending_ls_pack_results.pop(old_k, None)
+            pending_ls_pack_results[pack_tok] = {
+                "owner_id": uid,
+                "pack_rel": pack_rel,
+                "pack_name": packed_path.name,
+                "pack_size": pack_sz,
+                "orig_rels": sel_rels,
+                "orig_bytes": orig_bytes,
+                "expires_at": exp_at,
+                "resolved": False,
+            }
+            ctx_sel["select_mode"] = False
+            ctx_sel["selected"] = set()
+            ctx_sel["password"] = ""
+            ctx_sel["name"] = ""
+            ratio_txt = f"{(pack_sz / orig_bytes * 100.0):.1f}%" if orig_bytes > 0 else "N/D"
+            await safe_edit_text(
+                query.message,
+                f"✅ **Paquete creado en `/ls`**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{safe_code(packed_path.name, 72)}`\n"
+                f"├ **Tamaño final:** `{human_size(pack_sz)}` (`{ratio_txt}` del original)\n"
+                f"├ **Empaquetados:** `{len(sel_rels)}` ítem(s) (`{human_size(orig_bytes)}`)\n"
+                f"└ **¿Qué hacemos con los archivos originales?**",
+                reply_markup=build_ls_pack_done_keyboard(
+                    pack_tok,
+                    len(sel_rels),
+                    orig_bytes,
+                    show_originals_actions=True,
+                ),
+            )
+            await query.answer("Paquete creado.")
+            return
+
+        if act in {"pkkeep", "pkdel", "pksend", "pklink"}:
+            res_ctx = pending_ls_pack_results.get(arg)
+            if not res_ctx:
+                await query.answer("Este paquete ya expiró del panel. Abre /ls.", show_alert=True)
+                return
+            if uid != config.owner_id and uid != int(res_ctx.get("owner_id") or 0):
+                await query.answer("Solo quien creó este paquete o el dueño puede gestionarlo.", show_alert=True)
+                return
+            pack_rel = str(res_ctx.get("pack_rel") or "")
+            pack_target = resolve_workspace_path(config.workspace_dir, pack_rel)
+            if act == "pkkeep":
+                res_ctx["resolved"] = True
+                await safe_edit_text(
+                    query.message,
+                    f"✅ **Paquete listo y originales conservados**\n"
+                    f"`{DIVIDER}`\n"
+                    f"└ **Archivo:** `{safe_code(res_ctx['pack_name'], 72)}` (`{human_size(res_ctx['pack_size'])}`)",
+                    reply_markup=build_ls_pack_done_keyboard(
+                        arg,
+                        0,
+                        0,
+                        show_originals_actions=False,
+                    ),
+                )
+                await query.answer("Originales conservados.")
+                return
+            if act == "pkdel":
+                if res_ctx.get("resolved"):
+                    await query.answer("Ya se aplicó una acción sobre los originales.")
+                    return
+                deleted_cnt = 0
+                for o_rel in list(res_ctx.get("orig_rels") or []):
+                    if o_rel == pack_rel:
+                        continue
+                    try:
+                        o_tgt = resolve_workspace_path(config.workspace_dir, o_rel)
+                        if o_tgt.resolve() == pack_target.resolve():
+                            continue
+                        if o_tgt.is_dir():
+                            shutil.rmtree(o_tgt, ignore_errors=True)
+                            deleted_cnt += 1
+                        elif o_tgt.exists():
+                            o_tgt.unlink(missing_ok=True)
+                            deleted_cnt += 1
+                        remove_workspace_ttl(config.data_dir, o_rel)
+                        if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                            direct_store.revoke_workspace_path(o_rel)
+                    except Exception as del_exc:
+                        logger.warning("No se pudo eliminar original %s tras empaquetar: %s", o_rel, del_exc)
+                res_ctx["resolved"] = True
+                await safe_edit_text(
+                    query.message,
+                    f"🗑️ **Originales eliminados (`{deleted_cnt}`) y espacio liberado (`{human_size(res_ctx['orig_bytes'])}`)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"└ **Paquete conservado:** `{safe_code(res_ctx['pack_name'], 72)}` (`{human_size(res_ctx['pack_size'])}`)",
+                    reply_markup=build_ls_pack_done_keyboard(
+                        arg,
+                        0,
+                        0,
+                        show_originals_actions=False,
+                    ),
+                )
+                await query.answer(f"Eliminados {deleted_cnt} originales.")
+                return
+            if act == "pksend":
+                if not pack_target.is_file():
+                    await query.answer("El paquete ya no existe en /ls.", show_alert=True)
+                    return
+                opts = await _load_user_opts(uid)
+                job_id = secrets.token_hex(4)
+                st_msg = await safe_reply_text(query.message, f"⏳ Encolando `{safe_code(pack_target.name, 40)}`...")
+                await queue_mgr.enqueue(
+                    CompressionJob(
+                        job_id=job_id,
+                        user_id=uid,
+                        user_label=query.from_user.first_name or str(uid),
+                        chat_id=query.message.chat.id,
+                        status_message=st_msg,
+                        filename=pack_target.name,
+                        options=opts,
+                        local_input_path=pack_target,
+                        expected_size=pack_target.stat().st_size,
+                        action_kind="leech",
+                    )
+                )
+                await query.answer("Paquete añadido a la cola.")
+                return
+            if act == "pklink":
+                if not pack_target.is_file():
+                    await query.answer("El paquete ya no existe en /ls.", show_alert=True)
+                    return
+                if direct_store is None or not hasattr(direct_store, "register_workspace_file"):
+                    await query.answer("Servidor HTTP directo no disponible.", show_alert=True)
+                    return
+                if not direct_store.get_effective_base_url():
+                    await direct_store.auto_detect_public_url()
+                tok, stream_url, dl_url, eff_exp = direct_store.register_workspace_file(
+                    pack_rel,
+                    owner_id=uid,
+                    expires_at=res_ctx.get("expires_at"),
+                )
+                rem_h = max(1.0, (eff_exp - time.time()) / 3600.0) if eff_exp else DEFAULT_WORKSPACE_TTL_HOURS
+                st = direct_store.status_summary()
+                card_txt = format_workspace_saved_card(
+                    filename=pack_target.name,
+                    size_bytes=pack_target.stat().st_size,
+                    stream_url=stream_url,
+                    download_url=dl_url,
+                    ttl_hours=rem_h,
+                    port=int(st.get("port") or 8080),
+                    is_video=False,
+                    title_prefix="🔗 **Enlace HTTP Directo (`/ls`)**",
+                )
+                kb = build_workspace_saved_keyboard(tok, stream_url, dl_url, is_video=False, include_ls_btn=True)
+                await safe_reply_text(query.message, card_txt, reply_markup=kb, disable_web_page_preview=True)
+                await query.answer("Enlace HTTP generado.")
+                return
+
         if act == "open":
             await _show_ls(query.message, uid, rel_path=arg, edit=True)
             await query.answer()
@@ -5448,6 +5962,27 @@ def register_user_handlers(
 
         entry = entries[idx]
         target = resolve_workspace_path(config.workspace_dir, entry.rel_path)
+
+        if act == "sel":
+            ctx_sel = _get_ls_sel_ctx(uid, rel_path)
+            ctx_sel["select_mode"] = True
+            sel_s: set[str] = ctx_sel["selected"]
+            if entry.rel_path in sel_s:
+                sel_s.discard(entry.rel_path)
+            else:
+                sel_s.add(entry.rel_path)
+            await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
+            await query.answer()
+            return
+
+        if act == "packdir":
+            ctx_sel = _get_ls_sel_ctx(uid, rel_path)
+            ctx_sel["select_mode"] = True
+            ctx_sel["selected"] = {entry.rel_path}
+            ctx_sel["name"] = sanitize_archive_stem(entry.name)
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer()
+            return
 
         if act == "link":
             if not target.is_file():

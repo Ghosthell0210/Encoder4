@@ -154,6 +154,42 @@ class ProcessedHistoryRecord:
 
 
 @dataclass(slots=True)
+class FutbolFavoriteRecord:
+    id: int
+    user_id: int
+    chat_id: int
+    keyword: str
+    keyword_norm: str
+    lead_minutes: int
+    action: str  # "alert" | "dvr" | "live" | "livedvr"
+    target_height: int | None
+    enabled: bool
+    last_event_key: str
+    created_at: int
+
+
+@dataclass(slots=True)
+class FutbolScheduleRecord:
+    schedule_id: str
+    user_id: int
+    chat_id: int
+    event_key: str
+    match_title: str
+    sport: str
+    time_str: str
+    start_ts: int
+    lead_minutes: int
+    action: str  # "alert" | "dvr" | "live" | "livedvr"
+    target_height: int | None
+    channel_hint: str
+    status: str  # "pending" | "reminded" | "running" | "done" | "failed" | "skipped_conflict" | "cancelled"
+    last_error: str
+    source: str  # "manual" | "favorite"
+    created_at: int
+    updated_at: int
+
+
+@dataclass(slots=True)
 class AgentIncidentRecord:
     incident_id: str
     fingerprint: str
@@ -338,6 +374,49 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_agent_diagnostics_created
                 ON agent_diagnostics(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS futbol_favorites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                keyword TEXT NOT NULL,
+                keyword_norm TEXT NOT NULL,
+                lead_minutes INTEGER NOT NULL DEFAULT 10,
+                action TEXT NOT NULL DEFAULT 'alert',
+                target_height INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_event_key TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_fav_user_kw
+                ON futbol_favorites(user_id, keyword_norm);
+
+            CREATE TABLE IF NOT EXISTS futbol_schedules (
+                schedule_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                event_key TEXT NOT NULL,
+                match_title TEXT NOT NULL,
+                sport TEXT NOT NULL DEFAULT '',
+                time_str TEXT NOT NULL DEFAULT '',
+                start_ts INTEGER NOT NULL,
+                lead_minutes INTEGER NOT NULL DEFAULT 10,
+                action TEXT NOT NULL DEFAULT 'alert',
+                target_height INTEGER,
+                channel_hint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_sched_user_ev
+                ON futbol_schedules(user_id, event_key);
+
+            CREATE INDEX IF NOT EXISTS idx_futbol_sched_due
+                ON futbol_schedules(status, start_ts);
             """
         )
 
@@ -1428,4 +1507,318 @@ class Database:
             )
             for r in rows
         ]
+
+    # --- /futbol favorites & scheduler ---
+
+    @staticmethod
+    def _row_to_futbol_fav(r: aiosqlite.Row) -> FutbolFavoriteRecord:
+        return FutbolFavoriteRecord(
+            id=int(r["id"]),
+            user_id=int(r["user_id"]),
+            chat_id=int(r["chat_id"]),
+            keyword=str(r["keyword"] or ""),
+            keyword_norm=str(r["keyword_norm"] or ""),
+            lead_minutes=max(1, int(r["lead_minutes"] or 10)),
+            action=str(r["action"] or "alert"),
+            target_height=int(r["target_height"]) if r["target_height"] is not None else None,
+            enabled=bool(r["enabled"]),
+            last_event_key=str(r["last_event_key"] or ""),
+            created_at=int(r["created_at"] or 0),
+        )
+
+    @staticmethod
+    def _row_to_futbol_sched(r: aiosqlite.Row) -> FutbolScheduleRecord:
+        return FutbolScheduleRecord(
+            schedule_id=str(r["schedule_id"]),
+            user_id=int(r["user_id"]),
+            chat_id=int(r["chat_id"]),
+            event_key=str(r["event_key"] or ""),
+            match_title=str(r["match_title"] or ""),
+            sport=str(r["sport"] or ""),
+            time_str=str(r["time_str"] or ""),
+            start_ts=int(r["start_ts"] or 0),
+            lead_minutes=max(1, int(r["lead_minutes"] or 10)),
+            action=str(r["action"] or "alert"),
+            target_height=int(r["target_height"]) if r["target_height"] is not None else None,
+            channel_hint=str(r["channel_hint"] or ""),
+            status=str(r["status"] or "pending"),
+            last_error=str(r["last_error"] or ""),
+            source=str(r["source"] or "manual"),
+            created_at=int(r["created_at"] or 0),
+            updated_at=int(r["updated_at"] or 0),
+        )
+
+    async def add_futbol_favorite(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        keyword: str,
+        keyword_norm: str,
+        lead_minutes: int = 10,
+        action: str = "alert",
+        target_height: int | None = None,
+    ) -> FutbolFavoriteRecord:
+        clean_kw = (keyword or "").strip()[:60]
+        clean_norm = (keyword_norm or "").strip()[:60]
+        if not clean_kw or not clean_norm:
+            raise ValueError("Palabra clave vacía.")
+        safe_action = action if action in {"alert", "dvr", "live", "livedvr"} else "alert"
+        safe_lead = max(1, min(120, int(lead_minutes or 10)))
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO futbol_favorites (
+                user_id, chat_id, keyword, keyword_norm, lead_minutes,
+                action, target_height, enabled, last_event_key, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, '', ?)
+            ON CONFLICT(user_id, keyword_norm) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                keyword = excluded.keyword,
+                lead_minutes = excluded.lead_minutes,
+                action = excluded.action,
+                target_height = excluded.target_height,
+                enabled = 1;
+            """,
+            (int(user_id), int(chat_id), clean_kw, clean_norm, safe_lead, safe_action, target_height, now),
+        )
+        await self.conn.commit()
+        async with self.conn.execute(
+            "SELECT * FROM futbol_favorites WHERE user_id = ? AND keyword_norm = ?;",
+            (int(user_id), clean_norm),
+        ) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        return self._row_to_futbol_fav(row)
+
+    async def list_futbol_favorites(
+        self,
+        *,
+        user_id: int | None = None,
+        enabled_only: bool = False,
+    ) -> list[FutbolFavoriteRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(int(user_id))
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.conn.execute(
+            f"SELECT * FROM futbol_favorites {where} ORDER BY created_at DESC;",
+            tuple(params),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_futbol_fav(r) for r in rows]
+
+    async def get_futbol_favorite(self, fav_id: int) -> FutbolFavoriteRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM futbol_favorites WHERE id = ?;",
+            (int(fav_id),),
+        ) as cursor:
+            r = await cursor.fetchone()
+        return self._row_to_futbol_fav(r) if r else None
+
+    async def update_futbol_favorite(
+        self,
+        fav_id: int,
+        *,
+        user_id: int | None = None,
+        enabled: bool | None = None,
+        lead_minutes: int | None = None,
+        action: str | None = None,
+        target_height: int | None = None,
+        update_target_height: bool = False,
+        last_event_key: str | None = None,
+    ) -> bool:
+        sets: list[str] = []
+        params: list[Any] = []
+        if enabled is not None:
+            sets.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if lead_minutes is not None:
+            sets.append("lead_minutes = ?")
+            params.append(max(1, min(120, int(lead_minutes))))
+        if action is not None and action in {"alert", "dvr", "live", "livedvr"}:
+            sets.append("action = ?")
+            params.append(action)
+        if update_target_height:
+            sets.append("target_height = ?")
+            params.append(target_height)
+        if last_event_key is not None:
+            sets.append("last_event_key = ?")
+            params.append(str(last_event_key)[:160])
+        if not sets:
+            return False
+        where = "WHERE id = ?"
+        params.append(int(fav_id))
+        if user_id is not None:
+            where += " AND user_id = ?"
+            params.append(int(user_id))
+        cur = await self.conn.execute(f"UPDATE futbol_favorites SET {', '.join(sets)} {where};", tuple(params))
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def delete_futbol_favorite(self, fav_id: int, *, user_id: int | None = None) -> bool:
+        if user_id is not None:
+            cur = await self.conn.execute(
+                "DELETE FROM futbol_favorites WHERE id = ? AND user_id = ?;",
+                (int(fav_id), int(user_id)),
+            )
+        else:
+            cur = await self.conn.execute("DELETE FROM futbol_favorites WHERE id = ?;", (int(fav_id),))
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def upsert_futbol_schedule(
+        self,
+        *,
+        schedule_id: str,
+        user_id: int,
+        chat_id: int,
+        event_key: str,
+        match_title: str,
+        sport: str,
+        time_str: str,
+        start_ts: int,
+        lead_minutes: int = 10,
+        action: str = "alert",
+        target_height: int | None = None,
+        channel_hint: str = "",
+        source: str = "manual",
+    ) -> FutbolScheduleRecord:
+        safe_action = action if action in {"alert", "dvr", "live", "livedvr"} else "alert"
+        safe_lead = max(1, min(120, int(lead_minutes or 10)))
+        safe_source = "favorite" if source == "favorite" else "manual"
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO futbol_schedules (
+                schedule_id, user_id, chat_id, event_key, match_title, sport, time_str,
+                start_ts, lead_minutes, action, target_height, channel_hint,
+                status, last_error, source, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)
+            ON CONFLICT(user_id, event_key) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                match_title = excluded.match_title,
+                sport = excluded.sport,
+                time_str = excluded.time_str,
+                start_ts = excluded.start_ts,
+                lead_minutes = excluded.lead_minutes,
+                action = excluded.action,
+                target_height = excluded.target_height,
+                channel_hint = excluded.channel_hint,
+                status = CASE
+                    WHEN excluded.source = 'manual' THEN 'pending'
+                    ELSE futbol_schedules.status
+                END,
+                last_error = CASE
+                    WHEN excluded.source = 'manual' THEN ''
+                    ELSE futbol_schedules.last_error
+                END,
+                source = excluded.source,
+                updated_at = excluded.updated_at;
+            """,
+            (
+                str(schedule_id)[:32],
+                int(user_id),
+                int(chat_id),
+                str(event_key)[:160],
+                str(match_title)[:140],
+                str(sport)[:48],
+                str(time_str)[:24],
+                int(start_ts),
+                safe_lead,
+                safe_action,
+                target_height,
+                str(channel_hint)[:64],
+                safe_source,
+                now,
+                now,
+            ),
+        )
+        await self.conn.commit()
+        async with self.conn.execute(
+            "SELECT * FROM futbol_schedules WHERE user_id = ? AND event_key = ?;",
+            (int(user_id), str(event_key)[:160]),
+        ) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        return self._row_to_futbol_sched(row)
+
+    async def get_futbol_schedule(self, schedule_id: str) -> FutbolScheduleRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM futbol_schedules WHERE schedule_id = ?;",
+            (str(schedule_id)[:32],),
+        ) as cursor:
+            r = await cursor.fetchone()
+        return self._row_to_futbol_sched(r) if r else None
+
+    async def list_futbol_schedules(
+        self,
+        *,
+        user_id: int | None = None,
+        statuses: tuple[str, ...] | None = None,
+        limit: int = 30,
+    ) -> list[FutbolScheduleRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(int(user_id))
+        if statuses:
+            marks = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({marks})")
+            params.extend(statuses)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cap = max(1, min(200, int(limit)))
+        params.append(cap)
+        async with self.conn.execute(
+            f"SELECT * FROM futbol_schedules {where} ORDER BY start_ts ASC LIMIT ?;",
+            tuple(params),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_futbol_sched(r) for r in rows]
+
+    async def update_futbol_schedule_status(
+        self,
+        schedule_id: str,
+        status: str,
+        *,
+        last_error: str = "",
+        action: str | None = None,
+        start_ts: int | None = None,
+    ) -> bool:
+        sets = ["status = ?", "last_error = ?", "updated_at = ?"]
+        params: list[Any] = [str(status)[:24], str(last_error)[:220], int(time.time())]
+        if action is not None and action in {"alert", "dvr", "live", "livedvr"}:
+            sets.append("action = ?")
+            params.append(action)
+        if start_ts is not None:
+            sets.append("start_ts = ?")
+            params.append(int(start_ts))
+        params.append(str(schedule_id)[:32])
+        cur = await self.conn.execute(
+            f"UPDATE futbol_schedules SET {', '.join(sets)} WHERE schedule_id = ?;",
+            tuple(params),
+        )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def delete_futbol_schedule(self, schedule_id: str, *, user_id: int | None = None) -> bool:
+        if user_id is not None:
+            cur = await self.conn.execute(
+                "DELETE FROM futbol_schedules WHERE schedule_id = ? AND user_id = ?;",
+                (str(schedule_id)[:32], int(user_id)),
+            )
+        else:
+            cur = await self.conn.execute(
+                "DELETE FROM futbol_schedules WHERE schedule_id = ?;",
+                (str(schedule_id)[:32],),
+            )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+
 

@@ -1079,6 +1079,521 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
         pipe_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(pipe_warnings, [])
 
+    def test_hls_master_playlist_parsing_and_hybrid_quality_options(self) -> None:
+        master_m3u8 = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4800000,RESOLUTION=1920x1080,FRAME-RATE=60.000,CODECS="avc1.64002a,mp4a.40.2"
+streams/1080p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,FRAME-RATE=30.000,CODECS="avc1.4d401f,mp4a.40.2"
+streams/720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+audio/only.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480,FRAME-RATE=30.000
+http://127.0.0.1:8080/ssrf.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480,FRAME-RATE=30.000
+https://cdn.example.net/live/480p.m3u8
+"""
+        variants = futbollibre.parse_hls_master_playlist(
+            master_m3u8, "https://cdn.example.net/live/master.m3u8"
+        )
+        self.assertEqual(len(variants), 3)
+        self.assertEqual([v.height for v in variants], [1080, 720, 480])
+        self.assertEqual(variants[0].url, "https://cdn.example.net/live/streams/1080p.m3u8")
+        self.assertIn("1080p · 60fps", variants[0].label)
+        self.assertFalse(any("127.0.0.1" in v.url for v in variants))
+        self.assertFalse(any("audio/only" in v.url for v in variants))
+
+        master_probe = futbollibre.SignalProbeInfo(
+            stream_url="https://cdn.example.net/live/master.m3u8",
+            is_master=True,
+            native_width=1920,
+            native_height=1080,
+            native_fps=60.0,
+            variants=variants,
+        )
+        self.assertEqual(master_probe.badge(), "1080p · 60fps")
+        q_master = futbollibre.build_signal_quality_options(master_probe)
+        self.assertEqual(q_master[0].key, "auto")
+        self.assertEqual([q.source for q in q_master[1:]], ["hls_real", "hls_real", "hls_real"])
+
+        fixed_probe = futbollibre.SignalProbeInfo(
+            stream_url="https://cdn.example.net/live/mono.m3u8",
+            is_master=False,
+            native_width=960,
+            native_height=540,
+            native_fps=29.97,
+        )
+        self.assertEqual(fixed_probe.badge(), "540p · 30fps")
+        q_fixed = futbollibre.build_signal_quality_options(fixed_probe)
+        keys = [q.key for q in q_fixed]
+        self.assertEqual(keys[0], "auto")
+        self.assertEqual(keys[1], "orig")
+        self.assertNotIn("h540", keys)
+        lbl_1080 = next(q.label for q in q_fixed if q.key == "h1080")
+        self.assertIn("reescalado", lbl_1080)
+
+    def test_rtmp_profiles_hot_swap_and_auto_failover(self) -> None:
+        self.assertEqual(
+            rtmp_streamer.resolve_rtmp_video_profile(None),
+            ("scale=trunc(iw/2)*2:trunc(ih/2)*2", "2500k", "2500k", "5000k", "128k"),
+        )
+        self.assertEqual(
+            rtmp_streamer.resolve_rtmp_video_profile(1080)[1],
+            "4500k",
+        )
+        self.assertEqual(
+            rtmp_streamer.resolve_rtmp_video_profile(540)[:2],
+            ("scale=-2:540", "1600k"),
+        )
+        self.assertEqual(
+            rtmp_streamer.resolve_rtmp_video_profile(360)[4],
+            "96k",
+        )
+
+        args_540 = rtmp_streamer.build_rtmp_ffmpeg_args(
+            "/usr/bin/ffmpeg",
+            "https://cdn.example.net/live/mono.m3u8",
+            "rtmps://dc4-1.rtmp.t.me/s/",
+            "key12345678",
+            target_height=540,
+        )
+        self.assertIn("scale=-2:540", args_540)
+        self.assertIn("1600k", args_540)
+
+        class _FakeProc:
+            def __init__(self, pid: int, auto_crash: bool = False) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self._done = asyncio.Event()
+                self._auto_crash = auto_crash
+                self.stderr = MagicMock()
+                self.stderr.read = AsyncMock(side_effect=self._read_err)
+                self.terminated = False
+
+            async def _read_err(self) -> bytes:
+                if self._auto_crash:
+                    self.returncode = 1
+                    self._done.set()
+                    return b"connection reset by peer"
+                await self._done.wait()
+                return b""
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+                self._done.set()
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+                self._done.set()
+
+            async def wait(self) -> int:
+                await self._done.wait()
+                return int(self.returncode or 0)
+
+        spawned_cmds: list[tuple[Any, ...]] = []
+        created_procs: list[_FakeProc] = []
+
+        async def _fake_exec(*argv: Any, **kwargs: Any) -> _FakeProc:
+            spawned_cmds.append(argv)
+            idx = len(created_procs)
+            # Proceso 0 (OP1 inicial), Proceso 1 (switch 540p), Proceso 2-3 (retries crash), Proceso 4 (failover OP2 vivo)
+            proc = _FakeProc(pid=5000 + idx, auto_crash=(idx in {1, 2, 3}))
+            created_procs.append(proc)
+            return proc
+
+        async def _fake_failover(failed_ch: str, _err: str) -> dict[str, Any] | None:
+            if failed_ch == "ESPN OP1":
+                return {
+                    "channel_name": "ESPN OP2",
+                    "hls_url": "https://cdn.example.net/op2/mono.m3u8",
+                    "headers": {"Referer": "https://op2.example.net/"},
+                    "target_height": 720,
+                    "quality_label": "720p",
+                }
+            return None
+
+        real_sleep = asyncio.sleep
+
+        async def _fast_sleep(_sec: float = 0.0) -> None:
+            await real_sleep(0)
+
+        async def _run() -> None:
+            mgr = rtmp_streamer.RtmpLiveManager(Path(tempfile.gettempdir()))
+            with patch.object(rtmp_streamer, "ensure_ffmpeg", return_value=("/usr/bin/ffmpeg", "")), \
+                 patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec), \
+                 patch.object(asyncio, "sleep", side_effect=_fast_sleep):
+                st = await mgr.start_stream(
+                    match_title="NHL: Flyers vs Red Wings",
+                    channel_name="ESPN OP1",
+                    hls_url="https://cdn.example.net/op1/mono.m3u8",
+                    rtmp_url="rtmps://dc4-1.rtmp.t.me/s/",
+                    stream_key="key12345678",
+                    startup_verify_sec=0.0,
+                    failover_cb=_fake_failover,
+                )
+                self.assertTrue(st.active)
+                self.assertEqual(st.video_bitrate, "2500k")
+
+                # Hot-swap de calidad en caliente
+                st2 = await mgr.switch_stream(
+                    hls_url="https://cdn.example.net/op1/mono.m3u8",
+                    target_height=540,
+                    quality_label="540p",
+                    startup_verify_sec=0.0,
+                )
+                self.assertTrue(created_procs[0].terminated)
+                self.assertEqual(st2.target_height, 540)
+                self.assertEqual(st2.video_bitrate, "1600k")
+                self.assertIn("scale=-2:540", spawned_cmds[1])
+                self.assertGreaterEqual(st2.switches, 1)
+
+                # Esperar a que el monitor agote retries y ejecute auto-failover a OP2 (incluye startup_verify_sec=3.0)
+                for _ in range(100):
+                    cur = mgr.get_status()
+                    if cur and cur.channel_name == "ESPN OP2":
+                        break
+                    await real_sleep(0.05)
+                cur = mgr.get_status()
+                self.assertIsNotNone(cur)
+                assert cur is not None
+                self.assertEqual(cur.channel_name, "ESPN OP2")
+                self.assertTrue(cur.active)
+                self.assertIn("ESPN OP1 → ESPN OP2", cur.last_switch_note)
+                await mgr.stop()
+
+        asyncio.run(_run())
+
+    def test_record_livestream_forwards_sanitized_headers_and_live_dvr_callbacks(self) -> None:
+        from core import external_transfer
+
+        captured_cmds: list[tuple[Any, ...]] = []
+
+        class _DoneProc:
+            returncode: int | None = 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                return 0
+
+        async def _fake_exec_dvr(*argv: Any, **kwargs: Any) -> _DoneProc:
+            captured_cmds.append(argv)
+            out_idx = argv.index("-o") + 1
+            Path(argv[out_idx]).write_bytes(b"ts-data")
+            return _DoneProc()
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                await external_transfer.record_livestream(
+                    "https://cdn.example.net/live/mono.m3u8",
+                    Path(td),
+                    Path(td),
+                    asyncio.Event(),
+                    max_height=720,
+                    headers={
+                        "Referer": "https://player.example.net/embed.php",
+                        "Origin": "https://player.example.net",
+                        "User-Agent": "Mozilla/5.0\r\nX-Injected: evil",
+                        "X-Disallowed": "ignored",
+                    },
+                    ensure_ytdlp_fn=lambda _b: "/usr/bin/yt-dlp",
+                    split_cmd_fn=lambda s: [s],
+                )
+            cmd = list(captured_cmds[0])
+            self.assertIn("--add-header", cmd)
+            hdr_vals = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-header"]
+            self.assertIn("Referer:https://player.example.net/embed.php", hdr_vals)
+            self.assertIn("Origin:https://player.example.net", hdr_vals)
+            self.assertFalse(any("X-Disallowed" in h for h in hdr_vals))
+            self.assertFalse(any("\r" in h or "\n" in h for h in hdr_vals))
+
+        with patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec_dvr):
+            asyncio.run(_run())
+
+    def test_futbol_quality_selector_hot_swap_and_livedvr_callbacks(self) -> None:
+        registered_msgs: list[Any] = []
+        registered_cbs: list[Any] = []
+
+        class _FakeApp:
+            def on_message(self, flt):
+                def _dec(fn):
+                    registered_msgs.append(fn)
+                    return fn
+                return _dec
+
+            def on_callback_query(self, flt):
+                def _dec(fn):
+                    registered_cbs.append(fn)
+                    return fn
+                return _dec
+
+        class _FakeDB:
+            def __init__(self) -> None:
+                self.settings: dict[str, str] = {}
+
+            async def is_authorized(self, uid: int, owner_id: int) -> bool:
+                return uid == owner_id
+
+            async def get_setting(self, key: str, default: str = "") -> str:
+                return self.settings.get(key, default)
+
+            async def set_setting(self, key: str, value: str) -> None:
+                self.settings[key] = str(value)
+
+            async def get_effective_output_channel(self, uid: int, cfg: Any) -> tuple[int, str]:
+                return -100777888999, "Mi Canal Fútbol"
+
+            async def get_user(self, uid: int) -> Any:
+                return MagicMock(watermark_text="", watermark_pos="br", send_as_document=False)
+
+            async def get_default_options(self, uid: int) -> dict[str, Any]:
+                return {}
+
+        invoked_calls: list[str] = []
+
+        class _FakeRawNS:
+            class functions:
+                class phone:
+                    class CreateGroupCall:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                    class GetGroupCallStreamRtmpUrl:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                    class DiscardGroupCall:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+                class channels:
+                    class GetFullChannel:
+                        def __init__(self, **kw: Any) -> None:
+                            self.kw = kw
+
+        class _FakeUserClient:
+            async def resolve_peer(self, cid: int) -> str:
+                return f"peer:{cid}"
+
+            async def invoke(self, fn_obj: Any) -> Any:
+                cls_name = type(fn_obj).__name__
+                invoked_calls.append(cls_name)
+                if cls_name == "GetGroupCallStreamRtmpUrl":
+                    return MagicMock(url="rtmps://dc4-1.rtmp.t.me/s/", key="auto_key_654321")
+                if cls_name == "GetFullChannel":
+                    return MagicMock(full_chat=MagicMock(call="active_call_obj"))
+                return True
+
+        enqueued_jobs: list[Any] = []
+        stopped_dvr_ids: list[str] = []
+
+        class _FakeQueueMgr:
+            async def enqueue(self, job: Any) -> int:
+                enqueued_jobs.append(job)
+                return len(enqueued_jobs)
+
+            def stop_dvr_job(self, job_id: str) -> bool:
+                stopped_dvr_ids.append(job_id)
+                return True
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self._done = asyncio.Event()
+                self.stderr = MagicMock()
+                self.stderr.read = AsyncMock(side_effect=self._read_err)
+
+            async def _read_err(self) -> bytes:
+                await self._done.wait()
+                return b""
+
+            def terminate(self) -> None:
+                self.returncode = 0
+                self._done.set()
+
+            def kill(self) -> None:
+                self.returncode = -9
+                self._done.set()
+
+            async def wait(self) -> int:
+                await self._done.wait()
+                return int(self.returncode or 0)
+
+        fake_user_session = MagicMock(is_connected=True, client=_FakeUserClient())
+        fake_app = _FakeApp()
+        fake_db = _FakeDB()
+        fake_qm = _FakeQueueMgr()
+        fake_cfg = MagicMock(owner_id=42, bin_dir=Path(tempfile.gettempdir()))
+        rtmp_mgr = rtmp_streamer.RtmpLiveManager(fake_cfg.bin_dir)
+
+        futbol_handlers.register_futbol_handlers(
+            fake_app, fake_cfg, fake_db, fake_qm, rtmp_mgr, user_session=fake_user_session
+        )
+        cmd_fn = registered_msgs[0]
+        cb_fn = registered_cbs[0]
+
+        edited_texts: list[str] = []
+        edited_markups: list[Any] = []
+
+        class _FakeMsg:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.from_user = MagicMock(id=42, username="owner")
+                self.chat = MagicMock(id=42)
+
+            async def reply_text(self, txt: str, **kwargs: Any) -> "_FakeMsg":
+                edited_texts.append(txt)
+                edited_markups.append(kwargs.get("reply_markup"))
+                return self
+
+            async def edit_text(self, txt: str, **kwargs: Any) -> "_FakeMsg":
+                edited_texts.append(txt)
+                edited_markups.append(kwargs.get("reply_markup"))
+                return self
+
+        def _make_cq(data: str, msg: _FakeMsg) -> MagicMock:
+            cq = MagicMock()
+            cq.data = data
+            cq.from_user = MagicMock(id=42, username="owner")
+            cq.message = msg
+            cq.answer = AsyncMock()
+            return cq
+
+        match_obj = futbollibre.FutbolMatch(
+            match_id="m1",
+            sport="NHL",
+            title="Flyers vs Red Wings",
+            time_str="19:00",
+            channels=[
+                futbollibre.FutbolChannelOption(name="Disney+ OP1", target_url="https://tvf90.com/1.php?stream=nhl"),
+                futbollibre.FutbolChannelOption(name="Disney+ OP2", target_url="https://tvf90.com/2.php?stream=nhl"),
+            ],
+            is_live=True,
+        )
+
+        async def _fake_resolve(ch: futbollibre.FutbolChannelOption, **kwargs: Any) -> futbollibre.FutbolLiveStream:
+            tag = "op1" if "OP1" in ch.name else "op2"
+            return futbollibre.FutbolLiveStream(
+                channel_name=ch.name,
+                match_title=match_obj.title,
+                page_url="https://futbollibretvhd.org",
+                embed_url=f"https://tvf90.com/{tag}.php",
+                stream_url=f"https://cdn.example.net/{tag}/mono.m3u8",
+                headers={"Referer": f"https://tvf90.com/{tag}.php"},
+            )
+
+        async def _fake_probe(st_obj: futbollibre.FutbolLiveStream, **kwargs: Any) -> futbollibre.SignalProbeInfo:
+            if "op1" in st_obj.stream_url:
+                return futbollibre.SignalProbeInfo(
+                    stream_url=st_obj.stream_url,
+                    is_master=False,
+                    native_width=1280,
+                    native_height=720,
+                    native_fps=60.0,
+                )
+            return futbollibre.SignalProbeInfo(
+                stream_url=st_obj.stream_url,
+                is_master=False,
+                native_width=960,
+                native_height=540,
+                native_fps=30.0,
+            )
+
+        proc_counter = {"n": 8000}
+
+        async def _fake_exec(*argv: Any, **kwargs: Any) -> _FakeProc:
+            proc_counter["n"] += 1
+            return _FakeProc(proc_counter["n"])
+
+        async def _run() -> None:
+            msg = _FakeMsg("/futbol")
+            with patch.object(
+                futbol_handlers,
+                "fetch_futbol_agenda",
+                AsyncMock(return_value=("https://futbollibrehoy.org", [match_obj], [])),
+            ):
+                await cmd_fn(fake_app, msg)
+            agenda_id = next(iter(futbol_handlers.pending_futbol_agendas.keys()))
+
+            fake_hydro = sys.modules["hydrogram"]
+            orig_raw = getattr(fake_hydro, "raw", None)
+            fake_hydro.raw = _FakeRawNS
+            try:
+                with patch.object(futbol_handlers, "resolve_futbol_stream", side_effect=_fake_resolve), \
+                     patch.object(futbol_handlers, "probe_futbol_stream_signal", side_effect=_fake_probe), \
+                     patch.object(rtmp_streamer, "ensure_ffmpeg", return_value=("/usr/bin/ffmpeg", "")), \
+                     patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+                    await cb_fn(fake_app, _make_cq(f"fut:probe:{agenda_id}:0", msg))
+                    ctx = futbol_handlers.pending_futbol_agendas[agenda_id]
+                    self.assertEqual(ctx["probes"]["0:0"].badge(), "720p · 60fps")
+                    self.assertEqual(ctx["probes"]["0:1"].badge(), "540p · 30fps")
+
+                    await cb_fn(fake_app, _make_cq(f"fut:qsel:{agenda_id}:0:0", msg))
+                    await cb_fn(fake_app, _make_cq(f"fut:qset:{agenda_id}:0:0:h540", msg))
+                    self.assertEqual(ctx["qual_choice"]["0:0"].height, 540)
+
+                    await cb_fn(fake_app, _make_cq(f"fut:livedvr:{agenda_id}:0:0", msg))
+                    st = rtmp_mgr.get_status()
+                    self.assertIsNotNone(st)
+                    assert st is not None
+                    self.assertTrue(st.active)
+                    self.assertEqual(st.target_height, 540)
+                    self.assertEqual(st.video_bitrate, "1600k")
+                    self.assertEqual(len(enqueued_jobs), 1)
+                    self.assertEqual(enqueued_jobs[0].download_max_height, 540)
+                    self.assertEqual(
+                        enqueued_jobs[0].download_headers.get("Referer"),
+                        "https://tvf90.com/op1.php",
+                    )
+
+                    # Resetear discards después del cierre previo al arranque inicial
+                    invoked_calls.clear()
+
+                    # Cambiar calidad en caliente de 540p de vuelta a "auto" (debe resetear target_height=None y bitrate=2500k)
+                    await cb_fn(fake_app, _make_cq(f"fut:lqsel:{agenda_id}", msg))
+                    await cb_fn(fake_app, _make_cq(f"fut:lqset:{agenda_id}:auto", msg))
+                    st_auto = rtmp_mgr.get_status()
+                    assert st_auto is not None
+                    self.assertTrue(st_auto.active)
+                    self.assertIsNone(st_auto.target_height)
+                    self.assertEqual(st_auto.video_bitrate, "2500k")
+                    self.assertNotIn("DiscardGroupCall", invoked_calls)
+
+                    # Cambiar servidor en caliente a OP2 sin cerrar la llamada de Telegram
+                    await cb_fn(fake_app, _make_cq(f"fut:lsrv:{agenda_id}", msg))
+                    await cb_fn(fake_app, _make_cq(f"fut:lsrvgo:{agenda_id}:1", msg))
+                    st_op2 = rtmp_mgr.get_status()
+                    assert st_op2 is not None
+                    self.assertTrue(st_op2.active)
+                    self.assertEqual(st_op2.channel_name, "Disney+ OP2")
+                    self.assertNotIn("DiscardGroupCall", invoked_calls)
+
+                    # Detener DVR paralelo sin detener live
+                    dvr_job_id = enqueued_jobs[0].job_id
+                    await cb_fn(fake_app, _make_cq(f"fut:ldvrstop:{agenda_id}", msg))
+                    self.assertEqual(stopped_dvr_ids, [dvr_job_id])
+                    self.assertTrue(rtmp_mgr.is_active())
+
+                    # Ahora sí detener el live y verificar DiscardGroupCall
+                    await cb_fn(fake_app, _make_cq(f"fut:stop:{agenda_id}", msg))
+                    self.assertIn("DiscardGroupCall", invoked_calls)
+            finally:
+                if futbol_handlers._ACTIVE_LIVE_WATCHER is not None:
+                    futbol_handlers._ACTIVE_LIVE_WATCHER.cancel()
+                    try:
+                        await futbol_handlers._ACTIVE_LIVE_WATCHER
+                    except asyncio.CancelledError:
+                        pass
+                if orig_raw is None:
+                    delattr(fake_hydro, "raw")
+                else:
+                    fake_hydro.raw = orig_raw
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

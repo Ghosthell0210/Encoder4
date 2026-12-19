@@ -99,6 +99,7 @@ from core.gamezfull import close_shared_gamezfull_sessions
 from core.host_extractors import close_shared_host_sessions
 from core.mega_mkv import close_shared_megamkv_sessions
 from core.olympus_manga import close_shared_olympus_sessions
+from core.futbol_scheduler import FutbolScheduler
 from core.rtmp_streamer import RtmpLiveManager
 from core.submanhwa import close_shared_submanhwa_sessions
 from core.job_log_capture import install_job_log_handler
@@ -431,10 +432,24 @@ async def main() -> None:
         direct_store=direct_store,
     )
     rtmp_manager = RtmpLiveManager(config.bin_dir)
+    futbol_scheduler = FutbolScheduler(
+        client=app,
+        config=config,
+        db=db,
+        rtmp_manager=rtmp_manager,
+    )
     register_pcgames_handlers(app, config, db, queue_mgr)
     register_books_handlers(app, config, db, queue_mgr)
     register_manga_handlers(app, config, db, queue_mgr)
-    register_futbol_handlers(app, config, db, queue_mgr, rtmp_manager, user_session=user_session)
+    register_futbol_handlers(
+        app,
+        config,
+        db,
+        queue_mgr,
+        rtmp_manager,
+        user_session=user_session,
+        futbol_scheduler=futbol_scheduler,
+    )
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
@@ -456,6 +471,7 @@ async def main() -> None:
     await queue_mgr.start()
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
+    await futbol_scheduler.start()
     await self_healer.start()
     startup_audit_task = asyncio.create_task(self_healer.handle_startup_notices(module_auditor))
     heavy_bootstrap_task = asyncio.create_task(_bootstrap_heavy_packages(config))
@@ -496,6 +512,7 @@ async def main() -> None:
         console_task.cancel()
         await self_healer.stop()
         await live_monitor.stop()
+        await futbol_scheduler.stop()
         await rtmp_manager.stop()
         await queue_mgr.stop()
         await user_session.stop()

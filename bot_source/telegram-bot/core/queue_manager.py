@@ -1998,6 +1998,7 @@ class QueueManager:
                         max_height=job.download_max_height,
                         stop_event=job.stop_dvr_event,
                         on_progress=_dvr_prog,
+                        headers=job.download_headers,
                     )
                 elif is_magnet_link(job.source_url) or job.source_url.lower().endswith(".torrent"):
                     raise RuntimeError(TORRENT_DISABLED_MSG)

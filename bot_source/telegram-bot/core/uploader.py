@@ -5791,6 +5791,8 @@ async def record_livestream(
     max_height: int | None = None,
     stop_event: asyncio.Event | None = None,
     on_progress: DownloadProgressCb | None = None,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> Path:
     """Wrapper delgado hacia core.external_transfer.record_livestream."""
     return await _record_livestream_impl(
@@ -5801,6 +5803,7 @@ async def record_livestream(
         max_height=max_height,
         stop_event=stop_event,
         on_progress=on_progress,
+        headers=headers,
         ensure_ytdlp_fn=ensure_ytdlp,
         split_cmd_fn=_split_ytdlp_cmd,
     )

@@ -33,6 +33,7 @@ async def record_livestream(
     stop_event: asyncio.Event | None = None,
     on_progress: DownloadProgressCb | None = None,
     *,
+    headers: dict[str, str] | None = None,
     ensure_ytdlp_fn: Callable[[Path], Any] | None = None,
     split_cmd_fn: Callable[[str], list[str]] | None = None,
 ) -> Path:
@@ -55,9 +56,13 @@ async def record_livestream(
         "-f", fmt_arg,
         "--hls-use-mpegts",
         "--no-part",
-        "-o", str(out_path),
-        url,
     ]
+    for hk, hv in (headers or {}).items():
+        clean_k = str(hk or "").replace("\r", "").replace("\n", "").replace("\x00", "").replace(":", "").strip()
+        clean_v = str(hv or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+        if clean_k and clean_v and clean_k.lower() in {"user-agent", "referer", "origin", "cookie"}:
+            cmd.extend(["--add-header", f"{clean_k}:{clean_v}"])
+    cmd.extend(["-o", str(out_path), url])
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
     )

@@ -111,6 +111,54 @@ class FutbolLiveStream:
     drm_reason: str = ""
 
 
+@dataclass(slots=True)
+class HLSQualityOption:
+    """Variante HLS real (playlist maestra) o perfil de salida para señales fijas."""
+
+    key: str
+    label: str
+    url: str = ""
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    bandwidth: int = 0
+    source: str = "preset"  # "auto" | "hls_real" | "preset"
+
+
+@dataclass(slots=True)
+class SignalProbeInfo:
+    """Metadatos reales de una señal HLS obtenidos por playlist maestra y/o ffprobe."""
+
+    stream_url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    is_master: bool = False
+    native_width: int = 0
+    native_height: int = 0
+    native_fps: float = 0.0
+    variants: list[HLSQualityOption] = field(default_factory=list)
+    error: str = ""
+    probed_at: float = 0.0
+
+    def badge(self) -> str:
+        """Etiqueta corta honesta (ej. '720p · 60fps', '540p · 30fps', 'HLS' o 'sin señal')."""
+        if self.error and not self.native_height and not self.variants:
+            return "sin señal"
+        h = self.native_height
+        fps = self.native_fps
+        if not h and self.variants:
+            top = max(self.variants, key=lambda v: (v.height, v.fps, v.bandwidth))
+            h = top.height
+            fps = top.fps
+        if h > 0:
+            fps_txt = f" · {int(round(fps))}fps" if fps > 0 else ""
+            return f"{h}p{fps_txt}"
+        return "HLS"
+
+
+_SIGNAL_PROBE_CACHE: dict[str, SignalProbeInfo] = {}
+_SIGNAL_PROBE_TTL_SEC = 90.0
+
+
 def normalize_futbol_domain(raw_url: str) -> str:
     """Normaliza y valida un dominio personalizado de Fútbol Libre (solo origen http/https)."""
     clean = (raw_url or "").strip()
@@ -1125,3 +1173,354 @@ async def resolve_futbol_stream(
         f"No se pudo capturar un flujo HLS (.m3u8) activo para '{channel.name}'. "
         "El canal puede estar caído o fuera de transmisión aún."
     )
+
+
+def _safe_masked_url(url: str) -> str:
+    try:
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    except ValueError:
+        pass
+    return (url or "").split("?", 1)[0][:80]
+
+
+def _parse_fps_ratio(raw: str) -> float:
+    txt = str(raw or "").strip()
+    if not txt or txt in {"0/0", "0"}:
+        return 0.0
+    if "/" in txt:
+        parts = txt.split("/", 1)
+        try:
+            num = float(parts[0])
+            den = float(parts[1])
+            if den > 0 and num > 0:
+                val = num / den
+                return val if 1.0 <= val <= 240.0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        val = float(txt)
+        return val if 1.0 <= val <= 240.0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _format_variant_label(width: int, height: int, fps: float, bandwidth: int) -> str:
+    parts: list[str] = []
+    if height > 0:
+        parts.append(f"{height}p")
+    elif width > 0:
+        parts.append(f"{width}px")
+    else:
+        parts.append("Variante")
+    if fps > 0:
+        parts.append(f"{int(round(fps))}fps")
+    if bandwidth > 0:
+        mbps = bandwidth / 1_000_000.0
+        parts.append(f"{mbps:.1f} Mbps" if mbps >= 1.0 else f"{int(round(bandwidth / 1000.0))} kbps")
+    return " · ".join(parts)
+
+
+def parse_hls_master_playlist(playlist_text: str, base_url: str) -> list[HLSQualityOption]:
+    """Parsea variantes reales de una playlist maestra HLS (#EXT-X-STREAM-INF)."""
+    raw = playlist_text or ""
+    if "#EXT-X-STREAM-INF" not in raw.upper():
+        return []
+
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    parsed_items: list[HLSQualityOption] = []
+    pending_inf = ""
+    for line in lines:
+        if line.upper().startswith("#EXT-X-STREAM-INF:"):
+            pending_inf = line.split(":", 1)[1]
+            continue
+        if line.startswith("#"):
+            continue
+        if not pending_inf:
+            continue
+        inf = pending_inf
+        pending_inf = ""
+
+        # Omitir variantes solo audio si no declaran resolución ni códec de vídeo
+        res_m = re.search(r"RESOLUTION\s*=\s*(\d+)\s*x\s*(\d+)", inf, re.IGNORECASE)
+        width = int(res_m.group(1)) if res_m else 0
+        height = int(res_m.group(2)) if res_m else 0
+        codecs_m = re.search(r'CODECS\s*=\s*"([^"]+)"', inf, re.IGNORECASE)
+        codecs_low = codecs_m.group(1).lower() if codecs_m else ""
+        if height == 0 and codecs_low and not any(v in codecs_low for v in ("avc", "hev", "hvc", "vp9", "vp09", "av01")):
+            continue
+
+        bw_m = re.search(r"(?:AVERAGE-)?BANDWIDTH\s*=\s*(\d+)", inf, re.IGNORECASE)
+        bandwidth = int(bw_m.group(1)) if bw_m else 0
+        fps_m = re.search(r"FRAME-RATE\s*=\s*([0-9.]+)", inf, re.IGNORECASE)
+        fps = _parse_fps_ratio(fps_m.group(1)) if fps_m else 0.0
+
+        abs_url = urljoin(base_url, line)
+        try:
+            valid_url = _validate_external_url(abs_url)
+        except ValueError as exc:
+            logger.warning("Variante HLS bloqueada por validación URL (%s): %s", _safe_masked_url(abs_url), exc)
+            continue
+
+        parsed_items.append(
+            HLSQualityOption(
+                key="",
+                label=_format_variant_label(width, height, fps, bandwidth),
+                url=valid_url,
+                width=width,
+                height=height,
+                fps=fps,
+                bandwidth=bandwidth,
+                source="hls_real",
+            )
+        )
+
+    if not parsed_items:
+        return []
+
+    # Deduplicar por URL y luego por (altura, fps redondeado) conservando mayor bitrate
+    by_url: dict[str, HLSQualityOption] = {}
+    for item in parsed_items:
+        prev = by_url.get(item.url)
+        if prev is None or item.bandwidth > prev.bandwidth:
+            by_url[item.url] = item
+
+    dedup_keyed: dict[tuple[int, int], HLSQualityOption] = {}
+    for item in by_url.values():
+        if item.height > 0:
+            dk = (item.height, int(round(item.fps)))
+            prev = dedup_keyed.get(dk)
+            if prev is None or item.bandwidth > prev.bandwidth:
+                dedup_keyed[dk] = item
+        else:
+            dedup_keyed[(0, id(item))] = item
+
+    ordered = sorted(
+        dedup_keyed.values(),
+        key=lambda v: (v.height, v.fps, v.bandwidth),
+        reverse=True,
+    )
+    for idx, opt in enumerate(ordered):
+        opt.key = f"v{idx}"
+    return ordered
+
+
+def build_signal_quality_options(probe: SignalProbeInfo | None) -> list[HLSQualityOption]:
+    """Construye opciones híbridas: variantes HLS reales o presets para señal fija."""
+    opts: list[HLSQualityOption] = [
+        HLSQualityOption(key="auto", label="⚡ Mejor disponible", source="auto")
+    ]
+    if probe is not None and probe.is_master and probe.variants:
+        opts.extend(probe.variants)
+        return opts
+
+    native_h = probe.native_height if probe is not None else 0
+    native_w = probe.native_width if probe is not None else 0
+    native_fps = probe.native_fps if probe is not None else 0.0
+    if native_h > 0:
+        fps_txt = f" · {int(round(native_fps))}fps" if native_fps > 0 else ""
+        opts.append(
+            HLSQualityOption(
+                key="orig",
+                label=f"🎯 Original ({native_h}p{fps_txt})",
+                width=native_w,
+                height=native_h,
+                fps=native_fps,
+                source="preset",
+            )
+        )
+    else:
+        opts.append(
+            HLSQualityOption(key="orig", label="🎯 Original (sin escalar)", source="preset")
+        )
+
+    for target_h in (1080, 720, 540, 480, 360):
+        if native_h > 0 and target_h == native_h:
+            continue
+        suffix = " (reescalado)" if (native_h > 0 and target_h > native_h) else ""
+        opts.append(
+            HLSQualityOption(
+                key=f"h{target_h}",
+                label=f"{target_h}p{suffix}",
+                height=target_h,
+                source="preset",
+            )
+        )
+    return opts
+
+
+def _format_probe_headers(headers: dict[str, str] | None) -> str:
+    lines: list[str] = []
+    for k, v in (headers or {}).items():
+        clean_k = re.sub(r"[\r\n:\x00]+", "", str(k or "")).strip()
+        clean_v = re.sub(r"[\r\n\x00]+", "", str(v or "")).strip()
+        if clean_k and clean_v and clean_k.lower() in {"user-agent", "referer", "origin", "cookie"}:
+            lines.append(f"{clean_k}: {clean_v}")
+    return "".join(f"{ln}\r\n" for ln in lines)
+
+
+async def fetch_hls_playlist_text(
+    url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout_sec: float = 8.0,
+) -> str:
+    """Descarga ligera de una playlist HLS (.m3u8) sin abrir navegador."""
+    val_url = _validate_external_url(url)
+    hdrs: dict[str, str] = {"User-Agent": _UA, "Accept": "*/*"}
+    for k, v in (headers or {}).items():
+        if k and v and k.lower() in {"user-agent", "referer", "origin", "cookie"}:
+            hdrs[k] = str(v)
+
+    active_proxy = net_guard.get_active_proxy(val_url)
+    if has_curl_cffi():
+        sess_c = await _get_shared_curl_session()
+        if sess_c is not None:
+            try:
+                kw_c: dict[str, Any] = {"headers": hdrs, "allow_redirects": True, "timeout": timeout_sec}
+                if active_proxy:
+                    kw_c["proxy"] = active_proxy
+                resp = await sess_c.get(val_url, **kw_c)
+                body = str(getattr(resp, "text", "") or "")
+                st = int(getattr(resp, "status_code", 0) or 0)
+                if 200 <= st < 400 and body and "#EXTM3U" in body[:512].upper():
+                    return body
+                logger.warning("Playlist HLS curl_cffi devolvió HTTP %s (%s)", st, _safe_masked_url(val_url))
+            except Exception as exc:
+                logger.warning("curl_cffi playlist HLS falló (%s): %s", _safe_masked_url(val_url), exc)
+
+    sess_a = await _get_shared_aiohttp_session()
+    if sess_a is not None:
+        try:
+            aiohttp_proxy = (
+                active_proxy
+                if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+                else None
+            )
+            kw_a: dict[str, Any] = {
+                "headers": hdrs,
+                "allow_redirects": True,
+                "timeout": aiohttp.ClientTimeout(total=timeout_sec),
+            }
+            if aiohttp_proxy:
+                kw_a["proxy"] = aiohttp_proxy
+            async with sess_a.get(val_url, **kw_a) as resp:
+                body = await resp.text(errors="replace")
+                if 200 <= resp.status < 400 and body and "#EXTM3U" in body[:512].upper():
+                    return body
+                logger.warning("Playlist HLS HTTP %s (%s)", resp.status, _safe_masked_url(val_url))
+        except Exception as exc:
+            logger.warning("aiohttp playlist HLS falló (%s): %s", _safe_masked_url(val_url), exc)
+    return ""
+
+
+async def probe_hls_stream_with_ffprobe(
+    hls_url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    bin_dir: Path | None = None,
+    timeout_sec: float = 8.0,
+) -> tuple[int, int, float]:
+    """Obtiene `(width, height, fps)` reales de un flujo HLS mediante `ffprobe`."""
+    from core.ffmpeg_bootstrap import ensure_ffmpeg
+
+    val_url = _validate_external_url(hls_url)
+    target_bin = bin_dir or (_disk_base_dir() / "bin")
+    _ffmpeg_bin, ffprobe_bin = await asyncio.to_thread(ensure_ffmpeg, target_bin)
+    if not ffprobe_bin:
+        return 0, 0, 0.0
+
+    cmd: list[str] = [
+        str(ffprobe_bin),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate",
+        "-of", "json",
+    ]
+    hdr_blob = _format_probe_headers(headers)
+    if hdr_blob:
+        cmd.extend(["-headers", hdr_blob])
+    rw_us = str(int(max(3.0, timeout_sec - 1.0) * 1_000_000))
+    cmd.extend(["-rw_timeout", rw_us, val_url])
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec + 1.5)
+        if proc.returncode != 0 or not stdout_b:
+            return 0, 0, 0.0
+        payload = json.loads(stdout_b.decode("utf-8", errors="ignore"))
+        streams = payload.get("streams") or []
+        if not streams:
+            return 0, 0, 0.0
+        st = streams[0]
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+        fps = _parse_fps_ratio(str(st.get("avg_frame_rate") or "")) or _parse_fps_ratio(str(st.get("r_frame_rate") or ""))
+        return w, h, fps
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception as kill_exc:
+                logger.warning("Error matando ffprobe colgado: %s", kill_exc)
+        logger.warning("ffprobe agotó tiempo (%ss) en %s", timeout_sec, _safe_masked_url(val_url))
+    except Exception as exc:
+        logger.warning("ffprobe falló en %s: %s", _safe_masked_url(val_url), exc)
+    return 0, 0, 0.0
+
+
+async def probe_futbol_stream_signal(
+    stream: FutbolLiveStream,
+    *,
+    bin_dir: Path | None = None,
+    timeout_sec: float = 8.0,
+    use_cache: bool = True,
+) -> SignalProbeInfo:
+    """Sondea playlist maestra HLS y/o ffprobe para devolver resolución, FPS y variantes reales."""
+    val_url = _validate_external_url(stream.stream_url)
+    now = time.monotonic()
+    if use_cache:
+        cached = _SIGNAL_PROBE_CACHE.get(val_url)
+        if cached is not None and (now - cached.probed_at) <= _SIGNAL_PROBE_TTL_SEC:
+            return cached
+
+    info = SignalProbeInfo(
+        stream_url=val_url,
+        headers=dict(stream.headers or {}),
+        probed_at=now,
+    )
+    playlist_text = await fetch_hls_playlist_text(val_url, stream.headers, timeout_sec=timeout_sec)
+    if playlist_text:
+        variants = parse_hls_master_playlist(playlist_text, val_url)
+        if variants:
+            info.is_master = True
+            info.variants = variants
+            top = variants[0]
+            info.native_width = top.width
+            info.native_height = top.height
+            info.native_fps = top.fps
+            _SIGNAL_PROBE_CACHE[val_url] = info
+            return info
+
+    w, h, fps = await probe_hls_stream_with_ffprobe(
+        val_url,
+        stream.headers,
+        bin_dir=bin_dir,
+        timeout_sec=timeout_sec,
+    )
+    info.native_width = w
+    info.native_height = h
+    info.native_fps = fps
+    if not playlist_text and not h:
+        info.error = "No se pudo leer la playlist ni detectar vídeo."
+    _SIGNAL_PROBE_CACHE[val_url] = info
+    return info
+

@@ -93,7 +93,7 @@ from core.ffmpeg_bootstrap import (
 from core.ffmpeg_engine import is_encoder_available
 from core.books_search import close_shared_books_sessions
 from core.compucalitv import close_shared_compucalitv_sessions
-from core.cuevana3w import close_shared_cuevana3w_sessions
+from core.gatonplayseries import close_shared_gatonplay_sessions
 from core.futbollibre import close_shared_futbol_sessions
 from core.gamezfull import close_shared_gamezfull_sessions
 from core.host_extractors import close_shared_host_sessions
@@ -118,7 +118,7 @@ from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
-from sites.cuevana3w import Cuevana3wHandler
+from sites.gatonplayseries import GatonplayseriesHandler
 from sites.dodi_site import DodiRepacksHandler
 from sites.gamezfull_site import GamezfullHandler
 from sites.mega_mkv import MegaMkvHandler
@@ -439,7 +439,7 @@ async def main() -> None:
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
     register_site_handler(MegaMkvHandler())
-    register_site_handler(Cuevana3wHandler())
+    register_site_handler(GatonplayseriesHandler())
     register_site_handler(AnimeYTHandler())
     register_site_handler(AnimeFLVHandler())
     register_site_handler(GamezfullHandler())
@@ -501,7 +501,7 @@ async def main() -> None:
         await user_session.stop()
         await app.stop()
         await close_shared_books_sessions()
-        await close_shared_cuevana3w_sessions()
+        await close_shared_gatonplay_sessions()
         await close_shared_futbol_sessions()
         await close_shared_submanhwa_sessions()
         await close_shared_olympus_sessions()

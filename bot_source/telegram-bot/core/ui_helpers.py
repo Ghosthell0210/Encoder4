@@ -447,9 +447,9 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
         return (
             "🔎 **Guía · Buscadores y Catálogos**\n"
             f"`{DIVIDER}`\n"
-            "├ `/buscar <texto>` — Cine, Series, Cuevana3w, Anime, Donghuas y Manga\n"
+            "├ `/buscar <texto>` — Cine, Series, Gatonplay, Anime, Donghuas y Manga\n"
             "├ `/futbol` — Agenda en vivo, emisión RTMP al canal y grabación DVR\n"
-            "├ `/cuevana <texto|url>` · `/estrenos` · `/ranking`\n"
+            "├ `/gaton <texto|url>` · `/estrenos` · `/ranking`\n"
             "├ `/anime <nombre>` · `/manga <nombre>` (descarga `.cbz`/`.zip`)\n"
             "├ `/youtube <texto>` (o `@bot <texto>` en cualquier chat)\n"
             "└ `/apk <app>` · `/pcgames <juego>` · `/libros <título|autor>`"
@@ -522,7 +522,7 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
         [
             InlineKeyboardButton("🔎 Buscar Todo", callback_data="menu:buscar"),
             InlineKeyboardButton("🌸 Anime", callback_data="menu:animet"),
-            InlineKeyboardButton("🎥 Cuevana", callback_data="menu:cuevana"),
+            InlineKeyboardButton("🎬 Gatonplay", callback_data="menu:gaton"),
         ],
         [
             InlineKeyboardButton("📱 APKs", callback_data="menu:apk"),
@@ -1697,7 +1697,7 @@ def build_unified_search_keyboard(
         [
             InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
             InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
-            InlineKeyboardButton(_src_lbl("cuevana3w", "🎥 Cuevana3w"), callback_data=f"uni:flt:{search_id}:cuevana3w"),
+            InlineKeyboardButton(_src_lbl("gatonplay", "🎬 Gatonplay"), callback_data=f"uni:flt:{search_id}:gatonplay"),
             InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
         ],
         [

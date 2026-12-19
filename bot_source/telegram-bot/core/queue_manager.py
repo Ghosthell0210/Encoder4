@@ -81,15 +81,15 @@ except ImportError:
         return False
 
 try:
-    from core.cuevana3w import (
-        fetch_cuevana3w_post,
-        is_cuevana3w_url,
-        list_cuevana3w_server_candidates,
+    from core.gatonplayseries import (
+        fetch_gatonplay_post,
+        is_gatonplay_url,
+        list_gatonplay_server_candidates,
     )
 except ImportError:
-    fetch_cuevana3w_post = None  # type: ignore
-    list_cuevana3w_server_candidates = None  # type: ignore
-    def is_cuevana3w_url(url: str) -> bool:  # type: ignore
+    fetch_gatonplay_post = None  # type: ignore
+    list_gatonplay_server_candidates = None  # type: ignore
+    def is_gatonplay_url(url: str) -> bool:  # type: ignore
         return False
 
 try:
@@ -2833,27 +2833,27 @@ class QueueManager:
                 and fetch_mega_mkv_post is not None
                 and list_mega_mkv_server_candidates is not None
             )
-            is_cv3_retry = bool(
+            is_gp_retry = bool(
                 not is_ccv_retry
                 and not is_mmkv_retry
                 and job.source_url
-                and is_cuevana3w_url(job.source_url)
-                and fetch_cuevana3w_post is not None
-                and list_cuevana3w_server_candidates is not None
+                and is_gatonplay_url(job.source_url)
+                and fetch_gatonplay_post is not None
+                and list_gatonplay_server_candidates is not None
             )
-            if is_ccv_retry or is_mmkv_retry or is_cv3_retry:
+            if is_ccv_retry or is_mmkv_retry or is_gp_retry:
                 ccv_post = None
                 with contextlib.suppress(Exception):
                     if is_mmkv_retry:
                         ccv_post = await fetch_mega_mkv_post(job.source_url)
-                    elif is_cv3_retry:
-                        ccv_post = await fetch_cuevana3w_post(job.source_url)
+                    elif is_gp_retry:
+                        ccv_post = await fetch_gatonplay_post(job.source_url)
                     else:
                         ccv_post = await fetch_compucalitv_post(job.source_url)
                 list_cands_fn = (
                     list_mega_mkv_server_candidates
                     if is_mmkv_retry
-                    else (list_cuevana3w_server_candidates if is_cv3_retry else list_compucalitv_server_candidates)
+                    else (list_gatonplay_server_candidates if is_gp_retry else list_compucalitv_server_candidates)
                 )
                 if ccv_post is not None and list_cands_fn is not None:
                     tried_urls: set[str] = {

@@ -73,17 +73,17 @@ from test_phase2_fixes_and_features import _ensure_ui_and_handler_stubs  # noqa:
 _ensure_ui_and_handler_stubs()
 
 from config import BotConfig  # noqa: E402
-from core import cuevana3w, ffmpeg_bootstrap, futbollibre, host_extractors, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
+from core import ffmpeg_bootstrap, futbollibre, gatonplayseries, host_extractors, rtmp_streamer, ui_helpers, unified_search, uploader  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
 from core.queue_manager import CompressionJob, QueueManager  # noqa: E402
 from core.uploader import DirectLinkStore  # noqa: E402
 from handlers import futbol_handlers  # noqa: E402
-from sites.cuevana3w import Cuevana3wHandler  # noqa: E402
+from sites.gatonplayseries import GatonplayseriesHandler  # noqa: E402
 
 
 class TestCuevana3wAndFutbolLibre(unittest.TestCase):
     def setUp(self) -> None:
-        cuevana3w.clear_cuevana3w_cache()
+        gatonplayseries.clear_gatonplay_cache()
         futbol_handlers.pending_futbol_agendas.clear()
 
     def test_compression_job_has_poster_card_slot(self) -> None:
@@ -100,146 +100,151 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
         job._poster_card_path = p
         self.assertEqual(job._poster_card_path, p)
 
-    def test_cuevana3w_url_classification(self) -> None:
-        self.assertTrue(cuevana3w.is_cuevana3w_url("https://cuevana3w.lat/peliculas/vengadores-doomsday"))
-        self.assertTrue(cuevana3w.is_cuevana3w_url("https://cuevana3w.lat/peliculas/vengadores-doomsday#cv-player"))
-        self.assertTrue(cuevana3w.is_cuevana3w_series_url("https://cuevana3w.lat/series/severancia"))
-        self.assertTrue(cuevana3w.is_cuevana3w_episode_url("https://cuevana3w.lat/episodios/severancia-temporada-1-episodio-2"))
-        self.assertFalse(cuevana3w.is_cuevana3w_url("https://example.com/peliculas/vengadores-doomsday"))
+    def test_gatonplay_url_classification(self) -> None:
+        self.assertTrue(gatonplayseries.is_gatonplay_url("https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/"))
+        self.assertTrue(gatonplayseries.is_gatonplay_series_url("https://www.gatonplayseries.com/series/tulsa-king-temporadas-del-1-al-4-latino/"))
+        self.assertTrue(gatonplayseries.is_gatonplay_paste_url("https://pastes.gatonplayseries.com/?v=1j1wcg-6307elf6o"))
+        self.assertTrue(gatonplayseries.is_gatonplay_shortener_url("https://zflexlink.com/drHi"))
+        self.assertTrue(gatonplayseries.is_gatonplay_shortener_url("https://r2short.com/E16Vw"))
+        self.assertEqual(
+            gatonplayseries.parse_gatonplay_url("https://www.gatonplayseries.com/series/hollow-knight-2017-pc-full-espanol-mediafire/")[0],
+            "games",
+        )
+        self.assertFalse(gatonplayseries.is_gatonplay_url("https://cuevana3w.lat/peliculas/matrix"))
 
-    def test_cuevana3w_search_and_post_parsing(self) -> None:
+    def test_gatonplay_search_and_post_parsing_real_markup(self) -> None:
         search_html = """
-        <html><body>
-          <article class="TPost">
-            <a href="/peliculas/vengadores-doomsday">
-              <img data-src="https://image.tmdb.org/t/p/w300/doomsday.jpg" alt="Vengadores: Doomsday">
-              <h2>Vengadores: Doomsday</h2>
-            </a>
-            <span>2026</span>
+        <div class="result-item">
+          <article>
+            <div class="image"><div class="thumbnail animation-2">
+              <a href="https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/">
+                <img src="https://image.tmdb.org/t/p/original/zBVNawbcB9z3cQw3uOvQ6dTLBS2.jpg" alt="Batman inicia 2005 [Latino &#8211; Ingles] MEDIAFIRE" />
+                <span class="movies">Película</span>
+              </a>
+            </div></div>
+            <div class="details">
+              <div class="title"><a href="https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/">Batman inicia 2005 [Latino &#8211; Ingles] MEDIAFIRE</a></div>
+              <div class="meta"><span class="rating">IMDb 8.2</span></div>
+              <div class="contenido"><p>Bruce Wayne se transforma en Batman.</p></div>
+            </div>
           </article>
-        </body></html>
+        </div>
         """
-        results = cuevana3w.parse_cuevana3w_search_html(search_html, query="doomsday")
+        results = gatonplayseries.parse_gatonplay_search_html(search_html, query="batman")
         self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].title, "Vengadores: Doomsday")
-        self.assertEqual(results[0].url, "https://cuevana3w.lat/peliculas/vengadores-doomsday")
+        self.assertEqual(results[0].title, "Batman inicia 2005 [Latino – Ingles]")
+        self.assertEqual(results[0].year, "2005")
+        self.assertEqual(results[0].rating, "8.2")
 
         movie_html = """
         <html><head>
-          <meta property="og:image" content="https://image.tmdb.org/t/p/w500/doomsday.jpg">
-          <meta property="og:description" content="Los héroes enfrentan una nueva amenaza multiversal.">
+          <meta property='og:image' content='https://image.tmdb.org/t/p/w780/9IIBboV7MCT0bTxzXHmWK1Hq558.jpg' />
         </head><body>
-          <h1>Vengadores: Doomsday (2026)</h1>
-          <div id="cv-player">
-            <ul class="TPlayerNv">
-              <li data-tplayernv="opt1">Latino - Vidhide 1080p</li>
-              <li data-tplayernv="opt2">Subtitulado - Streamwish 720p</li>
-            </ul>
-            <div class="TPlayer">
-              <div id="opt1" data-lang="latino"><iframe src="https://vidhidevip.com/v/abc123"></iframe></div>
-              <div id="opt2" data-lang="subtitulado"><iframe data-src="https://streamwish.to/e/xyz789"></iframe></div>
+          <h1>gatonplayseries</h1>
+          <div class="data">
+            <h1>Batman inicia 2005 [Latino &#8211; Ingles] MEDIAFIRE</h1>
+            <div class="extra">
+              <span class='date' itemprop='dateCreated'>Jun. 10, 2005</span>
+              <span itemprop='duration' class='runtime'>140 Min.</span>
             </div>
+            <span class="dt_rating_vgs" itemprop="ratingValue">8.5</span>
+          </div>
+          <div class="sgeneros">
+            <a href="https://www.gatonplayseries.com/categoria/recientes/">♥</a>
+            <a href="https://www.gatonplayseries.com/categoria/accion/">Acción</a>
+            <a href="https://www.gatonplayseries.com/categoria/peliculas/">Películas</a>
+          </div>
+          <div itemprop="description" class="wp-content">
+            <p>Después de entrenar con su mentor, Batman comienza su lucha para liberar a Ciudad Gótica de la corrupción.</p>
+            <p><strong>Titulo Original:</strong> Batman Begins</p>
+            <p><strong>Peso:</strong> 4.7 GB</p>
+            <p><a href="https://pastes.gatonplayseries.com/?v=1j1wcg-6307elf6o">VIP</a></p>
+            <p><a href="https://zflexlink.com/drHi">PUBLICO</a></p>
+            <p><strong>Contraseña:</strong> <strong>gatonplayseries</strong></p>
           </div>
         </body></html>
         """
-        post = cuevana3w.parse_cuevana3w_post_html(
-            movie_html, "https://cuevana3w.lat/peliculas/vengadores-doomsday#cv-player"
+        post = gatonplayseries.parse_gatonplay_post_html(
+            movie_html, "https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/"
         )
-        self.assertEqual(post.year, "2026")
-        self.assertEqual(len(post.player_sources), 2)
+        self.assertEqual(post.title, "Batman inicia 2005 [Latino – Ingles]")
+        self.assertEqual(post.original_title, "Batman Begins")
+        self.assertEqual(post.year, "2005")
+        self.assertEqual(post.runtime_min, 140)
+        self.assertEqual(post.size_text, "4.7 GB")
+        self.assertEqual(post.password, "gatonplayseries")
+        self.assertEqual(post.genres, ["Acción"])
         self.assertIn("Latino", post.languages)
-        self.assertIn("Subtitulado", post.languages)
+        self.assertEqual(post.vip_paste_urls, ["https://pastes.gatonplayseries.com/?v=1j1wcg-6307elf6o"])
+        self.assertEqual(post.public_shortener_urls, ["https://zflexlink.com/drHi"])
 
-        cands = cuevana3w.list_cuevana3w_server_candidates(post, audio_lang="sub")
-        self.assertEqual(cands[0].url, "https://streamwish.to/e/xyz789")
+        cands = gatonplayseries.list_gatonplay_server_candidates(post)
+        self.assertEqual(cands[0].url, "https://zflexlink.com/drHi")
 
-    def test_cuevana3w_probe_and_handler(self) -> None:
+    def test_gatonplay_probe_handler_and_vip_error(self) -> None:
         movie_html = """
-        <html><head>
-          <meta property="og:image" content="https://image.tmdb.org/t/p/w500/doomsday.jpg">
-        </head><body>
-          <h1>Vengadores Doomsday (2026)</h1>
-          <div id="cv-player">
-            <ul class="TPlayerNv">
-              <li data-tplayernv="opt1">Latino - Vidhide 1080p</li>
-            </ul>
-            <div class="TPlayer">
-              <div id="opt1" data-lang="latino"><iframe src="https://vidhidevip.com/v/abc123"></iframe></div>
-            </div>
+        <html><head><meta property='og:image' content='https://image.tmdb.org/t/p/w780/poster.jpg'></head>
+        <body>
+          <div class="data"><h1>Batman Inicia 2005 [Latino] MEDIAFIRE</h1></div>
+          <div class="wp-content">
+            <p><strong>Peso:</strong> 4.7 GB</p>
+            <p><a href="https://zflexlink.com/drHi">PUBLICO</a></p>
+            <p><strong>Contraseña:</strong> gatonplayseries</p>
           </div>
         </body></html>
         """
 
         async def _run() -> None:
-            handler = Cuevana3wHandler()
-            self.assertTrue(handler.matches("https://cuevana3w.lat/peliculas/vengadores-doomsday#cv-player"))
-            with patch.object(cuevana3w, "_fetch_cuevana3w_html", AsyncMock(return_value=(movie_html, []))):
-                opts = await handler.get_options("https://cuevana3w.lat/peliculas/vengadores-doomsday")
+            handler = GatonplayseriesHandler()
+            url = "https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/"
+            self.assertTrue(handler.matches(url))
+            with patch.object(gatonplayseries, "_fetch_gatonplay_html", AsyncMock(return_value=movie_html)):
+                opts = await handler.get_options(url)
                 self.assertEqual(len(opts), 1)
-                self.assertEqual(opts[0].height, 1080)
+                self.assertEqual(opts[0].url, "https://zflexlink.com/drHi")
 
-                probe = await uploader.probe_url_info(
-                    "https://cuevana3w.lat/peliculas/vengadores-doomsday#cv-player",
-                    Path("/tmp"),
+                probe = await uploader.probe_url_info(url, Path("/tmp"))
+                self.assertEqual(probe.extractor_key, "gatonplay")
+                self.assertEqual(probe.extra_meta.get("archive_password"), "gatonplayseries")
+                self.assertEqual(probe.extra_meta.get("size_text"), "4.7 GB")
+
+            with self.assertRaises(gatonplayseries.GatonplayVipRequiredError):
+                await gatonplayseries.fetch_gatonplay_post("https://pastes.gatonplayseries.com/?v=1j1wcg-6307elf6o")
+
+            self.assertTrue(
+                gatonplayseries.is_gatonplay_vip_paste_html(
+                    "<p>Este contenido es exclusivo. Inicia sesión con tu cuenta vip</p>"
                 )
-                self.assertEqual(probe.extractor_key, "cuevana3w")
-                self.assertEqual(probe.title, "Vengadores Doomsday")
-                self.assertTrue(probe.server_candidates)
-                self.assertEqual(probe.server_candidates[0].url, "https://vidhidevip.com/v/abc123")
+            )
 
         asyncio.run(_run())
 
-    def test_cuevana3w_access_denied_detection_and_no_cache(self) -> None:
-        blocked_html = (
-            "<html><head><title>Access denied</title></head>"
-            "<body><h1>Error 1020</h1><p>You do not have access to cuevana3w.lat. "
-            "The site owner may have set restrictions that prevent you from accessing the site.</p>"
-            "<p>Cloudflare Ray ID: abc123</p></body></html>"
-        )
-        self.assertTrue(cuevana3w.is_cuevana3w_blocked_html(403, blocked_html))
-        self.assertTrue(cuevana3w.is_cuevana3w_blocked_html(200, blocked_html))
-
-        async def _run() -> None:
-            url = "https://cuevana3w.lat/peliculas/vengadores-doomsday"
-            with patch.object(cuevana3w, "_fetch_cuevana3w_html", AsyncMock(return_value=(blocked_html, []))):
-                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
-                    await cuevana3w.fetch_cuevana3w_post(url)
-                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
-                    await uploader.probe_url_info(url, Path("/tmp"))
-            self.assertEqual(len(cuevana3w._POST_CACHE), 0)
-
-            with patch.object(cuevana3w, "is_patchright_available", return_value=True), \
-                 patch.object(cuevana3w, "_fetch_via_patchright_cuevana", AsyncMock(return_value=("", []))):
-                with self.assertRaises(cuevana3w.Cuevana3wBlockedError):
-                    await cuevana3w._fetch_cuevana3w_html(url)
-
-        asyncio.run(_run())
-
-    def test_cuevana3w_unified_search_and_keyboard(self) -> None:
-        cv_item = cuevana3w.CuevanaSearchResult(
-            post_id="1234",
-            title="Vengadores Doomsday",
-            slug="vengadores-doomsday",
-            url="https://cuevana3w.lat/peliculas/vengadores-doomsday",
+    def test_gatonplay_unified_search_and_keyboard(self) -> None:
+        gp_item = gatonplayseries.GatonplaySearchResult(
+            post_id="gp12",
+            title="Batman Inicia",
+            slug="batman-inicia-2005-latino-ingles",
+            url="https://www.gatonplayseries.com/peliculas/batman-inicia-2005-latino-ingles/",
             post_type="movies",
-            year="2026",
+            year="2005",
         )
 
         async def _run() -> None:
             with patch.object(unified_search, "search_compucalitv", AsyncMock(return_value=[])), \
                  patch.object(unified_search, "search_mega_mkv", AsyncMock(return_value=[])), \
-                 patch.object(unified_search, "search_cuevana3w", AsyncMock(return_value=[cv_item])), \
+                 patch.object(unified_search, "search_gatonplay", AsyncMock(return_value=[gp_item])), \
                  patch.object(unified_search, "search_animeyt", AsyncMock(return_value=[])), \
                  patch.object(unified_search, "search_animeflv", AsyncMock(return_value=[])), \
                  patch.object(unified_search, "search_donghuas", AsyncMock(return_value=[])), \
                  patch.object(unified_search, "search_submanhwa", AsyncMock(return_value=[])), \
                  patch.object(unified_search, "search_olympus", AsyncMock(return_value=[])):
-                items = await unified_search.search_unified("doomsday", source="all")
+                items = await unified_search.search_unified("batman", source="all")
                 self.assertEqual(len(items), 1)
-                self.assertEqual(items[0].source_site, "cuevana3w")
+                self.assertEqual(items[0].source_site, "gatonplay")
                 kb = ui_helpers.build_unified_search_keyboard("s1", items)
                 cb_datas = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-                self.assertIn("uni:flt:s1:cuevana3w", cb_datas)
+                self.assertIn("uni:flt:s1:gatonplay", cb_datas)
+                self.assertNotIn("uni:flt:s1:cuevana3w", cb_datas)
 
         asyncio.run(_run())
 

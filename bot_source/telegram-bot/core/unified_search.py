@@ -10,7 +10,7 @@ import unicodedata
 from core.animeflv import AnimeFLVSearchResult, search_animeflv
 from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
-from core.cuevana3w import CuevanaSearchResult, search_cuevana3w
+from core.gatonplayseries import GatonplaySearchResult, search_gatonplay
 from core.donghua_search import DonghuaSearchResult, search_donghuas
 from core.imdb_meta import significant_query_tokens
 from core.mega_mkv import MegaMkvSearchResult, search_mega_mkv
@@ -24,7 +24,7 @@ DONGHUA_SITES: frozenset[str] = frozenset({"seriesdonghua", "donghualife", "xian
 _SITE_BADGES: dict[str, str] = {
     "compucalitv": "🎬",
     "mega_mkv": "🎞️",
-    "cuevana3w": "🎥",
+    "gatonplay": "🎬",
     "animeyt": "🌸",
     "animeflv": "🍥",
     "seriesdonghua": "🐉",
@@ -37,7 +37,7 @@ _SITE_BADGES: dict[str, str] = {
 _SITE_LABELS: dict[str, str] = {
     "compucalitv": "CompucaliTV",
     "mega_mkv": "Mega-MKV",
-    "cuevana3w": "Cuevana3w",
+    "gatonplay": "Gatonplay",
     "animeyt": "AnimeYT",
     "animeflv": "AnimeFLV",
     "seriesdonghua": "SeriesDonghua",
@@ -121,7 +121,7 @@ async def search_unified(
     max_results = int(limit or 0)
     want_ccv = source in {"all", "compucalitv"}
     want_mmkv = source in {"all", "mega_mkv"}
-    want_cv3 = source in {"all", "cuevana3w"}
+    want_gp = source in {"all", "gatonplay"}
     want_ayt = source in {"all", "animeyt"}
     want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
@@ -131,7 +131,7 @@ async def search_unified(
 
     ccv_task = search_compucalitv(clean_q, limit=0) if want_ccv else asyncio.sleep(0, result=[])
     mmkv_task = search_mega_mkv(clean_q, limit=0) if want_mmkv else asyncio.sleep(0, result=[])
-    cv3_task = search_cuevana3w(clean_q, limit=0) if want_cv3 else asyncio.sleep(0, result=[])
+    gp_task = search_gatonplay(clean_q, limit=0) if want_gp else asyncio.sleep(0, result=[])
     ayt_task = search_animeyt(clean_q, limit=0) if want_ayt else asyncio.sleep(0, result=[])
     afv_task = search_animeflv(clean_q, limit=0) if want_afv else asyncio.sleep(0, result=[])
     dgh_task = (
@@ -142,10 +142,10 @@ async def search_unified(
     smh_task = search_submanhwa(clean_q, limit=0) if want_smh else asyncio.sleep(0, result=[])
     oly_task = search_olympus(clean_q, limit=0) if want_oly else asyncio.sleep(0, result=[])
 
-    ccv_res, mmkv_res, cv3_res, ayt_res, afv_res, dgh_res, smh_res, oly_res = await asyncio.gather(
+    ccv_res, mmkv_res, gp_res, ayt_res, afv_res, dgh_res, smh_res, oly_res = await asyncio.gather(
         ccv_task,
         mmkv_task,
-        cv3_task,
+        gp_task,
         ayt_task,
         afv_task,
         dgh_task,
@@ -198,15 +198,15 @@ async def search_unified(
     elif isinstance(mmkv_res, Exception):
         logger.debug("Error buscando en Mega-MKV (%s): %s", clean_q, mmkv_res)
 
-    cv3_items: list[UnifiedSearchItem] = []
-    if isinstance(cv3_res, list):
-        for r in cv3_res:
-            if not isinstance(r, CuevanaSearchResult):
+    gp_items: list[UnifiedSearchItem] = []
+    if isinstance(gp_res, list):
+        for r in gp_res:
+            if not isinstance(r, GatonplaySearchResult):
                 continue
-            cv3_items.append(
+            gp_items.append(
                 UnifiedSearchItem(
-                    source_site="cuevana3w",
-                    item_id=f"cv_{r.post_id}",
+                    source_site="gatonplay",
+                    item_id=f"gp_{r.post_id}",
                     title=r.title,
                     url=r.url,
                     post_type=r.post_type or "movies",
@@ -216,8 +216,8 @@ async def search_unified(
                     poster_url=r.poster_url,
                 )
             )
-    elif isinstance(cv3_res, Exception):
-        logger.debug("Error buscando en Cuevana3w (%s): %s", clean_q, cv3_res)
+    elif isinstance(gp_res, Exception):
+        logger.warning("Error buscando en Gatonplayseries (%s): %s", clean_q, gp_res)
 
     ayt_items: list[UnifiedSearchItem] = []
     if isinstance(ayt_res, list):
@@ -331,7 +331,7 @@ async def search_unified(
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
         mmkv_items,
-        cv3_items,
+        gp_items,
         ayt_items,
         afv_items,
         dgh_buckets["seriesdonghua"],

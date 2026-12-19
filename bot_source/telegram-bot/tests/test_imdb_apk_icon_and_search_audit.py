@@ -23,7 +23,7 @@ from test_regression import _ensure_external_stubs  # noqa: E402
 _ensure_external_stubs()
 
 from config import BotConfig  # noqa: E402
-from core import animeflv, animeyt, apk_stores, cuevana3w, imdb_meta, mega_mkv, queue_manager, unified_search  # noqa: E402
+from core import animeflv, animeyt, apk_stores, gatonplayseries, imdb_meta, mega_mkv, queue_manager, unified_search  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
 from core.queue_manager import CompressionJob, QueueManager  # noqa: E402
 
@@ -308,14 +308,14 @@ class TestSearchAuditStopwordsAndFiltering(unittest.IsolatedAsyncioTestCase):
             fb = await mega_mkv._search_html_fallback("la casa de papel")
         self.assertEqual([x.slug for x in fb], ["la-casa-de-papel-2021-1080p"])
 
-    def test_cuevana3w_filters_unrelated_estrenos_with_query(self) -> None:
+    def test_gatonplay_filters_unrelated_estrenos_with_query(self) -> None:
         html_doc = """
         <html><body>
-          <article><a href="https://cuevana3w.lat/peliculas/matrix-1999"><h2>Matrix</h2></a></article>
-          <article><a href="https://cuevana3w.lat/peliculas/estreno-random-2026"><h2>Estreno Random</h2></a></article>
+          <article><a href="https://www.gatonplayseries.com/peliculas/matrix-1999-latino/"><h2>Matrix</h2></a></article>
+          <article><a href="https://www.gatonplayseries.com/peliculas/estreno-random-2026-latino/"><h2>Estreno Random</h2></a></article>
         </body></html>
         """
-        res = cuevana3w.parse_cuevana3w_search_html(html_doc, query="matrix")
+        res = gatonplayseries.parse_gatonplay_search_html(html_doc, query="matrix")
         self.assertEqual([x.title for x in res], ["Matrix"])
 
     async def test_animeyt_and_animeflv_filter_unrelated_results(self) -> None:

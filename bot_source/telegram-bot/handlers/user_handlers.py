@@ -132,30 +132,28 @@ except ImportError:
         return "", ""
 
 try:
-    from core.cuevana3w import (
-        Cuevana3wBlockedError,
-        CuevanaSearchResult,
-        build_cuevana3w_series_catalog,
-        fetch_cuevana3w_post,
-        is_cuevana3w_episode_url,
-        is_cuevana3w_series_url,
-        is_cuevana3w_url,
-        list_cuevana3w_server_candidates,
-        search_cuevana3w,
+    from core.gatonplayseries import (
+        GatonplayShortenerError,
+        GatonplayVipRequiredError,
+        fetch_gatonplay_post,
+        format_gatonplay_manual_hint,
+        is_gatonplay_paste_url,
+        is_gatonplay_url,
+        list_gatonplay_server_candidates,
+        search_gatonplay,
     )
 except ImportError:
-    class Cuevana3wBlockedError(RuntimeError):  # type: ignore
+    class GatonplayVipRequiredError(RuntimeError):  # type: ignore
         pass
-    CuevanaSearchResult = Any  # type: ignore
-    build_cuevana3w_series_catalog = None  # type: ignore
-    fetch_cuevana3w_post = None  # type: ignore
-    list_cuevana3w_server_candidates = None  # type: ignore
-    search_cuevana3w = None  # type: ignore
-    def is_cuevana3w_url(url: str) -> bool:  # type: ignore
+    class GatonplayShortenerError(RuntimeError):  # type: ignore
+        pass
+    fetch_gatonplay_post = None  # type: ignore
+    format_gatonplay_manual_hint = None  # type: ignore
+    list_gatonplay_server_candidates = None  # type: ignore
+    search_gatonplay = None  # type: ignore
+    def is_gatonplay_url(url: str) -> bool:  # type: ignore
         return False
-    def is_cuevana3w_series_url(url: str) -> bool:  # type: ignore
-        return False
-    def is_cuevana3w_episode_url(url: str) -> bool:  # type: ignore
+    def is_gatonplay_paste_url(url: str) -> bool:  # type: ignore
         return False
 
 try:
@@ -318,7 +316,7 @@ def register_user_handlers(
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
     awaiting_anime_search_users: set[int] = set()
-    awaiting_cuevana_search_users: set[int] = set()
+    awaiting_gaton_search_users: set[int] = set()
     pending_apk_searches: dict[str, dict[str, Any]] = {}
     pending_apk_details: dict[str, dict[str, Any]] = {}
     awaiting_apk_search_users: set[int] = set()
@@ -375,14 +373,14 @@ def register_user_handlers(
         had_state = (
             uid in awaiting_search_users
             or uid in awaiting_anime_search_users
-            or uid in awaiting_cuevana_search_users
+            or uid in awaiting_gaton_search_users
             or uid in awaiting_apk_search_users
             or uid in awaiting_youtube_search_users
             or (uid in awaiting_series_selection)
         )
         awaiting_search_users.discard(uid)
         awaiting_anime_search_users.discard(uid)
-        awaiting_cuevana_search_users.discard(uid)
+        awaiting_gaton_search_users.discard(uid)
         awaiting_apk_search_users.discard(uid)
         awaiting_youtube_search_users.discard(uid)
         awaiting_series_selection.pop(uid, None)
@@ -2115,11 +2113,11 @@ def register_user_handlers(
             return
 
         likely_series = (
-            (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url) or is_cuevana3w_series_url(url))
+            (is_likely_series_url(url) or is_compucalitv_series_url(url) or is_mega_mkv_series_url(url))
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
-            and not is_cuevana3w_episode_url(url)
+            and not is_gatonplay_url(url)
             and not is_submanhwa_url(url)
             and not is_olympus_url(url)
             and not is_non_video_file("", url)
@@ -2439,82 +2437,55 @@ def register_user_handlers(
                     )
                     return
 
-        if is_cuevana3w_url(url) and fetch_cuevana3w_post is not None:
+        if is_gatonplay_paste_url(url):
+            await safe_edit_panel(
+                wait,
+                f"🔒 **Enlace VIP de Gatonplayseries**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Motivo:** `pastes.gatonplayseries.com requiere cuenta VIP.`\n"
+                f"└ **Qué hacer:** Abre el botón de **Enlaces Públicos** de la ficha y pega aquí el enlace final de MediaFire/Mega.",
+            )
+            return
+
+        if is_gatonplay_url(url) and fetch_gatonplay_post is not None:
             try:
-                cv3_post = await fetch_cuevana3w_post(url)
-            except Cuevana3wBlockedError as exc:
-                await safe_edit_panel(
-                    wait,
-                    f"🚫 **Cuevana3w bloqueó el acceso (Cloudflare 403)**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Motivo:** `{safe_code(exc, 200)}`\n"
-                    f"└ **Qué hacer:** Configura un proxy residencial con `/proxy` o busca el título con `/buscar`.",
-                )
+                gp_post = await fetch_gatonplay_post(url)
+            except GatonplayVipRequiredError as exc:
+                await safe_edit_panel(wait, f"🔒 {safe_code(exc, 240)}")
                 return
             except Exception as exc:
-                logger.debug("Prelectura Cuevana3w opcional falló (%s): %s", url[:60], exc)
-                cv3_post = None
-            if cv3_post is not None:
-                if not meta_hint.get("poster_url") and getattr(cv3_post, "poster_url", ""):
-                    meta_hint["poster_url"] = cv3_post.poster_url
-                if not meta_hint.get("overview") and getattr(cv3_post, "overview", ""):
-                    meta_hint["overview"] = cv3_post.overview
-                if not meta_hint.get("year") and getattr(cv3_post, "year", ""):
-                    meta_hint["year"] = cv3_post.year
-                if not meta_hint.get("rating") and getattr(cv3_post, "rating", ""):
-                    meta_hint["rating"] = cv3_post.rating
-                if not meta_hint.get("genres") and getattr(cv3_post, "genres", None):
-                    meta_hint["genres"] = list(cv3_post.genres)
-                if not meta_hint.get("languages") and getattr(cv3_post, "languages", None):
-                    meta_hint["languages"] = list(cv3_post.languages)
-                if not meta_hint.get("servers") and getattr(cv3_post, "servers", None):
-                    meta_hint["servers"] = list(cv3_post.servers)
-                if not meta_hint.get("parent_series_url") and getattr(cv3_post, "series_url", ""):
-                    meta_hint["parent_series_url"] = cv3_post.series_url
-                meta_hint.setdefault("source_site", "cuevana3w")
-            if (
-                cv3_post is not None
-                and cv3_post.episodes
-                and not cv3_post.player_sources
-                and build_cuevana3w_series_catalog is not None
-            ):
-                cv3_catalog = build_cuevana3w_series_catalog(cv3_post)
-                if cv3_catalog and cv3_catalog.seasons:
-                    await _present_series_catalog(
+                logger.warning("Prelectura Gatonplayseries falló (%s): %s", url.split("?", 1)[0][:60], exc)
+                gp_post = None
+            if gp_post is not None:
+                if not meta_hint.get("poster_url") and getattr(gp_post, "poster_url", ""):
+                    meta_hint["poster_url"] = gp_post.poster_url
+                if not meta_hint.get("overview") and getattr(gp_post, "overview", ""):
+                    meta_hint["overview"] = gp_post.overview
+                if not meta_hint.get("year") and getattr(gp_post, "year", ""):
+                    meta_hint["year"] = gp_post.year
+                if not meta_hint.get("rating") and getattr(gp_post, "rating", ""):
+                    meta_hint["rating"] = gp_post.rating
+                if not meta_hint.get("genres") and getattr(gp_post, "genres", None):
+                    meta_hint["genres"] = list(gp_post.genres)
+                if not meta_hint.get("languages") and getattr(gp_post, "languages", None):
+                    meta_hint["languages"] = list(gp_post.languages)
+                if not meta_hint.get("servers") and getattr(gp_post, "servers", None):
+                    meta_hint["servers"] = list(gp_post.servers)
+                meta_hint.setdefault("source_site", "gatonplay")
+                if not gp_post.direct_host_urls and not gp_post.public_shortener_urls and gp_post.vip_paste_urls:
+                    hint_txt = (
+                        format_gatonplay_manual_hint(gp_post)
+                        if format_gatonplay_manual_hint is not None
+                        else "Esta ficha solo tiene enlace VIP."
+                    )
+                    await safe_edit_panel(
                         wait,
-                        user_id,
-                        user_label,
-                        chat_id,
-                        opts,
-                        cv3_catalog,
-                        source_url=url,
-                        poster_url=str(meta_hint.get("poster_url") or ""),
-                        overview=str(meta_hint.get("overview") or ""),
-                        year=str(meta_hint.get("year") or ""),
-                        rating=str(meta_hint.get("rating") or ""),
-                        source_site="cuevana3w",
-                        genres=list(meta_hint.get("genres") or []),
-                        languages=list(meta_hint.get("languages") or []),
-                        servers=list(meta_hint.get("servers") or []),
-                        anchor_msg=anchor_msg,
+                        f"🔒 **Solo enlace VIP en Gatonplayseries**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(gp_post.title, 56, fallback='Título')}`\n"
+                        f"└ {safe_code(hint_txt, 260)}",
                     )
                     return
-
-            if (
-                cv3_post is not None
-                and cv3_post.post_type == "tvshows"
-                and not cv3_post.episodes
-                and not cv3_post.player_sources
-            ):
-                await safe_edit_panel(
-                    wait,
-                    f"📺 **Serie sin capítulos ni enlaces en Cuevana3w**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Título:** `{safe_code(cv3_post.title, 56, fallback='Serie')}`\n"
-                    f"├ **Estado:** `Cuevana3w aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
-                    f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
-                )
-                return
 
         if is_apk_store_url(url) and fetch_apk_app_details is not None:
             shown_apk = await _show_apk_details(
@@ -2530,7 +2501,7 @@ def register_user_handlers(
 
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
-        except (HostLinkError, Cuevana3wBlockedError) as exc:
+        except (HostLinkError, GatonplayVipRequiredError, GatonplayShortenerError) as exc:
             await safe_edit_panel(wait, f"⚠️ {safe_code(exc, 240)}")
             return
         except ValueError as exc:
@@ -2568,7 +2539,7 @@ def register_user_handlers(
                 not likely_series
                 and not (is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"})
                 and not (is_animeflv_url(url) and parse_animeflv_url(url)[0] == "ver")
-                and not is_cuevana3w_url(url)
+                and not is_gatonplay_url(url)
             ):
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
@@ -2624,9 +2595,9 @@ def register_user_handlers(
             if is_mega_mkv_url(url) and list_mega_mkv_server_candidates is not None:
                 with contextlib.suppress(Exception):
                     resolved_srv_cands = list_mega_mkv_server_candidates(resolved_ccv_post)
-            elif is_cuevana3w_url(url) and list_cuevana3w_server_candidates is not None:
+            elif is_gatonplay_url(url) and list_gatonplay_server_candidates is not None:
                 with contextlib.suppress(Exception):
-                    resolved_srv_cands = list_cuevana3w_server_candidates(resolved_ccv_post)
+                    resolved_srv_cands = list_gatonplay_server_candidates(resolved_ccv_post)
             elif list_compucalitv_server_candidates is not None:
                 with contextlib.suppress(Exception):
                     resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
@@ -2744,7 +2715,7 @@ def register_user_handlers(
         show_ficha = (
             is_compucalitv_url(url)
             or is_mega_mkv_url(url)
-            or is_cuevana3w_url(url)
+            or is_gatonplay_url(url)
             or is_animeyt_url(url)
             or is_animeflv_url(url)
             or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
@@ -2895,7 +2866,7 @@ def register_user_handlers(
             "all": "Todo (Cine, Series, Anime, Donghuas y Manga)",
             "compucalitv": "CompucaliTV",
             "mega_mkv": "Mega-MKV",
-            "cuevana3w": "Cuevana3w",
+            "gatonplay": "Gatonplay",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
             "submanhwa": "SubManhwa",
@@ -2933,9 +2904,9 @@ def register_user_handlers(
             await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar.")
             return
         src_desc = (
-            "Cuevana3w"
-            if initial_source == "cuevana3w"
-            else "CompucaliTV, Mega-MKV, Cuevana3w, AnimeYT, AnimeFLV, Donghuas y Manga"
+            "Gatonplayseries"
+            if initial_source == "gatonplay"
+            else "CompucaliTV, Mega-MKV, Gatonplay, AnimeYT, AnimeFLV, Donghuas y Manga"
         )
         wait = await safe_reply_text(
             message,
@@ -2988,27 +2959,28 @@ def register_user_handlers(
         awaiting_search_users.discard(message.from_user.id)
         await _run_unified_search(message, parts[1].strip())
 
-    @app.on_message(filters.command(["cuevana", "cuevana3", "cuevana3w"]))
-    async def cmd_cuevana(_client: Client, message: Message) -> None:
+    @app.on_message(filters.command(["gaton", "gatonplay", "gatonplayseries"]))
+    async def cmd_gatonplay(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
         assert message.from_user is not None
         parts = (message.text or "").split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
         if not arg:
-            awaiting_cuevana_search_users.add(message.from_user.id)
+            awaiting_gaton_search_users.add(message.from_user.id)
             awaiting_search_users.discard(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🎥 **Cuevana3w (Películas y Series)**\n"
+                "🎬 **Gatonplayseries (Películas y Series)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **título a buscar** o un **enlace directo** de `cuevana3w.lat` "
-                "(o usa `/cuevana nombre`, `/cancel` para cancelar).",
+                "Envíame ahora el **título a buscar** o un **enlace directo** de `gatonplayseries.com` "
+                "(o usa `/gaton nombre`, `/cancel` para cancelar).\n"
+                "ℹ️ *Las fichas muestran la contraseña RAR y los enlaces públicos/VIP.*",
             )
             return
-        awaiting_cuevana_search_users.discard(message.from_user.id)
+        awaiting_gaton_search_users.discard(message.from_user.id)
         m_u = URL_REGEX.search(arg)
-        if m_u and is_cuevana3w_url(m_u.group(0)):
+        if m_u and (is_gatonplay_url(m_u.group(0)) or is_gatonplay_paste_url(m_u.group(0))):
             opts = await _load_user_opts(message.from_user.id)
             await _analyze_and_present_url(
                 message,
@@ -3019,7 +2991,7 @@ def register_user_handlers(
                 opts,
             )
             return
-        await _run_unified_search(message, arg, initial_source="cuevana3w")
+        await _run_unified_search(message, arg, initial_source="gatonplay")
 
     def _format_anime_search_summary(
         query_text: str,
@@ -3454,7 +3426,7 @@ def register_user_handlers(
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "cancel", "cancelar", "auto", "canal", "canales", "seguir",
-                "buscar", "search", "compucali", "pelicula", "cuevana", "cuevana3", "cuevana3w",
+                "buscar", "search", "compucali", "pelicula", "gaton", "gatonplay", "gatonplayseries",
                 "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
                 "youtube", "yt", "apk", "apks", "pcgames", "dodi", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
@@ -3587,9 +3559,9 @@ def register_user_handlers(
                 awaiting_anime_search_users.discard(uid)
                 await _run_anime_search(message, text)
                 return
-            if uid in awaiting_cuevana_search_users:
-                awaiting_cuevana_search_users.discard(uid)
-                await _run_unified_search(message, text, initial_source="cuevana3w")
+            if uid in awaiting_gaton_search_users:
+                awaiting_gaton_search_users.discard(uid)
+                await _run_unified_search(message, text, initial_source="gatonplay")
                 return
             if uid in awaiting_search_users:
                 awaiting_search_users.discard(uid)
@@ -4133,14 +4105,14 @@ def register_user_handlers(
             await query.answer("Escribe el nombre del anime.")
             return
 
-        if act == "cuevana":
+        if act == "gaton":
             _clear_user_awaiting_inputs(uid)
-            awaiting_cuevana_search_users.add(uid)
+            awaiting_gaton_search_users.add(uid)
             await safe_edit_text(
                 query.message,
-                "🎥 **Buscador de Cine y Series (Cuevana3w)**\n"
+                "🎬 **Buscador de Cine y Series (Gatonplayseries)**\n"
                 f"`{DIVIDER}`\n"
-                "💬 Envíame el **título** o pega un **enlace** de Cuevana3w:",
+                "💬 Envíame el **título** o pega un **enlace** de `gatonplayseries.com`:",
                 reply_markup=build_search_prompt_keyboard(),
             )
             await query.answer("Escribe la película o serie.")
@@ -4635,7 +4607,7 @@ def register_user_handlers(
                 job_opts.preferred_audio_lang = selected_alang
             direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
             safe_ext = Path(safe_title).suffix.lower()
-            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "cuevana3w", "animeyt", "animeflv"}
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "gatonplay", "animeyt", "animeflv"}
             preserve_name = is_non_video or is_curated_site
             if is_non_video:
                 max_h = None
@@ -4722,8 +4694,8 @@ def register_user_handlers(
             if ccv_post_ctx is not None:
                 if (ctx.get("extractor_key") == "mega_mkv" or is_mega_mkv_url(str(ctx.get("page_url") or ""))) and list_mega_mkv_server_candidates is not None:
                     step2_cands = list_mega_mkv_server_candidates(ccv_post_ctx, max_height=max_h)
-                elif (ctx.get("extractor_key") == "cuevana3w" or is_cuevana3w_url(str(ctx.get("page_url") or ""))) and list_cuevana3w_server_candidates is not None:
-                    step2_cands = list_cuevana3w_server_candidates(
+                elif (ctx.get("extractor_key") == "gatonplay" or is_gatonplay_url(str(ctx.get("page_url") or ""))) and list_gatonplay_server_candidates is not None:
+                    step2_cands = list_gatonplay_server_candidates(
                         ccv_post_ctx,
                         max_height=max_h,
                         audio_lang=str(ctx.get("audio_lang") or ""),
@@ -4857,7 +4829,7 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "cuevana3w", "animeyt", "animeflv"}
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "mega_mkv", "gatonplay", "animeyt", "animeflv"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
             eff_h = None

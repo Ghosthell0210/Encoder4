@@ -704,7 +704,7 @@ class TestHydroCompress40UX(unittest.TestCase):
 
         kb_user = ui_helpers.build_main_menu_keyboard(is_owner=False)
         cbs_user = [getattr(b, "callback_data", "") for row in kb_user.inline_keyboard for b in row]
-        for expected in ("menu:buscar", "menu:animet", "menu:cuevana", "menu:apk", "menu:libros", "menu:manga", "fut:open", "menu:pcgames", "menu:youtube", "menu:estrenos", "ls:open:", "menu:queue", "menu:settings", "ch:list", "menu:help"):
+        for expected in ("menu:buscar", "menu:animet", "menu:gaton", "menu:apk", "menu:libros", "menu:manga", "fut:open", "menu:pcgames", "menu:youtube", "menu:estrenos", "ls:open:", "menu:queue", "menu:settings", "ch:list", "menu:help"):
             self.assertIn(expected, cbs_user)
         self.assertNotIn("adm:refresh", cbs_user)
 

@@ -93,6 +93,20 @@ except ImportError:
         return False
 
 try:
+    from core.gamezfull import fetch_gamezfull_post, is_gamezfull_url
+except ImportError:
+    fetch_gamezfull_post = None  # type: ignore
+    def is_gamezfull_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
+    from core.dodi_repacks import fetch_dodi_post, is_dodi_url
+except ImportError:
+    fetch_dodi_post = None  # type: ignore
+    def is_dodi_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
     from core.submanhwa import (
         SubmanhwaChapter,
         download_chapters_to_zip_pack,
@@ -2860,7 +2874,80 @@ class QueueManager:
                 and fetch_gatonplay_post is not None
                 and list_gatonplay_server_candidates is not None
             )
-            if is_ccv_retry or is_mmkv_retry or is_gp_retry:
+            is_gz_retry = bool(
+                not is_ccv_retry
+                and not is_mmkv_retry
+                and not is_gp_retry
+                and job.source_url
+                and is_gamezfull_url(job.source_url)
+                and fetch_gamezfull_post is not None
+            )
+            is_dodi_retry = bool(
+                not is_ccv_retry
+                and not is_mmkv_retry
+                and not is_gp_retry
+                and not is_gz_retry
+                and job.source_url
+                and is_dodi_url(job.source_url)
+                and fetch_dodi_post is not None
+            )
+            if is_gz_retry or is_dodi_retry:
+                pc_post = None
+                with contextlib.suppress(Exception):
+                    pc_post = await (fetch_dodi_post(job.source_url) if is_dodi_retry else fetch_gamezfull_post(job.source_url))
+                if pc_post is not None and getattr(pc_post, "downloads", None):
+                    from types import SimpleNamespace as _SimpleNamespace
+
+                    tried_gz: set[str] = {
+                        str(u).strip() for u in (job.excluded_source_urls or []) if str(u).strip()
+                    }
+                    for eu in (getattr(exc, "attempted_urls", None) or []):
+                        if str(eu).strip():
+                            tried_gz.add(str(eu).strip())
+                    if job.preferred_source_url:
+                        tried_gz.add(job.preferred_source_url.strip())
+                    remaining_gz = [
+                        _SimpleNamespace(
+                            url=opt.option_id,
+                            label=opt.label,
+                            button_label=opt.label,
+                            provider=opt.provider,
+                            height=0,
+                            kind=opt.kind,
+                            matches_height=True,
+                            part_urls=tuple(opt.urls),
+                        )
+                        for opt in pc_post.downloads
+                        if opt.urls
+                        and opt.kind != "torrent"
+                        and opt.option_id not in tried_gz
+                        and not any(u.strip() in tried_gz for u in opt.urls)
+                    ]
+                    if remaining_gz:
+                        retry_token = secrets.token_hex(4)
+                        while len(self.pending_retry_jobs) >= 80:
+                            oldest_k = next(iter(self.pending_retry_jobs))
+                            self.pending_retry_jobs.pop(oldest_k, None)
+                        self.pending_retry_jobs[retry_token] = {
+                            "job": job,
+                            "post": pc_post,
+                            "candidates": remaining_gz,
+                            "tried_urls": sorted(tried_gz),
+                            "created_at": time.monotonic(),
+                        }
+                        retry_kb = build_secondary_server_retry_keyboard(
+                            retry_token,
+                            remaining_gz,
+                            selected_height=None,
+                        )
+                        retry_hint_line = (
+                            f"\n├ **Respaldo:** `{len(remaining_gz)} servidor(es) alternativo(s) disponible(s)`"
+                        )
+                    else:
+                        retry_hint_line = (
+                            "\n├ **Respaldo:** `Todos los servidores disponibles ya fueron probados`"
+                        )
+            elif is_ccv_retry or is_mmkv_retry or is_gp_retry:
                 ccv_post = None
                 with contextlib.suppress(Exception):
                     if is_mmkv_retry:

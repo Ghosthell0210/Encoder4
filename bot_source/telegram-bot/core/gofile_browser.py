@@ -475,7 +475,8 @@ async def download_gofile_via_browser(
     if not dest_path.is_file() or dest_path.stat().st_size == 0:
         dest_path.unlink(missing_ok=True)
         raise GofileBrowserError("Chromium no pudo guardar el archivo de GoFile.")
-    head = dest_path.read_bytes()[:96].lstrip().lower()
+    with dest_path.open("rb") as _fp:
+        head = _fp.read(96).lstrip().lower()
     if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml", b'{"status":"error')):
         dest_path.unlink(missing_ok=True)
         if is_direct_cdn:
@@ -646,7 +647,7 @@ async def download_via_browser_click(
                                     if (h.startsWith('http') && !h.includes('mediafire.com/file')) return h;
                                 }
                                 const mu = document.querySelector(
-                                    'a.btn-free[href], a[href*="download.megaup.net"], a[href*="spyderrock.com"], a[href*="ranoz.gg"], a[href*="1cloudfile.com"][href*="download"], a[href*="modsfire.com/d/"]'
+                                    'a.btn--primary[href*="megaup"], a.btn-free[href], a[href*="download.megaup.net"], a[href*="spyderrock.com"], a[href*="ranoz.gg"], a[href*="1cloudfile.com"][href*="download"], a[href*="modsfire.com/d/"]'
                                 );
                                 if (mu) {
                                     const h = mu.getAttribute('href') || '';
@@ -683,6 +684,7 @@ async def download_via_browser_click(
                     ".js-download",
                     ".js-download-btn",
                     ".js-download-t-file",
+                    "a.btn--primary",
                     "a.btn-free",
                     "a#downloadButton",
                     "a[href*='download.megaup.net']",
@@ -759,7 +761,8 @@ async def download_via_browser_click(
         if http_fail_reasons:
             raise GofileBrowserError(f"Chromium no pudo descargar el archivo ({http_fail_reasons[-1]}).")
         raise GofileBrowserError("Chromium no capturó ningún archivo descargado desde el servidor.")
-    head = saved_path.read_bytes()[:96].lstrip().lower()
+    with saved_path.open("rb") as _fp:
+        head = _fp.read(96).lstrip().lower()
     if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
         saved_path.unlink(missing_ok=True)
         raise GofileBrowserError("El servidor devolvió una página HTML en lugar del archivo.")

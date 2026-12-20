@@ -1323,8 +1323,12 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
                     n for n in raw_nodes if isinstance(n, dict) and n.get("t") == 0 and n.get("h")
                 ]
                 if file_nodes:
-                    # Priorizar archivos de video/archivo comprimido más grandes si hay varios nodos
-                    chosen = max(file_nodes, key=lambda n: int(n.get("s") or 0))
+                    # Priorizar el nodo solicitado por fragmento (#node_id) o el archivo más grande
+                    req_node_id = (parsed.fragment or "").strip()
+                    chosen = next(
+                        (n for n in file_nodes if req_node_id and str(n.get("h")) == req_node_id),
+                        max(file_nodes, key=lambda n: int(n.get("s") or 0)),
+                    )
                     node_id = str(chosen["h"])
                     size_bytes = int(chosen.get("s") or 0)
                     fname = f"transfer_{xh}.mp4"
@@ -1431,11 +1435,11 @@ async def _extract_megaup(url: str) -> ExtractedHostLink:
     low = html.lower()
     if "file not found" in low or "archivo no encontrado" in low or "has been removed" in low:
         raise RuntimeError("El archivo no existe en MegaUp o fue eliminado.")
-    m = re.search(r'href="(https?://download\.megaup\.net/\?url=[^"]+)"', html, re.IGNORECASE)
+    m = re.search(r"""href=["'](https?://download\.megaup\.net/\?url=[^"']+)["']""", html, re.IGNORECASE)
     if not m:
-        m = re.search(r"window\.location(?:\.href)?\s*=\s*['\"](https?://[^'\"]+)['\"]", html, re.IGNORECASE)
+        m = re.search(r"""window\.location(?:\.href)?\s*=\s*['"](https?://[^'"]+)['"]""", html, re.IGNORECASE)
     if not m:
-        m = re.search(r'href="(https?://[^"]*megaup\.net/(?:download|dl)/[^"]+)"', html, re.IGNORECASE)
+        m = re.search(r"""href=["'](https?://[^"']*megaup\.net/(?:download|dl)/[^"']+)["']""", html, re.IGNORECASE)
     if m:
         direct = html_lib.unescape(m.group(1))
         if direct.rstrip("/") != final_url.rstrip("/"):
@@ -2269,6 +2273,70 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
             items=[HostFolderItem(name=n.name, size=n.size, url=n.url, rel_path=n.rel_path) for n in listing.nodes],
             skipped=listing.skipped,
         )
+    if host == "transfer":
+        parsed_t = urlparse(url)
+        if parsed_t.fragment:
+            return None
+        m_tid = re.search(r"/t/([A-Za-z0-9_-]{4,48})", parsed_t.path or "")
+        if not m_tid:
+            return None
+        xh = m_tid.group(1)
+        api_hdrs = {
+            "User-Agent": _UA,
+            "Origin": "https://transfer.it",
+            "Referer": "https://transfer.it/",
+            "Content-Type": "application/json",
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout, headers=api_hdrs) as sess:
+                async with sess.post(
+                    f"https://g.api.mega.co.nz/cs?id=1&x={xh}",
+                    json=[{"a": "f", "c": 1, "r": 1, "xnc": 1}],
+                ) as resp:
+                    if resp.status >= 400:
+                        return None
+                    list_data = await resp.json(content_type=None)
+            nodes_root = list_data[0] if isinstance(list_data, list) and list_data else {}
+            raw_nodes = nodes_root.get("f", []) if isinstance(nodes_root, dict) else []
+            file_nodes = [n for n in raw_nodes if isinstance(n, dict) and n.get("t") == 0 and n.get("h")]
+            if len(file_nodes) < 2:
+                return None
+            tf_items: list[HostFolderItem] = []
+            from core.mega_dl import _b64d, _load_backend, decrypt_attrs, fold_file_key
+
+            backend = None
+            with contextlib.suppress(Exception):
+                backend = _load_backend()
+            for idx_n, n in enumerate(file_nodes, 1):
+                nid = str(n["h"])
+                sz = int(n.get("s") or 0)
+                fname = f"transfer_{idx_n:02d}.bin"
+                raw_at = str(n.get("a") or "")
+                raw_k = str(n.get("k") or "")
+                if backend is not None and raw_at and raw_k:
+                    with contextlib.suppress(Exception):
+                        key_b64 = raw_k.split(":", 1)[1] if ":" in raw_k else raw_k
+                        full_k = _b64d(key_b64)
+                        if len(full_k) >= 32:
+                            f_key, _ = fold_file_key(full_k[:32])
+                            attrs = decrypt_attrs(backend, f_key, raw_at)
+                            dec_name = str(attrs.get("n") or "").strip()
+                            if dec_name:
+                                fname = dec_name
+                tf_items.append(
+                    HostFolderItem(
+                        name=fname,
+                        size=sz,
+                        url=f"https://transfer.it/t/{xh}#{nid}",
+                        rel_path=fname,
+                    )
+                )
+            tf_items.sort(key=lambda it: it.name.lower())
+            return HostFolder(host="transfer", title=f"Transfer.it {xh}", items=tf_items)
+        except Exception as exc:
+            logger.debug("Transfer.it folder expand falló (%s): %s", xh, exc)
+            return None
     if host == "megaup" and "/folder/" in (urlparse(url).path or "").lower():
         status, html, _, final_url = await _http_get_text(url)
         if status >= 400:

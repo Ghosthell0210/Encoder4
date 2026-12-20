@@ -602,6 +602,203 @@ class TestGamezfullEngine(unittest.TestCase):
         # In test stubs TCPConnector returns a SimpleNamespace, in prod aiohttp.TCPConnector
         self.assertIsNotNone(conn)
 
+    def test_megaup_single_quoted_download_url_extracted(self) -> None:
+        from core import host_extractors
+
+        html_mu = (
+            "<script>$('.download-timer').html("
+            "\"<a class='btn btn--primary' href='https://download.megaup.net/?url=abc123xyz+token'>Download</a>\");</script>"
+        )
+
+        async def _run():
+            with patch.object(
+                host_extractors,
+                "_http_get_text",
+                new=AsyncMock(
+                    return_value=(
+                        200,
+                        html_mu,
+                        {},
+                        "https://megaup.net/9d3d/Game.part01.rar",
+                    )
+                ),
+            ):
+                return await host_extractors._extract_megaup("https://megaup.net/9d3d/Game.part01.rar")
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.host, "megaup")
+        self.assertEqual(res.direct_url, "https://download.megaup.net/?url=abc123xyz+token")
+        self.assertEqual(res.filename, "Game.part01.rar")
+
+    def test_update_and_crackfix_classified_as_aux_and_vip_tab_skipped(self) -> None:
+        paste_html = """
+        <a class="tab-link" href="#tab1">Mediafire</a>
+        <a class="tab-link" href="#tab2">1 Link</a>
+        <a class="tab-link" href="#tab3">Backup Accounts:</a>
+        <div id="tab1" class="tab_content">
+          <a href="https://www.mediafire.com/file/u1/+Updates+2026-Game.rar/file">upd</a>
+          <a href="https://www.mediafire.com/file/p1/Game.part01.rar/file">p1</a>
+          <a href="https://www.mediafire.com/file/p2/Game.part02.rar/file">p2</a>
+        </div>
+        <div id="tab2" class="tab_content">
+          <a href="https://pixeldrain.com/u/fix1">CrackFix-Game.rar</a>
+        </div>
+        <div id="tab3" class="tab_content">
+          <div class="gp-vip-locked"><a href="https://www.mediafire.com/file/vip1/vip.rar/file">VIP</a></div>
+        </div>
+        """
+        links = parse_paste_container_html(paste_html, "https://www.gratispaste.com/?v=777")
+        self.assertFalse(any("vip1" in u for u, _ in links))
+        opts = gamezfull._group_download_links(links, default_size="96.48 GB", default_release="ElAmigos")
+        pd_opts = [o for o in opts if o.provider == "pixeldrain"]
+        self.assertEqual(len(pd_opts), 1)
+        self.assertIn("Update / Crack", pd_opts[0].label)
+        self.assertEqual(pd_opts[0].size_text, "")
+        mf_opts = [o for o in opts if o.provider == "mediafire"]
+        self.assertEqual(len(mf_opts), 1)
+        self.assertEqual(mf_opts[0].kind, "multipart")
+
+    def test_gamezfull_multipart_uses_bounded_head_read_and_attempted_urls(self) -> None:
+        import tempfile
+        from core import uploader
+
+        post_url = "https://www.gamezfull.com/big-game-pc/"
+        part_urls = [f"https://megaup.net/id{i}/BigGame.part{i:02d}.rar" for i in range(1, 20)]
+        fake_post = gamezfull.GamezfullPost(
+            title="Big Game",
+            url=post_url,
+            downloads=[
+                gamezfull.GamezfullDownloadOption(
+                    option_id="opt_19",
+                    provider="megaup",
+                    label="⬆️ MegaUp · 19 partes",
+                    kind="multipart",
+                    urls=part_urls,
+                    part_count=19,
+                )
+            ],
+        )
+
+        async def _run_ok() -> Path:
+            with tempfile.TemporaryDirectory() as td:
+                dest_dir = Path(td)
+
+                async def _fake_resolve(u: str):
+                    fn = Path(u).name
+                    return types.SimpleNamespace(
+                        host="megaup",
+                        direct_url=f"https://download.megaup.net/?url={fn}",
+                        filename=fn,
+                        headers={},
+                        size_bytes=71,
+                    )
+
+                async def _fake_stream(_u, out_file, *_a, **_kw):
+                    out_file.write_bytes(b"Rar!\x1a\x07\x00" + b"0" * 64)
+                    return out_file
+
+                with (
+                    patch.object(uploader, "fetch_gamezfull_post", new=AsyncMock(return_value=fake_post)),
+                    patch.object(uploader, "resolve_host_link", new=AsyncMock(side_effect=_fake_resolve)),
+                    patch.object(uploader, "_head_direct_url", new=AsyncMock(return_value=(False, 71, ""))),
+                    patch.object(uploader, "_stream_direct_http_or_curl", new=AsyncMock(side_effect=_fake_stream)),
+                    patch.object(uploader, "extract_archive", new=AsyncMock(side_effect=lambda _a, ed, _b, password=None: (ed / "Big Game.iso").write_bytes(b"ISO"))),
+                    patch.object(Path, "read_bytes", side_effect=AssertionError("No debe cargar archivos grandes con read_bytes()")),
+                ):
+                    return await uploader.download_from_url(
+                        post_url,
+                        dest_dir,
+                        dest_dir,
+                        asyncio.Event(),
+                        preferred_source_url="opt_19",
+                    )
+
+        res = asyncio.run(_run_ok())
+        self.assertTrue(res.name.endswith(".iso"))
+
+        async def _run_fail() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                dest_dir = Path(td)
+                with (
+                    patch.object(uploader, "fetch_gamezfull_post", new=AsyncMock(return_value=fake_post)),
+                    patch.object(uploader, "resolve_host_link", new=AsyncMock(side_effect=RuntimeError("HTTP 404"))),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        await uploader.download_from_url(
+                            post_url,
+                            dest_dir,
+                            dest_dir,
+                            asyncio.Event(),
+                            preferred_source_url="opt_19",
+                        )
+                    self.assertIn("opt_19", getattr(ctx.exception, "attempted_urls", []))
+
+        asyncio.run(_run_fail())
+
+    def test_gamezfull_transfer_it_folder_expands_all_parts(self) -> None:
+        import tempfile
+        from core import uploader
+
+        post_url = "https://www.gamezfull.com/re4-pc/"
+        tf_url = "https://transfer.it/t/fOgzZJ8H3ZbZ"
+        fake_post = gamezfull.GamezfullPost(
+            title="RE4",
+            url=post_url,
+            downloads=[
+                gamezfull.GamezfullDownloadOption(
+                    option_id="opt_tf",
+                    provider="transferit",
+                    label="🔁 Transfer.it · 1 Link",
+                    kind="single",
+                    urls=[tf_url],
+                    part_count=1,
+                )
+            ],
+        )
+        fake_folder = types.SimpleNamespace(
+            host="transfer",
+            title="Transfer.it",
+            items=[
+                types.SimpleNamespace(name="RE4.part01.rar", size=100, url=f"{tf_url}#n1", rel_path="RE4.part01.rar"),
+                types.SimpleNamespace(name="RE4.part02.rar", size=100, url=f"{tf_url}#n2", rel_path="RE4.part02.rar"),
+            ],
+        )
+
+        async def _run() -> Path:
+            with tempfile.TemporaryDirectory() as td:
+                dest_dir = Path(td)
+                dl_urls: list[str] = []
+
+                async def _fake_resolve(part_u: str):
+                    dl_urls.append(part_u)
+                    fn = "RE4.part01.rar" if part_u.endswith("#n1") else "RE4.part02.rar"
+                    return types.SimpleNamespace(
+                        host="transfer",
+                        direct_url=f"https://cdn.transfer.it/dl/{fn}",
+                        filename=fn,
+                        headers={},
+                        size_bytes=39,
+                    )
+
+                async def _fake_stream(_u, out_file, *_a, **_kw):
+                    out_file.write_bytes(b"Rar!\x1a\x07\x00" + b"0" * 32)
+                    return out_file
+
+                with (
+                    patch.object(uploader, "fetch_gamezfull_post", new=AsyncMock(return_value=fake_post)),
+                    patch.object(uploader, "expand_host_folder", new=AsyncMock(return_value=fake_folder)),
+                    patch.object(uploader, "resolve_host_link", new=AsyncMock(side_effect=_fake_resolve)),
+                    patch.object(uploader, "_head_direct_url", new=AsyncMock(return_value=(False, 39, ""))),
+                    patch.object(uploader, "_stream_direct_http_or_curl", new=AsyncMock(side_effect=_fake_stream)),
+                    patch.object(uploader, "extract_archive", new=AsyncMock(side_effect=lambda _a, ed, _b, password=None: (ed / "RE4.iso").write_bytes(b"ISO"))),
+                ):
+                    out = await uploader.download_from_url(post_url, dest_dir, dest_dir, asyncio.Event())
+                self.assertEqual(dl_urls, [f"{tf_url}#n1", f"{tf_url}#n2"])
+                return out
+
+        out_p = asyncio.run(_run())
+        self.assertTrue(out_p.name.endswith(".iso"))
+
 
 if __name__ == "__main__":
     unittest.main()

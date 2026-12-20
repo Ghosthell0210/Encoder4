@@ -5009,6 +5009,7 @@ def register_user_handlers(
             download_cookies=list(orig_job.download_cookies or []),
             download_audio_lang=orig_job.download_audio_lang,
             action_kind=orig_job.action_kind,
+            expect_video=orig_job.expect_video,
             save_to_server=orig_job.save_to_server,
             try_dvr=orig_job.try_dvr,
             dedup_key=orig_job.dedup_key,

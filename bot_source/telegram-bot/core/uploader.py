@@ -372,6 +372,12 @@ def is_non_video_file(filename: str = "", url: str = "", content_type: str = "")
     return False
 
 
+def _read_file_head_lower(path: Path, max_bytes: int = 96) -> bytes:
+    """Lee solo los primeros max_bytes de un archivo sin cargarlo entero en RAM."""
+    with path.open("rb") as fp:
+        return fp.read(max_bytes).lstrip().lower()
+
+
 def _looks_like_html_bytes(chunk: bytes) -> bool:
     head = chunk.lstrip()[:96].lower()
     if not head:
@@ -4018,7 +4024,7 @@ async def download_from_url(
             async def _extract_ccv_archive_video(arc_path: Path, cleanup_dir: Path | None = None) -> tuple[Path | None, str]:
                 await _emit_stage("Descomprimiendo archivo de video...")
                 with contextlib.suppress(OSError):
-                    head_b = arc_path.read_bytes()[:96].lstrip().lower()
+                    head_b = _read_file_head_lower(arc_path, 96)
                     if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
                         arc_path.unlink(missing_ok=True)
                         if cleanup_dir is not None:
@@ -4424,7 +4430,7 @@ async def download_from_url(
                                     total_parts=len(group_urls),
                                     hint_override=p_name_hint,
                                 )
-                                head_b = part_p.read_bytes()[:96].lstrip().lower()
+                                head_b = _read_file_head_lower(part_p, 96)
                                 if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
                                     part_p.unlink(missing_ok=True)
                                     raise HtmlInsteadOfFileError(
@@ -5154,7 +5160,9 @@ async def download_from_url(
                     gz_options = matched_opts
 
             gz_options = [
-                opt for opt in gz_options if opt.urls and not any(u.strip() in excluded_gz for u in opt.urls)
+                opt
+                for opt in gz_options
+                if opt.urls and opt.option_id not in excluded_gz and not any(u.strip() in excluded_gz for u in opt.urls)
             ]
 
             def _apply_gz_filename(res_path: Path) -> Path:
@@ -5312,97 +5320,128 @@ async def download_from_url(
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 return None, last_err or "no se pudo extraer el archivo del juego"
 
+            async def _download_gz_multipart(
+                part_urls: list[str],
+                prov_label: str,
+                *,
+                name_overrides: dict[str, str] | None = None,
+            ) -> Path:
+                parts_dir = dest_dir / f"gz_parts_{secrets.token_hex(3)}"
+                shutil.rmtree(parts_dir, ignore_errors=True)
+                parts_dir.mkdir(parents=True, exist_ok=True)
+                part_files: list[Path] = []
+                try:
+                    total_p = len(part_urls)
+                    for idx_p, part_u in enumerate(part_urls, 1):
+                        await _emit_stage(f"Descargando {prov_label} · Parte {idx_p}/{total_p}")
+
+                        async def _gz_part_prog(db: int, tb: int, sb: float, _i: int = idx_p, _n: int = total_p) -> None:
+                            if not on_progress:
+                                return
+                            if tb > 0:
+                                pf = min(1.0, max(0.0, db / float(tb)))
+                                ov = ((_i - 1) + pf) / float(_n)
+                                ptot = max(tb * _n, 1)
+                                await on_progress(int(ov * ptot), ptot, sb)
+                            else:
+                                await on_progress(db, tb, sb)
+
+                        raw_p_name = (name_overrides or {}).get(part_u, "")
+                        if not raw_p_name:
+                            raw_path_parts = [seg for seg in urlparse(part_u).path.split("/") if seg]
+                            if raw_path_parts and raw_path_parts[-1].lower() == "file" and len(raw_path_parts) >= 2:
+                                raw_p_name = unquote(raw_path_parts[-2])
+                            elif raw_path_parts:
+                                raw_p_name = unquote(raw_path_parts[-1])
+                        p_hint = raw_p_name if "." in raw_p_name else f"parte_{idx_p:02d}.rar"
+                        if is_mega_url(part_u):
+                            p_dl = await download_mega_url(
+                                _validate_external_url(part_u),
+                                parts_dir,
+                                cancel_event,
+                                _gz_part_prog,
+                                bin_dir,
+                            )
+                        else:
+                            p_dl = await _download_host_with_recovery(
+                                part_u,
+                                host_hint=identify_file_host(part_u),
+                                cur_headers=extra_headers,
+                                cur_filename_hint=p_hint,
+                                dest_override=parts_dir,
+                                progress_cb=_gz_part_prog,
+                            )
+                        head_b = _read_file_head_lower(p_dl, 96)
+                        if _looks_like_html_bytes(head_b):
+                            p_dl.unlink(missing_ok=True)
+                            raise HtmlInsteadOfFileError(f"la parte {idx_p}/{total_p} devolvió HTML")
+                        part_files.append(p_dl)
+
+                    def _arc_priority(p: Path) -> tuple[int, int, str]:
+                        low_n = p.name.lower()
+                        is_vol1 = 0 if re.search(r"(?:\.part0*1(?:\.rar|\.exe)?|\.001|\.r00)$", low_n) else 1
+                        is_aux = 1 if re.search(r"(?:^|[\W_])(crack|crackfix|fix|parche|patch|trainer|update|updates|hotfix)(?:$|[\W_])", low_n) else 0
+                        return (is_aux, is_vol1, low_n)
+
+                    part_files.sort(key=_arc_priority)
+                    first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
+                    main_base = re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", first_arc.stem, flags=re.IGNORECASE).lower()
+                    extra_arcs = [
+                        p
+                        for p in part_files
+                        if p != first_arc
+                        and re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", p.stem, flags=re.IGNORECASE).lower() != main_base
+                        and (
+                            not is_archive_file(p)
+                            or not re.search(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", p.name, re.IGNORECASE)
+                        )
+                    ]
+                    ext_out, ext_err = await _extract_gamezfull_archive(
+                        first_arc,
+                        cleanup_dir=parts_dir,
+                        extra_files=extra_arcs or None,
+                    )
+                    if ext_out is not None:
+                        return _apply_gz_filename(ext_out)
+                    raise RuntimeError(ext_err or "no se pudo descomprimir el juego multiparte")
+                except Exception:
+                    shutil.rmtree(parts_dir, ignore_errors=True)
+                    raise
+
             gz_errs: list[str] = []
+            attempted_gz_urls: list[str] = []
             for opt in gz_options[:12]:
                 if cancel_event.is_set():
                     raise JobCancelledError("Descarga cancelada por el usuario.")
                 try:
                     if opt.kind == "torrent":
                         continue
+                    attempted_gz_urls.append(opt.option_id)
+                    attempted_gz_urls.extend(opt.urls[:1])
 
                     if len(opt.urls) > 1:
-                        parts_dir = dest_dir / f"gz_parts_{secrets.token_hex(3)}"
-                        shutil.rmtree(parts_dir, ignore_errors=True)
-                        parts_dir.mkdir(parents=True, exist_ok=True)
-                        part_files: list[Path] = []
-                        try:
-                            total_p = len(opt.urls)
-                            for idx_p, part_u in enumerate(opt.urls, 1):
-                                await _emit_stage(f"Descargando {opt.provider.upper()} · Parte {idx_p}/{total_p}")
-
-                                async def _gz_part_prog(db: int, tb: int, sb: float, _i: int = idx_p, _n: int = total_p) -> None:
-                                    if not on_progress:
-                                        return
-                                    if tb > 0:
-                                        pf = min(1.0, max(0.0, db / float(tb)))
-                                        ov = ((_i - 1) + pf) / float(_n)
-                                        ptot = max(tb * _n, 1)
-                                        await on_progress(int(ov * ptot), ptot, sb)
-                                    else:
-                                        await on_progress(db, tb, sb)
-
-                                raw_path_parts = [seg for seg in urlparse(part_u).path.split("/") if seg]
-                                if raw_path_parts and raw_path_parts[-1].lower() == "file" and len(raw_path_parts) >= 2:
-                                    raw_p_name = unquote(raw_path_parts[-2])
-                                elif raw_path_parts:
-                                    raw_p_name = unquote(raw_path_parts[-1])
-                                else:
-                                    raw_p_name = ""
-                                p_hint = raw_p_name if "." in raw_p_name else f"parte_{idx_p:02d}.rar"
-                                if is_mega_url(part_u):
-                                    p_dl = await download_mega_url(
-                                        _validate_external_url(part_u),
-                                        parts_dir,
-                                        cancel_event,
-                                        _gz_part_prog,
-                                        bin_dir,
-                                    )
-                                else:
-                                    p_dl = await _download_host_with_recovery(
-                                        part_u,
-                                        host_hint=identify_file_host(part_u),
-                                        cur_headers=extra_headers,
-                                        cur_filename_hint=p_hint,
-                                        dest_override=parts_dir,
-                                        progress_cb=_gz_part_prog,
-                                    )
-                                head_b = p_dl.read_bytes()[:96].lstrip().lower()
-                                if _looks_like_html_bytes(head_b):
-                                    p_dl.unlink(missing_ok=True)
-                                    raise HtmlInsteadOfFileError(f"la parte {idx_p}/{total_p} devolvió HTML")
-                                part_files.append(p_dl)
-                            def _arc_priority(p: Path) -> tuple[int, int, str]:
-                                low_n = p.name.lower()
-                                is_vol1 = 0 if re.search(r"(?:\.part0*1(?:\.rar|\.exe)?|\.001|\.r00)$", low_n) else 1
-                                is_aux = 1 if re.search(r"(?:^|[\W_])(crack|fix|parche|patch|trainer)(?:$|[\W_])", low_n) else 0
-                                return (is_aux, is_vol1, low_n)
-
-                            part_files.sort(key=_arc_priority)
-                            first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
-                            main_base = re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", first_arc.stem, flags=re.IGNORECASE).lower()
-                            extra_arcs = [
-                                p
-                                for p in part_files
-                                if p != first_arc
-                                and re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", p.stem, flags=re.IGNORECASE).lower() != main_base
-                                and (
-                                    not is_archive_file(p)
-                                    or not re.search(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", p.name, re.IGNORECASE)
-                                )
-                            ]
-                            ext_out, ext_err = await _extract_gamezfull_archive(
-                                first_arc,
-                                cleanup_dir=parts_dir,
-                                extra_files=extra_arcs or None,
-                            )
-                            if ext_out is not None:
-                                return _apply_gz_filename(ext_out)
-                            raise RuntimeError(ext_err or "no se pudo descomprimir el juego multiparte")
-                        except Exception:
-                            shutil.rmtree(parts_dir, ignore_errors=True)
-                            raise
+                        return await _download_gz_multipart(opt.urls, opt.provider.upper())
 
                     single_u = opt.urls[0]
+                    single_host = identify_file_host(single_u)
+                    if single_host in {"transfer", "gofile"} or (single_host == "mega" and "/folder/" in single_u.lower()):
+                        expanded_gz = None
+                        with contextlib.suppress(Exception):
+                            expanded_gz = await expand_host_folder(_validate_external_url(single_u), bin_dir)
+                        if expanded_gz is not None and len(getattr(expanded_gz, "items", []) or []) > 1:
+                            exp_urls = [it.url for it in expanded_gz.items if getattr(it, "url", "")]
+                            exp_names = {
+                                it.url: str(getattr(it, "name", "") or "")
+                                for it in expanded_gz.items
+                                if getattr(it, "url", "") and getattr(it, "name", "")
+                            }
+                            if len(exp_urls) > 1:
+                                return await _download_gz_multipart(
+                                    exp_urls,
+                                    opt.provider.upper(),
+                                    name_overrides=exp_names,
+                                )
+
                     await _emit_stage(f"Descargando {opt.label}...")
                     if is_mega_url(single_u):
                         dl_single = await download_mega_url(
@@ -5415,7 +5454,7 @@ async def download_from_url(
                     else:
                         dl_single = await _download_host_with_recovery(
                             single_u,
-                            host_hint=identify_file_host(single_u),
+                            host_hint=single_host,
                             cur_headers=extra_headers,
                             cur_filename_hint=filename_hint,
                         )
@@ -5431,7 +5470,9 @@ async def download_from_url(
                     continue
 
             tail_gz = " · ".join(gz_errs[:3]) if gz_errs else "sin servidores disponibles"
-            raise RuntimeError(f"No se pudo descargar '{gz_post.title}' desde {pc_site_name} ({tail_gz}).")
+            err_gz = RuntimeError(f"No se pudo descargar '{gz_post.title}' desde {pc_site_name} ({tail_gz}).")
+            setattr(err_gz, "attempted_urls", attempted_gz_urls)
+            raise err_gz
 
     orig_url = url
     host = identify_file_host(url)

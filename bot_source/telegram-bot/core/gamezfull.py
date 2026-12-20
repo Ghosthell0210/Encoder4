@@ -69,7 +69,7 @@ GAMEZFULL_DEFAULT_PASSWORDS: tuple[str, ...] = (
 _SEARCH_CACHE: dict[str, tuple[float, list[GamezfullSearchResult]]] = {}
 _POST_CACHE: dict[str, tuple[float, GamezfullPost]] = {}
 _SEARCH_TTL_SEC = 180.0
-_POST_TTL_SEC = 600.0
+_POST_TTL_SEC = 900.0
 _MAX_CACHE_ENTRIES = 64
 
 _SHARED_AIOHTTP_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = (
@@ -799,6 +799,8 @@ def parse_paste_container_html(
         # Cortar antes de pie de página o scripts de cierre del sitio paste
         inner = re.split(r'<footer\b|<div[^>]+class=["\'][^"\']*(?:footer|sidebar|ads|share)[^"\']*["\']', m_head.group(3), maxsplit=1, flags=re.IGNORECASE)[0]
         tab_lbl = tab_titles.get(tid, "")
+        if "gp-vip-locked" in inner.lower() or "backup accounts" in tab_lbl.lower():
+            continue
         base_ctx = f"{context_hint} {tab_lbl}".strip()
 
         cur_host_lbl = ""
@@ -903,14 +905,14 @@ def _group_download_links(
         )
         is_aux_file = bool(
             re.search(
-                r"(?:^|[/\W_])(crack|fix|parche|patch|trainer)(?:$|[/\W_])",
-                decoded_u,
+                r"(?:^|[/\W_])(crack|crackfix|fix|parche|patch|trainer|update|updates|hotfix|actualizaci[oó]n|dlc)(?:$|[/\W_])",
+                f"{decoded_u} {low_ctx}",
                 re.IGNORECASE,
             )
             and not is_part
         )
 
-        if is_aux_file and not is_explicit_single:
+        if is_aux_file:
             aux_by_provider.setdefault(prov, []).append(u)
             continue
 
@@ -1030,7 +1032,7 @@ def _group_download_links(
                 GamezfullDownloadOption(
                     option_id=oid,
                     provider=aux_prov,
-                    label=f"{_provider_display_label(aux_prov)} · Crack / Extra",
+                    label=f"{_provider_display_label(aux_prov)} · Update / Crack",
                     kind="single",
                     urls=[aux_u],
                     part_count=1,

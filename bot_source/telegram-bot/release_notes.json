@@ -1,20 +1,26 @@
 {
   "latest": {
-    "release_id": "2026.12.20-2",
+    "release_id": "2026.12.20-4",
     "date": "2026-12-20",
-    "title": "Correcciones en música, letras y descargas de redes sociales",
+    "title": "Corrección de ejecución de yt-dlp en /musica y /social",
     "novedades": [],
-    "mejoras": [
-      "Al escribir /musica, /letra o /social sin texto ahora puedes responder directamente con la canción o enlace en el siguiente mensaje sin que se confunda con búsquedas de películas.",
-      "Textos de ayuda y formato corregidos en /musica, /letra y /social para mostrar correctamente las instrucciones."
-    ],
+    "mejoras": [],
     "correcciones": [
-      "Solucionado el error interno que impedía buscar música en /musica y descargar enlaces en /social (Facebook, Instagram, TikTok, X, Pinterest y Reddit).",
-      "Eliminadas las respuestas duplicadas que aparecían al usar /social con un enlace."
+      "Solucionado el error «No such file or directory: '/usr/local/bin/python -m yt_dlp'» que impedía buscar canciones en /musica y descargar enlaces de Facebook e Instagram en /social."
     ],
     "eliminaciones": []
   },
   "history": [
+    {
+      "release_id": "2026.12.20-3",
+      "date": "2026-12-20",
+      "title": "Detector de canciones en videos sociales y descarga en FLAC"
+    },
+    {
+      "release_id": "2026.12.20-2",
+      "date": "2026-12-20",
+      "title": "Correcciones en música, letras y descargas de redes sociales"
+    },
     {
       "release_id": "2026.12.20-1",
       "date": "2026-12-20",

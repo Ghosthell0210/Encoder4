@@ -509,6 +509,32 @@ def ensure_mega_crypto(bin_dir: Path | None = None) -> bool:
     return has_mega_crypto()
 
 
+def has_shazamio() -> bool:
+    return importlib.util.find_spec("shazamio") is not None
+
+
+def ensure_shazamio(bin_dir: Path | None = None) -> bool:
+    """Garantiza shazamio fuera de /tmp para reconocer canciones en videos de redes sociales."""
+    base = _disk_base_dir(bin_dir)
+    _register_local_site_packages(base)
+    if has_shazamio():
+        return True
+    env = build_disk_safe_env(bin_dir)
+    for extra in (["--prefix", str(base / ".local")], ["--user"], []):
+        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, "shazamio"]
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
+            if res.returncode == 0:
+                _register_local_site_packages(base)
+                if has_shazamio():
+                    logger.info("Reconocimiento de canciones (shazamio) listo.")
+                    return True
+        except Exception:
+            logger.warning("Error instalando shazamio con pip", exc_info=True)
+            continue
+    return has_shazamio()
+
+
 def has_tgcrypto() -> bool:
     return importlib.util.find_spec("tgcrypto") is not None
 

@@ -14,6 +14,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shlex
 import shutil
 import tempfile
 from typing import Any
@@ -21,7 +22,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_ffmpeg, ensure_ytdlp
+from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_ffmpeg, ensure_shazamio, ensure_ytdlp
 from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.social_downloader")
@@ -68,6 +69,8 @@ class SocialMediaResult:
     images: list[str] = field(default_factory=list)
     thumbnail_url: str = ""
     source: str = "yt-dlp"
+    track_name: str = ""
+    track_artist: str = ""
 
     @property
     def best_video_url(self) -> str:
@@ -190,6 +193,11 @@ def parse_tikwm_response(payload: dict[str, Any], original_url: str) -> SocialMe
         play = ""
         hdplay = ""
 
+    music_info = data.get("music_info") if isinstance(data.get("music_info"), dict) else {}
+    raw_track = str(music_info.get("title") or "").strip()
+    raw_artist = str(music_info.get("author") or "").strip()
+    track_name, track_artist = _clean_detected_song_meta(raw_track, raw_artist)
+
     return SocialMediaResult(
         platform="tiktok",
         url=original_url,
@@ -202,6 +210,8 @@ def parse_tikwm_response(payload: dict[str, Any], original_url: str) -> SocialMe
         images=images,
         thumbnail_url=cover,
         source="tikwm",
+        track_name=track_name,
+        track_artist=track_artist,
     )
 
 
@@ -221,8 +231,11 @@ async def _run_ytdlp_social(args: list[str], bin_dir: Path, timeout: float = 60.
     ytdlp_bin = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if not ytdlp_bin:
         return 1, "", "yt-dlp no está disponible en el servidor."
+    ytdlp_parts = shlex.split(ytdlp_bin)
+    if not ytdlp_parts:
+        return 1, "", "yt-dlp no está disponible en el servidor."
     env = build_disk_safe_env(bin_dir)
-    cmd = [ytdlp_bin, "--no-warnings", "--no-check-certificates", *args]
+    cmd = [*ytdlp_parts, "--no-warnings", "--no-check-certificates", *args]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         env=env,
@@ -285,6 +298,11 @@ def _parse_ytdlp_social_json(stdout_text: str, platform: str, original_url: str)
     if not video_url and not images and first.get("formats"):
         video_url = original_url
 
+    track_name, track_artist = _clean_detected_song_meta(
+        str(first.get("track") or "").strip(),
+        str(first.get("artist") or first.get("creator") or "").strip(),
+    )
+
     return SocialMediaResult(
         platform=platform,
         url=original_url,
@@ -295,6 +313,8 @@ def _parse_ytdlp_social_json(stdout_text: str, platform: str, original_url: str)
         images=images[:MAX_GALLERY_ITEMS],
         thumbnail_url=thumb,
         source="yt-dlp",
+        track_name=track_name,
+        track_artist=track_artist,
     )
 
 
@@ -426,51 +446,122 @@ async def download_social_video(result: SocialMediaResult, dest_dir: Path, bin_d
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-async def download_social_audio_mp3(result: SocialMediaResult, dest_dir: Path, bin_dir: Path) -> Path:
-    """Descarga o extrae únicamente el audio en formato MP3."""
+_GENERIC_AUDIO_LABELS = (
+    "original audio",
+    "original sound",
+    "audio original",
+    "sonido original",
+    "som original",
+    "son original",
+    "originalton",
+)
+
+
+def _clean_detected_song_meta(raw_track: str, raw_artist: str = "") -> tuple[str, str]:
+    track = " ".join((raw_track or "").strip().split())
+    artist = " ".join((raw_artist or "").strip().split())
+    if not track:
+        return "", ""
+    low = track.lower()
+    if any(g in low for g in _GENERIC_AUDIO_LABELS):
+        return "", ""
+    return track[:120], artist[:100]
+
+
+def parse_shazam_response(raw: Any) -> dict[str, str] | None:
+    """Extrae título, artista, álbum y portada de la respuesta JSON de ShazamIO."""
+    if not isinstance(raw, dict):
+        return None
+    track = raw.get("track")
+    if not isinstance(track, dict):
+        return None
+    title = str(track.get("title") or "").strip()
+    if not title:
+        return None
+    artist = str(track.get("subtitle") or "").strip()
+    album = ""
+    for sec in track.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        for md in sec.get("metadata") or []:
+            if isinstance(md, dict) and str(md.get("title") or "").lower() == "album":
+                album = str(md.get("text") or "").strip()
+                break
+        if album:
+            break
+    images = track.get("images") if isinstance(track.get("images"), dict) else {}
+    cover = str(images.get("coverarthq") or images.get("coverart") or "").strip()
+    return {
+        "title": title[:120],
+        "artist": artist[:100],
+        "album": album[:100],
+        "cover_url": cover,
+        "source": "shazam",
+    }
+
+
+async def _fetch_social_raw_audio(result: SocialMediaResult, work_dir: Path, bin_dir: Path) -> Path:
+    src_path: Path | None = None
+    if result.audio_url:
+        try:
+            src_path = await _stream_download_url(
+                result.audio_url,
+                work_dir / "raw_audio",
+                referer="https://www.tiktok.com/" if result.platform == "tiktok" else "",
+            )
+        except Exception as exc:
+            logger.debug("Descarga directa de audio social falló: %s", exc)
+
+    if src_path is None:
+        safe_url = _validate_external_url(result.url)
+        rc, _out, err = await _run_ytdlp_social(
+            [
+                "--no-playlist",
+                "-f",
+                "bestaudio/best",
+                "-o",
+                str(work_dir / "audio.%(ext)s"),
+                safe_url,
+            ],
+            bin_dir,
+            timeout=150.0,
+        )
+        if rc != 0:
+            raise RuntimeError(_friendly_social_error(err, result.platform))
+        found = [p for p in work_dir.iterdir() if p.is_file() and p.stat().st_size > 0]
+        if not found:
+            raise RuntimeError("No se pudo extraer audio de la publicación.")
+        src_path = found[0]
+    return src_path
+
+
+async def download_social_audio(
+    result: SocialMediaResult,
+    dest_dir: Path,
+    bin_dir: Path,
+    fmt: str = "mp3",
+) -> Path:
+    """Descarga o extrae el audio del video social en MP3 (192k) o FLAC sin pérdida."""
+    target_fmt = (fmt or "mp3").strip().lower().lstrip(".")
+    if target_fmt not in {"mp3", "flac"}:
+        target_fmt = "mp3"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    final_path = dest_dir / sanitize_social_filename(result.title, result.platform, "mp3")
+    final_path = dest_dir / sanitize_social_filename(result.title, result.platform, target_fmt)
     work_dir = Path(tempfile.mkdtemp(prefix="soca_", dir=str(dest_dir)))
     try:
-        src_path: Path | None = None
-        if result.audio_url:
-            try:
-                src_path = await _stream_download_url(
-                    result.audio_url,
-                    work_dir / "raw_audio",
-                    referer="https://www.tiktok.com/" if result.platform == "tiktok" else "",
-                )
-            except Exception as exc:
-                logger.debug("Descarga directa de audio social falló: %s", exc)
-
-        if src_path is None:
-            safe_url = _validate_external_url(result.url)
-            rc, _out, err = await _run_ytdlp_social(
-                [
-                    "--no-playlist",
-                    "-f",
-                    "bestaudio/best",
-                    "-o",
-                    str(work_dir / "audio.%(ext)s"),
-                    safe_url,
-                ],
-                bin_dir,
-                timeout=150.0,
-            )
-            if rc != 0:
-                raise RuntimeError(_friendly_social_error(err, result.platform))
-            found = [p for p in work_dir.iterdir() if p.is_file() and p.stat().st_size > 0]
-            if not found:
-                raise RuntimeError("No se pudo extraer audio de la publicación.")
-            src_path = found[0]
-
+        src_path = await _fetch_social_raw_audio(result, work_dir, bin_dir)
         ffmpeg_bin, _ = await asyncio.to_thread(ensure_ffmpeg, bin_dir)
         if not ffmpeg_bin:
-            raise RuntimeError("FFmpeg no está disponible para convertir a MP3.")
+            raise RuntimeError(f"FFmpeg no está disponible para convertir a {target_fmt.upper()}.")
+        codec_args = (
+            ["-c:a", "flac"]
+            if target_fmt == "flac"
+            else ["-c:a", "libmp3lame", "-b:a", "192k"]
+        )
         cmd = [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(src_path), "-vn",
-            "-c:a", "libmp3lame", "-b:a", "192k",
+            *codec_args,
             str(final_path),
         ]
         proc = await asyncio.create_subprocess_exec(
@@ -479,14 +570,91 @@ async def download_social_audio_mp3(result: SocialMediaResult, dest_dir: Path, b
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            _o, ff_err = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+            _o, ff_err = await asyncio.wait_for(proc.communicate(), timeout=150.0)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            raise RuntimeError("La conversión a MP3 tardó demasiado.")
+            raise RuntimeError(f"La conversión a {target_fmt.upper()} tardó demasiado.")
         if proc.returncode != 0 or not final_path.is_file() or final_path.stat().st_size == 0:
             raise RuntimeError(ff_err.decode("utf-8", errors="replace").strip()[:200] or "Error convirtiendo audio.")
         return final_path
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def download_social_audio_mp3(result: SocialMediaResult, dest_dir: Path, bin_dir: Path) -> Path:
+    """Descarga o extrae únicamente el audio en formato MP3."""
+    return await download_social_audio(result, dest_dir, bin_dir, fmt="mp3")
+
+
+async def identify_song_in_social_media(
+    result: SocialMediaResult,
+    bin_dir: Path,
+    *,
+    sample_sec: int = 12,
+) -> dict[str, str] | None:
+    """Identifica la canción que suena en un video social (metadatos primero, luego huella Shazam)."""
+    # 1. Revisar metadatos nativos del Reel / video (instantáneo, sin bajar el archivo).
+    if result.track_name:
+        return {
+            "title": result.track_name,
+            "artist": result.track_artist,
+            "album": "",
+            "cover_url": result.thumbnail_url,
+            "source": "metadata",
+        }
+
+    # 2. Reconocimiento por huella de audio (ShazamIO sin clave API).
+    if not await asyncio.to_thread(ensure_shazamio, bin_dir):
+        raise RuntimeError(
+            "No se pudo instalar el módulo de reconocimiento de canciones (shazamio) en el servidor."
+        )
+
+    work_dir = Path(tempfile.mkdtemp(prefix="socid_"))
+    try:
+        src_path = await _fetch_social_raw_audio(result, work_dir, bin_dir)
+        ffmpeg_bin, _ = await asyncio.to_thread(ensure_ffmpeg, bin_dir)
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg no está disponible para analizar el audio del video.")
+
+        clip_path = work_dir / "sample.mp3"
+        start_offset = "4" if int(result.duration_sec or 0) >= 20 else "0"
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", start_offset,
+            "-i", str(src_path),
+            "-t", str(max(5, min(sample_sec, 18))),
+            "-vn", "-ac", "1", "-ar", "44100",
+            "-c:a", "libmp3lame", "-b:a", "128k",
+            str(clip_path),
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError("La extracción de muestra de audio tardó demasiado.")
+
+        target_sample = clip_path if clip_path.is_file() and clip_path.stat().st_size > 1024 else src_path
+
+        from shazamio import Shazam  # type: ignore
+
+        raw_out: Any = None
+        if hasattr(Shazam, "__aenter__"):
+            async with Shazam() as shazam:
+                raw_out = await shazam.recognize(str(target_sample))
+        else:
+            shazam = Shazam()
+            if hasattr(shazam, "recognize"):
+                raw_out = await shazam.recognize(str(target_sample))
+            elif hasattr(shazam, "recognize_song"):
+                raw_out = await shazam.recognize_song(str(target_sample))
+        return parse_shazam_response(raw_out)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 

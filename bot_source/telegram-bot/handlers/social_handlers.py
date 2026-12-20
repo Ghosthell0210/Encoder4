@@ -21,9 +21,10 @@ from core.music_tools import format_duration
 from core.social_downloader import (
     MAX_GALLERY_ITEMS,
     SocialMediaResult,
-    download_social_audio_mp3,
+    download_social_audio,
     download_social_gallery,
     download_social_video,
+    identify_song_in_social_media,
     is_social_url,
     resolve_social_media,
 )
@@ -82,8 +83,14 @@ def build_social_keyboard(tok: str, item: SocialMediaResult) -> InlineKeyboardMa
         cnt = min(len(item.images), MAX_GALLERY_ITEMS)
         rows.append([InlineKeyboardButton(f"🖼️ Enviar galería ({cnt})", callback_data=f"soc:gal:{tok}")])
     if item.has_audio:
-        rows.append([InlineKeyboardButton("🎵 Solo audio MP3", callback_data=f"soc:aud:{tok}")])
+        rows.append(
+            [
+                InlineKeyboardButton("🎵 Audio MP3", callback_data=f"soc:aud:{tok}"),
+                InlineKeyboardButton("💿 Audio FLAC", callback_data=f"soc:flac:{tok}"),
+            ]
+        )
     if item.has_video or item.has_audio:
+        rows.append([InlineKeyboardButton("🎶 Buscar canción del video", callback_data=f"soc:id:{tok}")])
         save_mode = "svid" if item.has_video else "saud"
         rows.append([InlineKeyboardButton("💾 Guardar en /ls", callback_data=f"soc:{save_mode}:{tok}")])
     rows.append([InlineKeyboardButton("✖️ Cerrar", callback_data=f"soc:close:{tok}")])
@@ -260,16 +267,18 @@ def register_social_handlers(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             return
 
-        if action in {"aud", "saud"}:
+        if action in {"aud", "flac", "saud"}:
             save_ls = action == "saud"
-            await query.answer("Extrayendo audio MP3...")
-            status = await safe_reply_text(query.message, "🎵 **Extrayendo audio MP3...**")
+            fmt = "flac" if action == "flac" else "mp3"
+            fmt_upper = fmt.upper()
+            await query.answer(f"Extrayendo audio {fmt_upper}...")
+            status = await safe_reply_text(query.message, f"🎵 **Extrayendo audio {fmt_upper}...**")
             try:
-                mp3_path = await download_social_audio_mp3(item, tmp_dir, config.bin_dir)
+                audio_path = await download_social_audio(item, tmp_dir, config.bin_dir, fmt=fmt)
                 if save_ls:
-                    dest = unique_workspace_path(config.workspace_dir, mp3_path.name)
+                    dest = unique_workspace_path(config.workspace_dir, audio_path.name)
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(mp3_path), str(dest))
+                    shutil.move(str(audio_path), str(dest))
                     size_mb = dest.stat().st_size / (1024 * 1024)
                     await safe_edit_text(
                         status,
@@ -277,10 +286,10 @@ def register_social_handlers(
                     )
                     return
 
-                await safe_edit_text(status, "⬆️ **Subiendo audio MP3 a Telegram...**")
+                await safe_edit_text(status, f"⬆️ **Subiendo audio {fmt_upper} a Telegram...**")
                 await app.send_audio(
                     chat_id=query.message.chat.id,
-                    audio=str(mp3_path),
+                    audio=str(audio_path),
                     title=(item.title or "Audio social")[:64],
                     performer=(item.author or item.platform_label)[:64],
                     duration=int(item.duration_sec or 0),
@@ -292,6 +301,113 @@ def register_social_handlers(
                 await safe_edit_text(status, f"❌ `{safe_code(str(exc), 220)}`")
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+            return
+
+        if action == "id":
+            await query.answer("Identificando canción...")
+            status = await safe_reply_text(
+                query.message,
+                "🎶 <b>Buscando qué canción suena en el video...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                found_song = await identify_song_in_social_media(item, config.bin_dir)
+            except Exception as exc:
+                logger.warning("Error identificando canción social (%s): %s", item.url, exc)
+                await safe_edit_text(
+                    status,
+                    f"❌ No se pudo analizar la canción del video: <code>{html.escape(str(exc)[:220])}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            if not found_song or not found_song.get("title"):
+                await safe_edit_text(
+                    status,
+                    "🤷‍♂️ <b>No se detectó una canción conocida en este video.</b>\n"
+                    "Puede ser audio original o voz sin música. Igual puedes extraerlo con <b>Audio MP3</b> o <b>Audio FLAC</b>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            song_title = found_song["title"]
+            song_artist = found_song.get("artist", "")
+            song_album = found_song.get("album", "")
+            song_cover = found_song.get("cover_url", "")
+            det_lbl = "metadatos del video" if found_song.get("source") == "metadata" else "reconocimiento de audio"
+            song_query = f"{song_artist} {song_title}".strip()
+
+            await safe_edit_text(
+                status,
+                f"✅ <b>Canción detectada</b> <i>({det_lbl})</i>:\n"
+                f"🎵 <b>{html.escape(song_title)}</b>"
+                + (f"\n🎤 {html.escape(song_artist)}" if song_artist else "")
+                + "\n\n<i>Buscando opciones de descarga (MP3, M4A, Opus, FLAC y letra)...</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                from core.music_tools import search_music
+                from handlers.music_handlers import (
+                    _format_track_card,
+                    _store_track,
+                    build_music_track_keyboard,
+                )
+
+                tracks = await search_music(song_query, config.bin_dir, limit=5)
+            except Exception as exc:
+                logger.warning("Error buscando canción detectada (%s): %s", song_query, exc)
+                await safe_edit_text(
+                    status,
+                    f"✅ <b>Canción detectada:</b> {html.escape(song_query)}\n"
+                    f"Usa <code>/musica {html.escape(song_query)}</code> para descargarla en MP3 o FLAC.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            if not tracks:
+                await safe_edit_text(
+                    status,
+                    f"✅ <b>Canción detectada:</b> {html.escape(song_query)}\n"
+                    f"⚠️ No encontré descarga directa; prueba con <code>/musica {html.escape(song_title)}</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            best = tracks[0]
+            if song_cover:
+                best.thumbnail_url = song_cover
+            if song_album and not best.album:
+                best.album = song_album
+            tid = _store_track(best, query.from_user.id)
+            card_text = (
+                f"🔎 <i>Detectada por {det_lbl}</i>\n"
+                + _format_track_card(best)
+            )
+            kb = build_music_track_keyboard(tid)
+            if best.thumbnail_url:
+                try:
+                    with contextlib.suppress(Exception):
+                        await status.delete()
+                    await app.send_photo(
+                        chat_id=query.message.chat.id,
+                        photo=best.thumbnail_url,
+                        caption=card_text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                    )
+                    return
+                except Exception:
+                    pass
+            await safe_edit_text(
+                status,
+                card_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
             return
 
         shutil.rmtree(tmp_dir, ignore_errors=True)

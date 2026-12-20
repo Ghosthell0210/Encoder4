@@ -135,7 +135,10 @@ def build_music_track_keyboard(tid: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📝 Ver letra", callback_data=f"mus:lyr:{tid}"),
-                InlineKeyboardButton("💾 Guardar MP3 en /ls", callback_data=f"mus:save:{tid}:mp3"),
+            ],
+            [
+                InlineKeyboardButton("💾 Guardar MP3 /ls", callback_data=f"mus:save:{tid}:mp3"),
+                InlineKeyboardButton("💾 Guardar FLAC /ls", callback_data=f"mus:save:{tid}:flac"),
             ],
             [
                 InlineKeyboardButton("✖️ Cerrar", callback_data=f"mus:tclose:{tid}"),

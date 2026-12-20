@@ -15,6 +15,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shlex
 import shutil
 import tempfile
 from typing import Any
@@ -342,8 +343,11 @@ async def _run_ytdlp_cmd(args: list[str], bin_dir: Path, timeout: float = 45.0) 
     ytdlp_bin = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if not ytdlp_bin:
         return 1, "", "yt-dlp no está disponible en el servidor."
+    ytdlp_parts = shlex.split(ytdlp_bin)
+    if not ytdlp_parts:
+        return 1, "", "yt-dlp no está disponible en el servidor."
     env = build_disk_safe_env(bin_dir)
-    cmd = [ytdlp_bin, "--no-warnings", "--no-check-certificates", *args]
+    cmd = [*ytdlp_parts, "--no-warnings", "--no-check-certificates", *args]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         env=env,

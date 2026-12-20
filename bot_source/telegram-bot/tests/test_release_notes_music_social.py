@@ -339,16 +339,79 @@ class TestSyncBootstrapRegression(unittest.IsolatedAsyncioTestCase):
             async def communicate(self):
                 return (b"", b"")
 
+        mock_exec = AsyncMock(return_value=_FakeProc())
         with (
-            patch.object(music_tools, "ensure_ytdlp", return_value="/usr/bin/yt-dlp"),
-            patch.object(music_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeProc())),
-            patch.object(social_downloader, "ensure_ytdlp", return_value="/usr/bin/yt-dlp"),
-            patch.object(social_downloader.asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeProc())),
+            patch.object(music_tools, "ensure_ytdlp", return_value="/usr/local/bin/python -m yt_dlp"),
+            patch.object(social_downloader, "ensure_ytdlp", return_value="/usr/local/bin/python -m yt_dlp"),
+            patch("asyncio.create_subprocess_exec", mock_exec),
         ):
             rc1, _, _ = await music_tools._run_ytdlp_cmd(["--version"], Path("."))
             rc2, _, _ = await social_downloader._run_ytdlp_social(["--version"], Path("."))
         self.assertEqual(rc1, 0)
         self.assertEqual(rc2, 0)
+        self.assertEqual(len(mock_exec.call_args_list), 2)
+        self.assertEqual(list(mock_exec.call_args_list[0].args[:3]), ["/usr/local/bin/python", "-m", "yt_dlp"])
+        self.assertEqual(list(mock_exec.call_args_list[1].args[:3]), ["/usr/local/bin/python", "-m", "yt_dlp"])
+
+    async def test_social_song_detection_metadata_shazam_and_flac_keyboard(self) -> None:
+        from core.social_downloader import (
+            SocialMediaResult,
+            _clean_detected_song_meta,
+            identify_song_in_social_media,
+            parse_shazam_response,
+        )
+
+        # Ignorar etiquetas genéricas de audio original.
+        self.assertEqual(_clean_detected_song_meta("Audio original - user", "user"), ("", ""))
+        self.assertEqual(_clean_detected_song_meta("Original Sound", "x"), ("", ""))
+        self.assertEqual(_clean_detected_song_meta("In the End", "Linkin Park"), ("In the End", "Linkin Park"))
+
+        # Parseo de respuesta ShazamIO.
+        parsed = parse_shazam_response(
+            {
+                "track": {
+                    "title": "Numb",
+                    "subtitle": "Linkin Park",
+                    "images": {"coverarthq": "https://cdn.example/numb.jpg"},
+                    "sections": [{"metadata": [{"title": "Album", "text": "Meteora"}]}],
+                }
+            }
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["title"], "Numb")
+        self.assertEqual(parsed["artist"], "Linkin Park")
+        self.assertEqual(parsed["album"], "Meteora")
+        self.assertEqual(parsed["source"], "shazam")
+
+        # Si el video de Facebook/Instagram ya trae metadatos, no necesita descargar audio.
+        fb_item = SocialMediaResult(
+            platform="facebook",
+            url="https://www.facebook.com/reel/123",
+            title="Reel demo",
+            video_url="https://cdn.example/v.mp4",
+            track_name="In the End",
+            track_artist="Linkin Park",
+        )
+        detected = await identify_song_in_social_media(fb_item, Path("."))
+        self.assertIsNotNone(detected)
+        assert detected is not None
+        self.assertEqual(detected["source"], "metadata")
+        self.assertEqual(detected["title"], "In the End")
+
+        # Teclado de /social incluye FLAC y Buscar canción del video (<= 64 bytes UTF-8).
+        kb = build_social_keyboard("abcd1234", fb_item)
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
+        self.assertIn("💿 Audio FLAC", labels)
+        self.assertIn("🎶 Buscar canción del video", labels)
+        _assert_all_callbacks_fit(kb)
+
+        # Teclado de /musica incluye Guardar FLAC /ls.
+        mkb = build_music_track_keyboard("abcd1234")
+        mlabels = [btn.text for row in mkb.inline_keyboard for btn in row]
+        self.assertIn("💿 FLAC", mlabels)
+        self.assertIn("💾 Guardar FLAC /ls", mlabels)
+        _assert_all_callbacks_fit(mkb)
 
 
 if __name__ == "__main__":

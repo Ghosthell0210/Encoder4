@@ -1480,6 +1480,150 @@ class TestPerformanceOptimizations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(yd_res.direct_url, "https://downloader.disk.yandex.ru/disk/real.rar")
             self.assertEqual(yd_res.size_bytes, 5000)
 
+    async def test_new_wave_download_hosts_and_extractor_fixes(self) -> None:
+        import json
+        from core import host_extractors, ui_helpers
+
+        expected_hosts = {
+            "https://1drv.ms/u/s!AbCdEfGh": "onedrive",
+            "https://onedrive.live.com/download?resid=123": "onedrive",
+            "https://www.filemail.com/d/abc123def": "filemail",
+            "https://wetransfer.com/downloads/abc/def": "wetransfer",
+            "https://we.tl/t-abcd1234": "wetransfer",
+            "https://files.fm/u/abc123": "filesfm",
+            "https://fileditchfiles.me/file.php?f=/abc/game.rar": "fileditch",
+            "https://www.fireload.com/abc123/game.rar": "fireload",
+            "https://www.sendspace.com/file/abc123": "sendspace",
+            "https://filetransfer.io/data-package/abc123": "filetransfer",
+            "https://fastupload.io/abc123/file.zip": "fastupload",
+            "https://ufile.io/abc123": "ufile",
+            "https://uploadfiles.io/abc123": "ufile",
+            "https://10.gigafile.nu/1234-abcde": "gigafile",
+            "https://sharemods.com/abc123/mod.zip.html": "sharemods",
+            "https://uploadrar.com/abc123": "uploadrar",
+            "https://dailyuploads.net/abc123": "dailyuploads",
+            "https://drop.download/abc123": "dropdownload",
+            "https://devuploads.com/abc123": "devuploads",
+            "https://racaty.io/abc123": "racaty",
+            "https://douploads.net/abc123": "douploads",
+            "https://www.file-upload.net/download-123/a.zip.html": "fileupload",
+            "https://upfiles.com/abc123": "upfiles",
+            "https://0x0.st/abc.bin": "directbin",
+            "https://uguu.se/abc.mp4": "directbin",
+            "https://pomf2.lain.la/f/abc.mkv": "directbin",
+            "https://raw.githubusercontent.com/user/repo/main/app.apk": "directbin",
+            "https://sourceforge.net/projects/demo/files/app.zip/download": "sourceforge",
+            "https://downloads.sourceforge.net/project/demo/app.zip": "sourceforge",
+            "https://huggingface.co/org/model/blob/main/weights.bin": "huggingface",
+            "https://huggingface.co/org/model/resolve/main/weights.bin": "huggingface",
+            "https://doodstream.com/d/abc123": "doodstream",
+            "https://d0000d.com/e/abc123": "doodstream",
+            "https://streamwish.to/f/abc123": "streamwish",
+            "https://vidhidepro.com/v/abc123": "vidhide",
+            "https://vidoza.net/abc123.html": "vidoza",
+            "https://lulustream.com/d/abc123": "lulustream",
+            "https://1024terabox.com/s/1AbCdEf": "terabox",
+            "https://mixdrop.bz/f/abc123": "mixdrop",
+            "https://streamtape.xyz/v/abc123": "streamtape",
+            "https://filemoon.in/e/abc123": "filemoon",
+        }
+        for sample_u, exp_h in expected_hosts.items():
+            self.assertEqual(host_extractors.identify_file_host(sample_u), exp_h, msg=sample_u)
+
+        # Path guards: non-file pages on SourceForge and HuggingFace return None
+        self.assertIsNone(host_extractors.identify_file_host("https://sourceforge.net/projects/demo/"))
+        self.assertIsNone(host_extractors.identify_file_host("https://huggingface.co/org/model"))
+
+        # HuggingFace /blob/ -> /resolve/
+        hf_res = await host_extractors.resolve_host_link("https://huggingface.co/org/model/blob/main/weights.bin")
+        assert hf_res is not None
+        self.assertEqual(hf_res.direct_url, "https://huggingface.co/org/model/resolve/main/weights.bin")
+        self.assertEqual(hf_res.filename, "weights.bin")
+
+        # SourceForge appends /download and resolves redirected binary
+        with patch.object(
+            host_extractors,
+            "_probe_direct_binary",
+            AsyncMock(return_value=(True, 200, "https://altushost.dl.sourceforge.net/project/demo/app.zip", 4096, "app.zip")),
+        ):
+            sf_res = await host_extractors.resolve_host_link("https://sourceforge.net/projects/demo/files/app.zip")
+            assert sf_res is not None
+            self.assertEqual(sf_res.size_bytes, 4096)
+            self.assertEqual(sf_res.filename, "app.zip")
+
+        # Filemail single + multi-file folder expansion
+        fm_json = json.dumps({
+            "subject": "Pack Demo",
+            "files": [
+                {"name": "part1.rar", "size": 1000, "downloadurl": "https://cdn.filemail.com/f1"},
+                {"name": "part2.rar", "size": 2000, "downloadurl": "https://cdn.filemail.com/f2"},
+            ],
+        })
+        with patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(200, fm_json, {}, ""))):
+            fm_res = await host_extractors.resolve_host_link("https://www.filemail.com/d/abc123def")
+            assert fm_res is not None
+            self.assertEqual(fm_res.filename, "part2.rar")
+            self.assertEqual(fm_res.direct_url, "https://cdn.filemail.com/f2")
+            fm_folder = await host_extractors.expand_host_folder("https://www.filemail.com/d/abc123def")
+            assert fm_folder is not None
+            self.assertEqual(len(fm_folder.items), 2)
+            self.assertEqual(fm_folder.title, "Pack Demo")
+
+        # OneDrive direct binary share API
+        with patch.object(
+            host_extractors,
+            "_probe_direct_binary",
+            AsyncMock(return_value=(True, 200, "https://public.dm.files.1drv.com/file.iso", 99999, "file.iso")),
+        ):
+            od_res = await host_extractors.resolve_host_link("https://1drv.ms/u/s!AbCdEfGh")
+            assert od_res is not None
+            self.assertEqual(od_res.filename, "file.iso")
+            self.assertEqual(od_res.size_bytes, 99999)
+
+        # Sendspace button extraction
+        ss_html = '<a id="download_button" href="https://fs05.sendspace.com/dl/tok123/game.zip">DL</a>'
+        with patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(200, ss_html, {}, "https://www.sendspace.com/file/abc123"))):
+            ss_res = await host_extractors.resolve_host_link("https://www.sendspace.com/file/abc123")
+            assert ss_res is not None
+            self.assertEqual(ss_res.direct_url, "https://fs05.sendspace.com/dl/tok123/game.zip")
+            self.assertEqual(ss_res.filename, "game.zip")
+
+        # XFSS form action bug fix: must use action from POST form, not an earlier /search form
+        xfss_html = (
+            '<form action="/search" method="get"><input name="q" value=""></form>'
+            '<form method="post" action="/real-dl">'
+            '<input type="hidden" name="op" value="download1">'
+            '<input type="hidden" name="id" value="abc123">'
+            '</form>'
+        )
+        posted_urls: list[str] = []
+
+        async def _fake_post(u: str, data: dict[str, str], headers=None, allow_redirects=False):
+            posted_urls.append(u)
+            return (302, "", {"location": "https://dl.sharemods.com/abc123/mod.zip"}, u)
+
+        with (
+            patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(200, xfss_html, {}, "https://sharemods.com/abc123/mod.zip.html"))),
+            patch.object(host_extractors, "_http_post_form_text", side_effect=_fake_post),
+        ):
+            xm_res = await host_extractors.resolve_host_link("https://sharemods.com/abc123/mod.zip.html")
+            assert xm_res is not None
+            self.assertEqual(posted_urls, ["https://sharemods.com/real-dl"])
+            self.assertEqual(xm_res.direct_url, "https://dl.sharemods.com/abc123/mod.zip")
+
+        # Filebin skips /archive and /zip links when picking a single file
+        fb_html = '<a href="/bin123/archive">zip all</a><a href="/bin123/patch.7z">patch.7z</a>'
+        with patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(200, fb_html, {}, "https://filebin.net/bin123"))):
+            fb_res = await host_extractors.resolve_host_link("https://filebin.net/bin123")
+            assert fb_res is not None
+            self.assertEqual(fb_res.filename, "patch.7z")
+
+        # Verify /help sites card stays under Telegram limit and lists new hosts
+        help_sites = ui_helpers.format_help_card("sites", is_owner=False)
+        self.assertLess(len(help_sites), 4000)
+        for kw in ("OneDrive", "WeTransfer", "Filemail", "ShareMods", "SourceForge", "HuggingFace", "Doodstream", "Fireload"):
+            self.assertIn(kw, help_sites)
+
 
 if __name__ == "__main__":
     unittest.main()

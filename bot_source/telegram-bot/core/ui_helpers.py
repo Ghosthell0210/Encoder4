@@ -465,14 +465,17 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
             "🎮 **Juegos PC, APKs y Libros:**\n"
             "`DODI Repacks` · `Gamezfull` · `Uptodown` · `APKPure` · `Open Library` · `Google Books` · `Gutenberg`\n\n"
             "☁️ **Servidores de Descarga (Archivos y Carpetas):**\n"
-            "`MediaFire` · `Mega.nz` · `Google Drive` · `Pixeldrain` · `GoFile` · `Buzzheavier` · `FuckingFast` · "
+            "`MediaFire` · `Mega.nz` · `Google Drive` · `OneDrive` · `Pixeldrain` · `GoFile` · `Buzzheavier` · `FuckingFast` · "
             "`1Fichier` · `TeraBox` · `Dropbox` · `Yandex Disk` · `Krakenfiles` · `Qiwi` · `Bunkr` · `DataNodes` · "
-            "`MegaUp` · `VikingFile` · `Transfer.it` · `Send.cm` · `Workupload` · `ModsFire` · `Akirabox` · "
-            "`Ranoz` · `Rootz` · `1Cloudfile` · `Hexload` · `UsersDrive` · `Uploady` · `DesiUpload` · `Bowfile` · "
-            "`SwissTransfer` · `UploadHaven` · `Catbox` · `TmpFiles` · `Filebin` · `Archive.org`\n\n"
+            "`MegaUp` · `VikingFile` · `Transfer.it` · `WeTransfer` · `Filemail` · `SwissTransfer` · `Files.fm` · "
+            "`FileDitch` · `Fireload` · `Sendspace` · `Send.cm` · `ShareMods` · `UploadRar` · `DailyUploads` · "
+            "`Drop.download` · `DevUploads` · `Racaty` · `Douploads` · `File-Upload` · `Upfiles` · `Workupload` · "
+            "`ModsFire` · `Akirabox` · `Ranoz` · `Rootz` · `1Cloudfile` · `Hexload` · `UsersDrive` · `Uploady` · "
+            "`DesiUpload` · `Bowfile` · `FileTransfer.io` · `Fastupload.io` · `Ufile.io` · `GigaFile` · `UploadHaven` · "
+            "`Catbox` · `TmpFiles` · `Filebin` · `0x0.st` · `Uguu` · `Pomf2` · `Archive.org` · `SourceForge` · `HuggingFace` · `GitHub Raw`\n\n"
             "▶️ **Video, Streaming y Redes:**\n"
-            "`YouTube` · `Streamtape` · `MixDrop` · `Voe.sx` · `Filemoon` · `VideoApp` · `HLS/M3U8` · "
-            "`Magnets/Torrents` · sitios de `yt-dlp` y detección web automática"
+            "`YouTube` · `Streamtape` · `MixDrop` · `Voe.sx` · `Filemoon` · `Doodstream` · `StreamWish` · `VidHide` · "
+            "`Vidoza` · `LuluStream` · `VideoApp` · `HLS/M3U8` · `Magnets/Torrents` · sitios de `yt-dlp` y detección web automática"
         )
     if cat == "search":
         return (
@@ -831,7 +834,30 @@ _SERVER_PROVIDER_NAMES: dict[str, str] = {
     "uploady": "Uploady",
     "desiupload": "DesiUpload",
     "bowfile": "BowFile",
+    "sharemods": "ShareMods",
+    "uploadrar": "UploadRar",
+    "dailyuploads": "DailyUploads",
+    "dropdownload": "Drop.download",
+    "devuploads": "DevUploads",
+    "racaty": "Racaty",
+    "douploads": "Douploads",
+    "fileupload": "File-Upload",
+    "upfiles": "Upfiles",
     "swisstransfer": "SwissTransfer",
+    "wetransfer": "WeTransfer",
+    "filemail": "Filemail",
+    "filesfm": "Files.fm",
+    "fileditch": "FileDitch",
+    "fireload": "Fireload",
+    "sendspace": "Sendspace",
+    "filetransfer": "FileTransfer.io",
+    "fastupload": "Fastupload.io",
+    "ufile": "Ufile.io",
+    "gigafile": "GigaFile",
+    "onedrive": "OneDrive",
+    "sourceforge": "SourceForge",
+    "huggingface": "HuggingFace",
+    "directbin": "Directo",
     "uploadhaven": "UploadHaven",
     "catbox": "Catbox",
     "tmpfiles": "TmpFiles",
@@ -840,6 +866,11 @@ _SERVER_PROVIDER_NAMES: dict[str, str] = {
     "mixdrop": "MixDrop",
     "voe": "VOE",
     "filemoon": "Filemoon",
+    "doodstream": "Doodstream",
+    "streamwish": "StreamWish",
+    "vidhide": "VidHide",
+    "vidoza": "Vidoza",
+    "lulustream": "LuluStream",
     "embed": "Embeds",
     "magnet": "Magnet",
 }

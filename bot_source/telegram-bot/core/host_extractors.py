@@ -145,7 +145,11 @@ def identify_file_host(url: str) -> str | None:
         "terabox.com": "terabox",
         "teraboxapp.com": "terabox",
         "terabox.app": "terabox",
+        "terabox.club": "terabox",
+        "terabox.fun": "terabox",
+        "teraboxlink.com": "terabox",
         "1024tera.com": "terabox",
+        "1024terabox.com": "terabox",
         "4funbox.com": "terabox",
         "mirrobox.com": "terabox",
         "nephobox.com": "terabox",
@@ -173,28 +177,110 @@ def identify_file_host(url: str) -> str | None:
         "uploady.io": "uploady",
         "desiupload.co": "desiupload",
         "bowfile.com": "bowfile",
+        "sharemods.com": "sharemods",
+        "uploadrar.com": "uploadrar",
+        "dailyuploads.net": "dailyuploads",
+        "drop.download": "dropdownload",
+        "devuploads.com": "devuploads",
+        "racaty.io": "racaty",
+        "racaty.net": "racaty",
+        "douploads.net": "douploads",
+        "file-upload.net": "fileupload",
+        "file-upload.com": "fileupload",
+        "upfiles.com": "upfiles",
+        "upfiles.io": "upfiles",
         "swisstransfer.com": "swisstransfer",
+        "wetransfer.com": "wetransfer",
+        "we.tl": "wetransfer",
+        "filemail.com": "filemail",
+        "files.fm": "filesfm",
+        "fileditchfiles.me": "fileditch",
+        "fileditchstuff.me": "fileditch",
+        "fileditch.com": "fileditch",
+        "fireload.com": "fireload",
+        "sendspace.com": "sendspace",
+        "filetransfer.io": "filetransfer",
+        "fastupload.io": "fastupload",
+        "ufile.io": "ufile",
+        "uploadfiles.io": "ufile",
+        "gigafile.nu": "gigafile",
+        "onedrive.live.com": "onedrive",
+        "1drv.ms": "onedrive",
         "uploadhaven.com": "uploadhaven",
         "catbox.moe": "catbox",
         "files.catbox.moe": "catbox",
         "litter.catbox.moe": "catbox",
         "litterbox.catbox.moe": "catbox",
+        "0x0.st": "directbin",
+        "uguu.se": "directbin",
+        "pomf2.lain.la": "directbin",
+        "files.vc": "directbin",
+        "raw.githubusercontent.com": "directbin",
+        "objects.githubusercontent.com": "directbin",
+        "release-assets.githubusercontent.com": "directbin",
         "tmpfiles.org": "tmpfiles",
         "filebin.net": "filebin",
         "streamtape.com": "streamtape",
         "streamtape.to": "streamtape",
         "streamtape.net": "streamtape",
+        "streamtape.xyz": "streamtape",
+        "streamtape.site": "streamtape",
         "strtape.tech": "streamtape",
+        "shavetape.cash": "streamtape",
         "mixdrop.co": "mixdrop",
         "mixdrop.ag": "mixdrop",
         "mixdrop.ps": "mixdrop",
         "mixdrop.si": "mixdrop",
         "mixdrop.sb": "mixdrop",
+        "mixdrop.bz": "mixdrop",
+        "mixdrop.vc": "mixdrop",
+        "mixdrop.gl": "mixdrop",
+        "mixdrop.ch": "mixdrop",
+        "mixdrop.sx": "mixdrop",
+        "mixdrop.my": "mixdrop",
         "mxdrop.to": "mixdrop",
         "voe.sx": "voe",
         "filemoon.sx": "filemoon",
         "filemoon.to": "filemoon",
+        "filemoon.in": "filemoon",
+        "filemoon.nl": "filemoon",
+        "filemoon.wf": "filemoon",
+        "doodstream.com": "doodstream",
+        "dood.yt": "doodstream",
+        "dood.to": "doodstream",
+        "dood.so": "doodstream",
+        "dood.la": "doodstream",
+        "dood.ws": "doodstream",
+        "dood.sh": "doodstream",
+        "dood.watch": "doodstream",
+        "ds2play.com": "doodstream",
+        "doods.pro": "doodstream",
+        "d000d.com": "doodstream",
+        "d0000d.com": "doodstream",
+        "streamwish.to": "streamwish",
+        "streamwish.com": "streamwish",
+        "strwish.com": "streamwish",
+        "awish.pro": "streamwish",
+        "swishsrv.com": "streamwish",
+        "wishembed.pro": "streamwish",
+        "vidhide.com": "vidhide",
+        "vidhidepro.com": "vidhide",
+        "vidhidevip.com": "vidhide",
+        "vidoza.net": "vidoza",
+        "videzz.net": "vidoza",
+        "lulustream.com": "lulustream",
+        "luluvdo.com": "lulustream",
     }
+    path_low = (urlparse(url).path or "").lower()
+    if host == "downloads.sourceforge.net" or (
+        (host == "sourceforge.net" or host.endswith(".sourceforge.net"))
+        and ("/files/" in path_low or path_low.endswith("/download"))
+    ):
+        return "sourceforge"
+    if (host == "huggingface.co" or host.endswith(".huggingface.co")) and (
+        "/resolve/" in path_low or "/blob/" in path_low
+    ):
+        return "huggingface"
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
             return label
@@ -1716,17 +1802,19 @@ async def _extract_xfss_host(url: str, host_label: str) -> ExtractedHostLink:
         fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or fname_guess
         return ExtractedHostLink(host=host_label, direct_url=direct, filename=fname, headers={"Referer": final_url})
 
-    m_form = re.search(r'<form[^>]+method=["\']?post["\']?[^>]*>(.*?)</form>', html, re.IGNORECASE | re.DOTALL)
+    m_form = re.search(r'(<form[^>]+method=["\']?post["\']?[^>]*>)(.*?)</form>', html, re.IGNORECASE | re.DOTALL)
     if m_form:
+        form_open_tag = m_form.group(1)
+        form_body = m_form.group(2)
         form_data: dict[str, str] = {}
-        for inp in re.finditer(r'<input[^>]+name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']', m_form.group(1), re.IGNORECASE):
+        for inp in re.finditer(r'<input[^>]+name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']', form_body, re.IGNORECASE):
             form_data[inp.group(1)] = html_lib.unescape(inp.group(2))
         if form_data:
             form_data.setdefault("method_free", "Free Download")
             if form_data.get("op") == "download1":
                 form_data["op"] = "download2"
-            m_act = re.search(r'<form[^>]+action=["\']([^"\']+)["\']', html, re.IGNORECASE)
-            post_url = urljoin(final_url, m_act.group(1)) if m_act else final_url
+            m_act = re.search(r'action=["\']([^"\']+)["\']', form_open_tag, re.IGNORECASE)
+            post_url = urljoin(final_url, html_lib.unescape(m_act.group(1))) if m_act else final_url
             p_status, p_html, p_hdrs, _ = await _http_post_form_text(
                 post_url,
                 form_data,
@@ -1861,7 +1949,6 @@ async def _fetch_swisstransfer_items(url: str) -> tuple[str, str, list[dict[str,
     files = container.get("files") if isinstance(container.get("files"), list) else []
     if not dl_host or not files:
         raise HostLinkError("SwissTransfer: el enlace expiró o no contiene archivos.")
-    title = str(container.get("message") or files[0].get("fileName") or f"swisstransfer_{tid}")
     return dl_host, tid, [f for f in files if isinstance(f, dict) and f.get("UUID")]
 
 
@@ -1898,16 +1985,207 @@ async def _extract_filebin(url: str) -> ExtractedHostLink:
         st, html, _, _ = await _http_get_text(url)
         if st in (404, 410):
             raise HostLinkError("Filebin: el contenedor expiró o no existe (404).")
-        m = re.search(rf'href=["\'](https?://filebin\.net/{re.escape(bin_id)}/[^"\']+)["\']', html, re.IGNORECASE)
-        if not m:
-            m_rel = re.search(rf'href=["\'](/{re.escape(bin_id)}/[^"\']+)["\']', html, re.IGNORECASE)
-            if m_rel:
-                cand = f"https://filebin.net{m_rel.group(1)}"
+        for pat in (
+            rf'href=["\'](https?://filebin\.net/{re.escape(bin_id)}/[^"\'?#]+)["\']',
+            rf'href=["\'](/{re.escape(bin_id)}/[^"\'?#]+)["\']',
+        ):
+            for m in re.finditer(pat, html, re.IGNORECASE):
+                raw_cand = html_lib.unescape(m.group(1))
+                cand = raw_cand if raw_cand.startswith(("http://", "https://")) else f"https://filebin.net{raw_cand}"
+                if cand.rstrip("/").lower().endswith(("/archive", "/zip", "/tar")):
+                    continue
                 return ExtractedHostLink(host="filebin", direct_url=cand, filename=unquote(cand.rsplit("/", 1)[-1]))
-        else:
-            cand = html_lib.unescape(m.group(1))
-            return ExtractedHostLink(host="filebin", direct_url=cand, filename=unquote(cand.rsplit("/", 1)[-1]))
     raise HostLinkError("Filebin: no se encontró archivo descargable.")
+
+
+async def _extract_direct_binary_host(url: str, host_label: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    fname = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1]) or f"{host_label}_file"
+    return ExtractedHostLink(host=host_label, direct_url=url, filename=fname)
+
+
+async def _extract_huggingface(url: str) -> ExtractedHostLink:
+    direct = re.sub(r"/blob/", "/resolve/", url, count=1)
+    parsed = urlparse(direct)
+    fname = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1]) or "hf_file"
+    return ExtractedHostLink(host="huggingface", direct_url=direct, filename=fname)
+
+
+async def _extract_sourceforge(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    host_low = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host_low == "downloads.sourceforge.net":
+        fname = unquote(path.rstrip("/").rsplit("/", 1)[-1]) or "sourceforge_file"
+        return ExtractedHostLink(host="sourceforge", direct_url=url, filename=fname)
+    if "/files/" not in path.lower() and not path.lower().endswith("/download"):
+        raise HostLinkError("SourceForge: el enlace no apunta a un archivo descargable.")
+    dl_url = url if path.rstrip("/").lower().endswith("/download") else f"{url.rstrip('/')}/download"
+    clean_path = path.rstrip("/")
+    if clean_path.lower().endswith("/download"):
+        clean_path = clean_path[:-9]
+    fname = unquote(clean_path.rsplit("/", 1)[-1]) or "sourceforge_file"
+    ok_b, sc, fu, sz, cdn_fn = await _probe_direct_binary(dl_url, {"Referer": "https://sourceforge.net/"})
+    if ok_b:
+        return ExtractedHostLink(
+            host="sourceforge",
+            direct_url=fu,
+            filename=cdn_fn or fname,
+            size_bytes=sz,
+            headers={"Referer": "https://sourceforge.net/"},
+        )
+    if sc in (404, 410):
+        raise HostLinkError("SourceForge: el archivo no existe o fue eliminado (404).")
+    return ExtractedHostLink(host="sourceforge", direct_url=dl_url, filename=fname, headers={"Referer": "https://sourceforge.net/"})
+
+
+async def _fetch_filemail_items(url: str) -> tuple[str, list[dict[str, Any]]]:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    tid = str((qs.get("id") or qs.get("transferid") or [""])[0]).strip()
+    if not tid:
+        m = re.search(r"/d/([A-Za-z0-9_-]+)", parsed.path or "")
+        tid = m.group(1) if m else ""
+    if not tid:
+        raise HostLinkError("Filemail: enlace inválido o sin identificador.")
+    api_url = f"https://www.filemail.com/api/transfer/get?transferid={quote(tid)}"
+    st, txt, _, _ = await _http_get_text(api_url, headers={"Referer": url})
+    if st in (404, 410):
+        raise HostLinkError("Filemail: la transferencia expiró o no existe (404).")
+    try:
+        data = json.loads(txt or "{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        raise BrowserDownloadRequiredError("Filemail no devolvió metadatos válidos; intentando con Chromium.", target_url=url)
+    raw_files = data.get("files") if isinstance(data.get("files"), list) else []
+    files = [
+        f
+        for f in raw_files
+        if isinstance(f, dict) and str(f.get("downloadurl") or f.get("url") or "").startswith(("http://", "https://"))
+    ]
+    if files:
+        title = str(data.get("subject") or data.get("transfername") or f"Filemail {tid[:8]}")
+        return title, files
+    raise BrowserDownloadRequiredError("Filemail requiere Chromium para resolver la descarga.", target_url=url)
+
+
+async def _extract_filemail(url: str) -> ExtractedHostLink:
+    _, files = await _fetch_filemail_items(url)
+    chosen = max(files, key=lambda f: int(f.get("size") or 0))
+    direct = str(chosen.get("downloadurl") or chosen.get("url"))
+    fname = str(chosen.get("name") or chosen.get("filename") or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "filemail_file")
+    size = int(chosen.get("size") or 0)
+    return ExtractedHostLink(host="filemail", direct_url=direct, filename=fname, size_bytes=size, headers={"Referer": url})
+
+
+async def _extract_onedrive(url: str) -> ExtractedHostLink:
+    target = url
+    encoded = base64.urlsafe_b64encode(target.encode("utf-8")).decode("ascii").rstrip("=")
+    api_url = f"https://api.onedrive.com/v1.0/shares/u!{encoded}/root/content"
+    ok_b, sc, fu, sz, cdn_fn = await _probe_direct_binary(api_url, {"Referer": "https://onedrive.live.com/"})
+    if ok_b:
+        fname = cdn_fn or unquote(urlparse(fu).path.rsplit("/", 1)[-1]) or "onedrive_file"
+        return ExtractedHostLink(host="onedrive", direct_url=fu, filename=fname, size_bytes=sz)
+    if sc in (404, 410):
+        raise HostLinkError("OneDrive: el enlace expiró o no existe (404).")
+    if "download=" not in target.lower() and "onedrive.live.com" in target.lower():
+        sep = "&" if "?" in target else "?"
+        alt_url = f"{target}{sep}download=1"
+        ok_a, _, fu_a, sz_a, fn_a = await _probe_direct_binary(alt_url, {"Referer": "https://onedrive.live.com/"})
+        if ok_a:
+            fname = fn_a or unquote(urlparse(fu_a).path.rsplit("/", 1)[-1]) or "onedrive_file"
+            return ExtractedHostLink(host="onedrive", direct_url=fu_a, filename=fname, size_bytes=sz_a)
+    raise BrowserDownloadRequiredError("OneDrive requiere navegador Chromium para resolver la descarga.", target_url=target)
+
+
+async def _extract_filesfm(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    fid = str((qs.get("i") or [""])[0]).strip()
+    if not fid:
+        m = re.search(r"/u/([A-Za-z0-9_-]+)", parsed.path or "")
+        fid = m.group(1) if m else ""
+    if fid:
+        dl_url = f"https://files.fm/down.php?i={quote(fid)}"
+        ok_b, sc, fu, sz, cdn_fn = await _probe_direct_binary(dl_url, {"Referer": url})
+        if ok_b:
+            fname = cdn_fn or unquote(urlparse(fu).path.rsplit("/", 1)[-1]) or f"filesfm_{fid}"
+            return ExtractedHostLink(host="filesfm", direct_url=fu, filename=fname, size_bytes=sz, headers={"Referer": url})
+        if sc in (404, 410):
+            raise HostLinkError("Files.fm: el archivo no existe o expiró (404).")
+    return await _extract_simple_or_browser_host(
+        url,
+        "filesfm",
+        cdn_patterns=(r'href=["\'](https?://[^"\']*files\.fm/down\.php\?[^"\']+)["\']',),
+    )
+
+
+async def _extract_wetransfer(url: str) -> ExtractedHostLink:
+    status, _, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError("WeTransfer: el enlace expiró o no existe (404).")
+    raise BrowserDownloadRequiredError("WeTransfer requiere navegador Chromium para descargar el paquete.", target_url=final_url or url)
+
+
+async def _extract_sendspace(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError("Sendspace: el archivo no existe o fue eliminado (404).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"Sendspace devolvió HTTP {status}; intentando con Chromium.", target_url=final_url)
+    low = (html or "").lower()
+    if "file you requested has been deleted" in low or "file not found" in low:
+        raise HostLinkError("Sendspace: el archivo no existe o fue eliminado (404).")
+    m = re.search(r'id=["\']download_button["\'][^>]*href=["\'](https?://[^"\']+)["\']', html, re.IGNORECASE)
+    if not m:
+        m = re.search(r'href=["\'](https?://fs\d+\.sendspace\.com/dl/[^"\']+)["\']', html, re.IGNORECASE)
+    if m:
+        direct = html_lib.unescape(m.group(1))
+        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "sendspace_file"
+        return ExtractedHostLink(host="sendspace", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError("Sendspace requiere Chromium para obtener el enlace directo.", target_url=final_url)
+
+
+async def _extract_fireload(url: str) -> ExtractedHostLink:
+    return await _extract_simple_or_browser_host(
+        url,
+        "fireload",
+        cdn_patterns=(
+            r'href=["\'](https?://(?:www\.)?fireload\.com/[^"\']+/download[^"\']*)["\']',
+            r'href=["\'](https?://[^"\']*fireload[^"\']+/d/[^"\']+)["\']',
+        ),
+    )
+
+
+async def _extract_fileditch(url: str) -> ExtractedHostLink:
+    return await _extract_simple_or_browser_host(
+        url,
+        "fileditch",
+        cdn_patterns=(
+            r'class=["\'][^"\']*download-button[^"\']*["\'][^>]*href=["\'](https?://[^"\']+)["\']',
+            r'href=["\'](https?://[^"\']*fileditch[^"\']+/[^"\']+\.[A-Za-z0-9]{2,5}(?:\?[^"\']*)?)["\']',
+        ),
+    )
+
+
+async def _extract_gigafile(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    fid = segs[-1] if segs else ""
+    if fid:
+        dl_url = f"{parsed.scheme or 'https'}://{parsed.netloc}/download.php?file={quote(fid)}"
+        ok_b, sc, fu, sz, cdn_fn = await _probe_direct_binary(dl_url, {"Referer": url})
+        if ok_b:
+            fname = cdn_fn or unquote(urlparse(fu).path.rsplit("/", 1)[-1]) or f"gigafile_{fid}"
+            return ExtractedHostLink(host="gigafile", direct_url=fu, filename=fname, size_bytes=sz, headers={"Referer": url})
+        if sc in (404, 410):
+            raise HostLinkError("GigaFile: el archivo expiró o no existe (404).")
+    return await _extract_simple_or_browser_host(
+        url,
+        "gigafile",
+        cdn_patterns=(r'href=["\'](https?://[^"\']*gigafile\.nu/download\.php\?[^"\']+)["\']',),
+    )
 
 
 async def _extract_video_embed_host(url: str, host_label: str) -> ExtractedHostLink:
@@ -2211,6 +2489,38 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
                         fb_items.append(HostFolderItem(name=fn, size=0, url=full_u, rel_path=fn))
                 if len(fb_items) > 1:
                     return HostFolder(host="filebin", title=f"Filebin {bin_id}", items=fb_items)
+    if host == "filemail":
+        try:
+            title, files = await _fetch_filemail_items(url)
+            if len(files) > 1:
+                return HostFolder(
+                    host="filemail",
+                    title=title,
+                    items=[
+                        HostFolderItem(
+                            name=str(f.get("name") or f.get("filename") or "filemail_file"),
+                            size=int(f.get("size") or 0),
+                            url=str(f.get("downloadurl") or f.get("url")),
+                            rel_path=str(f.get("name") or f.get("filename") or "filemail_file"),
+                        )
+                        for f in files
+                    ],
+                )
+        except Exception:
+            pass
+    if host == "filesfm":
+        st, html, _, _ = await _http_get_text(url)
+        if st < 400 and html:
+            seen_fm: set[str] = set()
+            fm_items: list[HostFolderItem] = []
+            for m_fm in re.finditer(r'href=["\'](https?://files\.fm/down\.php\?i=([A-Za-z0-9_-]+)[^"\']*)["\']', html, re.IGNORECASE):
+                du = html_lib.unescape(m_fm.group(1))
+                fid = m_fm.group(2)
+                if fid not in seen_fm:
+                    seen_fm.add(fid)
+                    fm_items.append(HostFolderItem(name=f"filesfm_{fid}", size=0, url=du, rel_path=f"filesfm_{fid}"))
+            if len(fm_items) > 1:
+                return HostFolder(host="filesfm", title="Files.fm", items=fm_items)
     return None
 
 
@@ -2324,7 +2634,23 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_yandex(url)
         elif host == "archive":
             res = await _extract_archive(url)
-        elif host in {"sendcm", "hexload", "usersdrive", "uploady", "desiupload", "bowfile"}:
+        elif host in {
+            "sendcm",
+            "hexload",
+            "usersdrive",
+            "uploady",
+            "desiupload",
+            "bowfile",
+            "sharemods",
+            "uploadrar",
+            "dailyuploads",
+            "dropdownload",
+            "devuploads",
+            "racaty",
+            "douploads",
+            "fileupload",
+            "upfiles",
+        }:
             res = await _extract_xfss_host(url, host)
         elif host == "workupload":
             res = await _extract_workupload(url)
@@ -2346,6 +2672,36 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             )
         elif host == "swisstransfer":
             res = await _extract_swisstransfer(url)
+        elif host == "wetransfer":
+            res = await _extract_wetransfer(url)
+        elif host == "filemail":
+            res = await _extract_filemail(url)
+        elif host == "filesfm":
+            res = await _extract_filesfm(url)
+        elif host == "fileditch":
+            res = await _extract_fileditch(url)
+        elif host == "fireload":
+            res = await _extract_fireload(url)
+        elif host == "sendspace":
+            res = await _extract_sendspace(url)
+        elif host == "filetransfer":
+            res = await _extract_simple_or_browser_host(url, "filetransfer")
+        elif host == "fastupload":
+            res = await _extract_simple_or_browser_host(url, "fastupload")
+        elif host == "ufile":
+            res = await _extract_simple_or_browser_host(
+                url, "ufile", cdn_patterns=(r'href=["\'](https?://[^"\']*(?:ufile|uploadfiles)\.io/[^"\']*download[^"\']*)["\']',)
+            )
+        elif host == "gigafile":
+            res = await _extract_gigafile(url)
+        elif host == "onedrive":
+            res = await _extract_onedrive(url)
+        elif host == "sourceforge":
+            res = await _extract_sourceforge(url)
+        elif host == "huggingface":
+            res = await _extract_huggingface(url)
+        elif host == "directbin":
+            res = await _extract_direct_binary_host(url, "directbin")
         elif host == "uploadhaven":
             res = await _extract_simple_or_browser_host(url, "uploadhaven")
         elif host == "catbox":
@@ -2354,7 +2710,17 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_tmpfiles(url)
         elif host == "filebin":
             res = await _extract_filebin(url)
-        elif host in {"streamtape", "mixdrop", "voe", "filemoon"}:
+        elif host in {
+            "streamtape",
+            "mixdrop",
+            "voe",
+            "filemoon",
+            "doodstream",
+            "streamwish",
+            "vidhide",
+            "vidoza",
+            "lulustream",
+        }:
             res = await _extract_video_embed_host(url, host)
         else:
             res = await _extract_generic_host(url, host)

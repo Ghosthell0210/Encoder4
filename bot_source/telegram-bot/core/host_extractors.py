@@ -21,7 +21,7 @@ import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import aiohttp
 
@@ -80,17 +80,32 @@ def identify_file_host(url: str) -> str | None:
         "gofile.io": "gofile",
         "pixeldrain.com": "pixeldrain",
         "pixeldrain.net": "pixeldrain",
+        "pixeldrain.dev": "pixeldrain",
         "mediafire.com": "mediafire",
+        "mfi.re": "mediafire",
         "buzzheavier.com": "buzzheavier",
         "bzzhr.co": "buzzheavier",
         "fuckingfast.net": "buzzheavier",
+        "fuckingfast.co": "buzzheavier",
         "drive.google.com": "gdrive",
         "docs.google.com": "gdrive",
+        "drive.usercontent.google.com": "gdrive",
         "dropbox.com": "dropbox",
         "dl.dropboxusercontent.com": "dropbox",
         "krakenfiles.com": "krakenfiles",
         "1fichier.com": "1fichier",
+        "alterupload.com": "1fichier",
+        "cjoint.net": "1fichier",
+        "desfichiers.com": "1fichier",
+        "dfichiers.com": "1fichier",
+        "megadl.fr": "1fichier",
+        "mesfichiers.org": "1fichier",
+        "piecejointe.net": "1fichier",
+        "pjointe.com": "1fichier",
+        "tenvoi.com": "1fichier",
+        "dl4free.com": "1fichier",
         "qiwi.gg": "qiwi",
+        "spyderrock.com": "qiwi",
         "bunkr.si": "bunkr",
         "bunkr.cr": "bunkr",
         "bunkr.la": "bunkr",
@@ -125,7 +140,60 @@ def identify_file_host(url: str) -> str | None:
         "megaup.net": "megaup",
         "megaup.to": "megaup",
         "vikingfile.com": "vikingfile",
+        "vikingf1le.us.to": "vikingfile",
         "datanodes.to": "datanodes",
+        "terabox.com": "terabox",
+        "teraboxapp.com": "terabox",
+        "terabox.app": "terabox",
+        "1024tera.com": "terabox",
+        "4funbox.com": "terabox",
+        "mirrobox.com": "terabox",
+        "nephobox.com": "terabox",
+        "momerybox.com": "terabox",
+        "tibibox.com": "terabox",
+        "freeterabox.com": "terabox",
+        "terasharelink.com": "terabox",
+        "terafileshare.com": "terabox",
+        "disk.yandex.com": "yandex",
+        "disk.yandex.ru": "yandex",
+        "yadi.sk": "yandex",
+        "archive.org": "archive",
+        "send.cm": "sendcm",
+        "send.now": "sendcm",
+        "workupload.com": "workupload",
+        "modsfire.com": "modsfire",
+        "akirabox.com": "akirabox",
+        "akirabox.to": "akirabox",
+        "ranoz.gg": "ranoz",
+        "rootz.so": "rootz",
+        "1cloudfile.com": "1cloudfile",
+        "hexload.com": "hexload",
+        "hexupload.net": "hexload",
+        "usersdrive.com": "usersdrive",
+        "uploady.io": "uploady",
+        "desiupload.co": "desiupload",
+        "bowfile.com": "bowfile",
+        "swisstransfer.com": "swisstransfer",
+        "uploadhaven.com": "uploadhaven",
+        "catbox.moe": "catbox",
+        "files.catbox.moe": "catbox",
+        "litter.catbox.moe": "catbox",
+        "litterbox.catbox.moe": "catbox",
+        "tmpfiles.org": "tmpfiles",
+        "filebin.net": "filebin",
+        "streamtape.com": "streamtape",
+        "streamtape.to": "streamtape",
+        "streamtape.net": "streamtape",
+        "strtape.tech": "streamtape",
+        "mixdrop.co": "mixdrop",
+        "mixdrop.ag": "mixdrop",
+        "mixdrop.ps": "mixdrop",
+        "mixdrop.si": "mixdrop",
+        "mixdrop.sb": "mixdrop",
+        "mxdrop.to": "mixdrop",
+        "voe.sx": "voe",
+        "filemoon.sx": "filemoon",
+        "filemoon.to": "filemoon",
     }
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
@@ -312,18 +380,233 @@ async def _http_post_form_text(
             return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
 
 
+def _filename_from_content_disposition(disp: str) -> str:
+    if not disp:
+        return ""
+    m_utf = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)", disp)
+    if m_utf:
+        return unquote(m_utf.group(1)).strip().strip("\"'")
+    m_std = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', disp, re.IGNORECASE)
+    if m_std:
+        return unquote(m_std.group(1)).strip().strip("\"'")
+    return ""
+
+
+async def _probe_direct_binary(
+    url: str,
+    headers: dict[str, str] | None = None,
+) -> tuple[bool, int, str, int, str]:
+    """Comprueba con HEAD / Range si una URL responde con binario directo sin leer el cuerpo completo."""
+    hdrs = {"User-Agent": _UA, **(headers or {})}
+    if "Cookie" not in hdrs and "cookie" not in hdrs:
+        cookie_hdr = net_guard.get_cookies_for_url(url)
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
+    active_proxy = net_guard.get_active_proxy(url)
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
+
+    def _eval_headers(status_code: int, rh: dict[str, str], final_u: str) -> tuple[bool, int, str, int, str]:
+        ctype = (rh.get("content-type") or "").lower()
+        disp = rh.get("content-disposition") or ""
+        fname = _filename_from_content_disposition(disp)
+        size_val = 0
+        crange = rh.get("content-range") or ""
+        m_cr = re.search(r"/(\d+)\s*$", crange)
+        if m_cr:
+            size_val = int(m_cr.group(1))
+        elif (rh.get("content-length") or "").isdigit():
+            size_val = int(rh["content-length"])
+        is_html = "text/html" in ctype or "application/xhtml" in ctype
+        ok_bin = status_code in (200, 206) and not is_html and ("attachment" in disp.lower() or "application/" in ctype or "video/" in ctype or "audio/" in ctype or size_val > 65536)
+        return ok_bin, status_code, final_u, size_val, fname
+
+    if has_curl_cffi():
+        try:
+            sess = await _get_shared_curl_session()
+            if sess is not None:
+                req_kw: dict[str, Any] = {"headers": {**hdrs, "Range": "bytes=0-0"}, "allow_redirects": True}
+                if active_proxy:
+                    req_kw["proxy"] = active_proxy
+                resp = await sess.get(url, **req_kw)
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                return _eval_headers(int(resp.status_code), rh, str(resp.url))
+        except Exception as exc:
+            logger.debug("curl_cffi probe fallback a aiohttp en %s: %s", url[:60], exc)
+
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
+            req_kw = {"allow_redirects": True}
+            if aiohttp_proxy:
+                req_kw["proxy"] = aiohttp_proxy
+            async with sess.head(url, **req_kw) as resp:
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                ok_b, sc, fu, sz, fn = _eval_headers(int(resp.status), rh, str(resp.url))
+                if ok_b or sc in (403, 404, 410):
+                    return ok_b, sc, fu, sz, fn
+            async with sess.get(url, headers={"Range": "bytes=0-0"}, **req_kw) as resp:
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                return _eval_headers(int(resp.status), rh, str(resp.url))
+    except Exception as exc:
+        logger.debug("Probe directo falló en %s: %s", url[:60], exc)
+        return False, 0, url, 0, ""
+
+
+def _parse_mediafire_target(url: str) -> tuple[str, str, str, str]:
+    """Clasifica una URL de MediaFire en (kind, key, hint_name, canonical_page_url)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+
+    if host == "mfi.re" or host.endswith(".mfi.re"):
+        return "short", "", "", url
+
+    if re.match(r"^download\d*\.mediafire\.com$", host):
+        m_dl = re.match(r"^/[^/]+/([A-Za-z0-9]{10,24})(?:/([^/?#]+))?", path)
+        if m_dl:
+            qk = m_dl.group(1)
+            raw_fn = unquote(m_dl.group(2) or "").strip()
+            canon = (
+                f"https://www.mediafire.com/file/{qk}/{quote(raw_fn, safe='._+-()[]')}/file"
+                if raw_fn
+                else f"https://www.mediafire.com/file/{qk}/file"
+            )
+            return "direct_cdn", qk, raw_fn, canon
+        raw_fn = unquote(path.rstrip("/").rsplit("/", 1)[-1]).strip()
+        return "direct_cdn", "", raw_fn, ""
+
+    m_fold = re.search(r"/folder/([A-Za-z0-9]{8,24})", path, re.IGNORECASE)
+    if m_fold:
+        return "folder", m_fold.group(1), "", url
+
+    m_file = re.search(
+        r"/(?:file_premium|file|view|download)/([A-Za-z0-9]{8,24})(?:/([^/?#]+))?",
+        path,
+        re.IGNORECASE,
+    )
+    if m_file:
+        qk = m_file.group(1)
+        raw_fn = unquote(m_file.group(2) or "").strip()
+        if raw_fn.lower() == "file":
+            raw_fn = ""
+        canon = (
+            f"https://www.mediafire.com/file/{qk}/{quote(raw_fn, safe='._+-()[]')}/file"
+            if raw_fn
+            else f"https://www.mediafire.com/file/{qk}/file"
+        )
+        return "file", qk, raw_fn, canon
+
+    m_q = re.match(r"^\??([A-Za-z0-9]{10,24})(?:$|&)", parsed.query or "")
+    if m_q:
+        qk = m_q.group(1)
+        return "file", qk, "", f"https://www.mediafire.com/file/{qk}/file"
+
+    return "file", "", "", url
+
+
+async def _fetch_mediafire_file_info(quickkey: str) -> dict[str, Any] | None:
+    """Consulta metadatos públicos de MediaFire (filename, tamaño, privacidad) sin exponer errores transitorios."""
+    if not quickkey:
+        return None
+    api_url = f"https://www.mediafire.com/api/1.5/file/get_info.php?quick_key={quote(quickkey)}&response_format=json"
+    try:
+        st, txt, _, _ = await _http_get_text(api_url)
+    except Exception:
+        return None
+    try:
+        payload = json.loads(txt or "{}")
+    except ValueError:
+        payload = {}
+    resp_obj = payload.get("response") if isinstance(payload, dict) else None
+    if not isinstance(resp_obj, dict):
+        if st in (404, 410):
+            return {"_not_found": True, "_short_key": len(quickkey) < 13}
+        return None
+    if str(resp_obj.get("result") or "") == "Error":
+        err_code = int(resp_obj.get("error") or 0)
+        msg_l = str(resp_obj.get("message") or "").lower()
+        if err_code in (110, 111, 112) or "unknown or invalid quickkey" in msg_l or st in (404, 410):
+            return {"_not_found": True, "_short_key": len(quickkey) < 13}
+        return None
+    finfo = resp_obj.get("file_info")
+    if not isinstance(finfo, dict):
+        return None
+    links = finfo.get("links") if isinstance(finfo.get("links"), dict) else {}
+    return {
+        "quickkey": str(finfo.get("quickkey") or quickkey),
+        "filename": str(finfo.get("filename") or "").strip(),
+        "size_bytes": int(finfo.get("size") or 0) if str(finfo.get("size") or "").isdigit() else 0,
+        "password_protected": str(finfo.get("password_protected") or "no").lower() == "yes",
+        "privacy": str(finfo.get("privacy") or "public").lower(),
+        "normal_download": str(links.get("normal_download") or "").strip(),
+    }
+
+
 async def _extract_mediafire(url: str) -> ExtractedHostLink:
-    status, html, _, final_url = await _http_get_text(url)
+    kind, quickkey, hint_name, canonical_url = _parse_mediafire_target(url)
+    if kind == "folder":
+        raise HostLinkError("MediaFire: el enlace apunta a una carpeta; usa la expansión de carpetas para listar los archivos.")
+
+    if kind == "direct_cdn":
+        ok_bin, cdn_status, cdn_final, cdn_size, cdn_fname = await _probe_direct_binary(url)
+        if ok_bin:
+            fname = cdn_fname or hint_name or unquote(urlparse(cdn_final).path.rsplit("/", 1)[-1]) or "mediafire_file"
+            return ExtractedHostLink(
+                host="mediafire",
+                direct_url=cdn_final,
+                filename=fname,
+                size_bytes=cdn_size,
+                headers={"Referer": "https://www.mediafire.com/"},
+            )
+        if not canonical_url:
+            raise HostLinkError(f"MediaFire: enlace directo inválido o expirado (HTTP {cdn_status or 403}).")
+        logger.info(
+            "MediaFire CDN directo (%s) respondió HTTP %s (IP/sesión caducada); regenerando desde %s",
+            urlparse(url).hostname,
+            cdn_status,
+            canonical_url,
+        )
+        page_url = canonical_url
+    else:
+        page_url = canonical_url or url
+
+    api_info = await _fetch_mediafire_file_info(quickkey) if quickkey else None
+    if isinstance(api_info, dict) and api_info.get("_not_found"):
+        if api_info.get("_short_key"):
+            raise HostLinkError(
+                "MediaFire: clave de archivo incompleta o no encontrada (404). Verifica que no falten caracteres al final del enlace."
+            )
+        raise HostLinkError("MediaFire: el archivo fue eliminado o no existe (404).")
+    if isinstance(api_info, dict) and api_info.get("password_protected"):
+        raise HostLinkError("MediaFire: el archivo está protegido con contraseña.")
+
+    browser_target = (
+        str(api_info.get("normal_download") or "") if isinstance(api_info, dict) else ""
+    ) or page_url
+    if isinstance(api_info, dict) and api_info.get("normal_download") and kind == "direct_cdn":
+        page_url = str(api_info["normal_download"])
+
+    status, html, _, final_url = await _http_get_text(page_url)
     low = (html or "").lower()
     if status in (404, 410):
+        if quickkey and len(quickkey) < 13:
+            raise HostLinkError(
+                "MediaFire: el archivo no existe o el enlace está incompleto (HTTP 404). Revisa la URL completa."
+            )
         raise HostLinkError("MediaFire: el archivo fue eliminado o no existe (HTTP 404).")
     if status in (403, 429, 503):
         raise BrowserDownloadRequiredError(
-            f"MediaFire devolvió HTTP {status}; intentando descarga con Chromium."
+            f"MediaFire devolvió HTTP {status}; intentando descarga con Chromium.",
+            target_url=browser_target,
         )
     if ("just a moment" in low and "cf-browser-verification" in low) or "enable javascript and cookies" in low:
         raise BrowserDownloadRequiredError(
-            "MediaFire bloqueó la petición con desafío Cloudflare; intentando con Chromium."
+            "MediaFire bloqueó la petición con desafío Cloudflare; intentando con Chromium.",
+            target_url=browser_target,
         )
     if "file removed" in low or "something appears to be missing" in low or "invalid or deleted file" in low:
         raise HostLinkError("MediaFire: el archivo fue eliminado o no existe (404).")
@@ -357,11 +640,26 @@ async def _extract_mediafire(url: str) -> ExtractedHostLink:
                 decoded = base64.b64decode(m_scr.group(1)).decode("utf-8", errors="ignore").strip()
                 if decoded.startswith(("http://", "https://")):
                     direct = decoded
+    if not direct:
+        m_js = re.search(r'window\.location\.href\s*=\s*["\'](https?://download\d*\.mediafire\.com/[^"\']+)["\']', html, re.IGNORECASE)
+        if m_js:
+            direct = html_lib.unescape(m_js.group(1))
 
     if not direct:
-        raise RuntimeError("No se encontró el enlace directo en la página de MediaFire.")
-    fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "mediafire_video.mp4"
-    return ExtractedHostLink(host="mediafire", direct_url=direct, filename=fname, headers={"Referer": final_url})
+        raise BrowserDownloadRequiredError(
+            "MediaFire no mostró el botón directo en HTML; intentando con Chromium.",
+            target_url=browser_target,
+        )
+    api_fname = str((api_info or {}).get("filename") or "").strip() if isinstance(api_info, dict) else ""
+    api_size = int((api_info or {}).get("size_bytes") or 0) if isinstance(api_info, dict) else 0
+    fname = api_fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or hint_name or "mediafire_file"
+    return ExtractedHostLink(
+        host="mediafire",
+        direct_url=direct,
+        filename=fname,
+        size_bytes=api_size,
+        headers={"Referer": final_url},
+    )
 
 
 async def _extract_pixeldrain(url: str) -> ExtractedHostLink:
@@ -370,6 +668,22 @@ async def _extract_pixeldrain(url: str) -> ExtractedHostLink:
     if not m:
         raise RuntimeError("URL de Pixeldrain no válida.")
     file_id = m.group(1)
+    if "/l/" in (parsed.path or "").lower():
+        _, list_txt, _, _ = await _http_get_text(f"https://pixeldrain.com/api/list/{file_id}")
+        try:
+            ldata = json.loads(list_txt or "{}")
+        except ValueError:
+            ldata = {}
+        files = ldata.get("files") if isinstance(ldata, dict) else None
+        if isinstance(files, list) and files:
+            chosen = max(files, key=lambda f: int((f or {}).get("size") or 0))
+            cid = str(chosen.get("id") or file_id)
+            return ExtractedHostLink(
+                host="pixeldrain",
+                direct_url=f"https://pixeldrain.com/api/file/{cid}?download",
+                filename=str(chosen.get("name") or f"pixeldrain_{cid}"),
+                size_bytes=int(chosen.get("size") or 0),
+            )
     direct = f"https://pixeldrain.com/api/file/{file_id}?download"
     fname = f"pixeldrain_{file_id}"
     try:
@@ -389,6 +703,10 @@ class GofileError(HostLinkError):
 
 class BrowserDownloadRequiredError(HostLinkError):
     """El host requiere navegador Chromium (temporizador JS / SPA) para iniciar la descarga."""
+
+    def __init__(self, message: str, *, target_url: str = "") -> None:
+        super().__init__(message)
+        self.target_url = target_url
 
 
 class GofileSaltError(GofileError):
@@ -1185,6 +1503,437 @@ async def _extract_bunkr(url: str, _depth: int = 0) -> ExtractedHostLink:
     raise RuntimeError("No se encontró el enlace directo en la página de Bunkr.")
 
 
+async def _extract_qiwi(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    host_l = (parsed.hostname or "").lower()
+    if host_l.endswith("spyderrock.com"):
+        fname = unquote(parsed.path.rsplit("/", 1)[-1]) or "qiwi_file"
+        return ExtractedHostLink(host="qiwi", direct_url=url, filename=fname, headers={"Referer": "https://qiwi.gg/"})
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError("Qiwi: el archivo no existe o fue eliminado (HTTP 404).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"Qiwi devolvió HTTP {status}; intentando descarga con Chromium.", target_url=final_url)
+    if status >= 400:
+        raise HostLinkError(f"Qiwi devolvió HTTP {status}.")
+    low = (html or "").lower()
+    if "file not found" in low or "does not exist" in low:
+        raise HostLinkError("Qiwi: el archivo no existe o fue eliminado (404).")
+    for pat in (
+        r'(?:href|src)=["\'](https?://(?:[a-z0-9-]+\.)?spyderrock\.com/[^"\']+)["\']',
+        r'(?:href|src)=["\'](https?://[^"\']+/file/[^"\']+\.(?:mp4|mkv|webm|zip|rar|7z|iso|apk|exe)[^"\']*)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+)["\']',
+    ):
+        m = re.search(pat, html, re.IGNORECASE)
+        if m:
+            direct = html_lib.unescape(m.group(1))
+            fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "qiwi_file"
+            return ExtractedHostLink(host="qiwi", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    m_title = re.search(r"<h1[^>]*>([^<]{2,180})</h1>", html, re.IGNORECASE)
+    slug = (parsed.path or "").rstrip("/").rsplit("/", 1)[-1]
+    if slug and m_title:
+        ext_m = re.search(r"\.([A-Za-z0-9]{2,5})$", m_title.group(1).strip())
+        if ext_m:
+            guess_cdn = f"https://spyderrock.com/{slug}.{ext_m.group(1).lower()}"
+            ok_b, _, fu, sz, _ = await _probe_direct_binary(guess_cdn, {"Referer": final_url})
+            if ok_b:
+                return ExtractedHostLink(
+                    host="qiwi",
+                    direct_url=fu,
+                    filename=html_lib.unescape(m_title.group(1).strip()),
+                    size_bytes=sz,
+                    headers={"Referer": final_url},
+                )
+    raise BrowserDownloadRequiredError("Qiwi requiere navegador Chromium para obtener el enlace directo.", target_url=final_url)
+
+
+def _extract_terabox_surl(url: str) -> str:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    if qs.get("surl"):
+        return str(qs["surl"][0]).strip()
+    m = re.search(r"/s/1?([A-Za-z0-9_-]{6,48})", parsed.path or "")
+    if m:
+        return m.group(1)
+    m2 = re.search(r"/sharing/link\?surl=([A-Za-z0-9_-]+)", url)
+    if m2:
+        return m2.group(1)
+    return ""
+
+
+async def _fetch_terabox_list(url: str) -> tuple[str, list[dict[str, Any]]]:
+    surl = _extract_terabox_surl(url)
+    if not surl:
+        raise HostLinkError("Terabox: enlace inválido o sin identificador `surl`.")
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme or 'https'}://{parsed.netloc or 'www.terabox.com'}"
+    api_url = f"{origin}/api/shorturlinfo?app_id=250528&shorturl={quote(surl)}&root=1"
+    status, txt, _, final_url = await _http_get_text(api_url, headers={"Referer": url})
+    if status in (404, 410):
+        raise HostLinkError("Terabox: el enlace expiró o no existe (404).")
+    try:
+        data = json.loads(txt or "{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    errno = data.get("errno")
+    if errno in (-6, -9, -12, 400141, 400142):
+        raise HostLinkError("Terabox: el enlace fue eliminado o expiró.")
+    raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+    files = [it for it in raw_list if isinstance(it, dict) and int(it.get("isdir") or 0) == 0 and it.get("dlink")]
+    if files:
+        title = str(data.get("title") or files[0].get("server_filename") or surl)
+        return title, files
+    if status in (403, 429, 503) or errno not in (None, 0):
+        raise BrowserDownloadRequiredError("Terabox requiere Chromium/cookies de sesión para obtener `dlink`.", target_url=url)
+    raise BrowserDownloadRequiredError("Terabox no expuso `dlink` público directo; intentando con Chromium.", target_url=url)
+
+
+async def _extract_terabox(url: str) -> ExtractedHostLink:
+    _, files = await _fetch_terabox_list(url)
+    chosen = max(files, key=lambda it: int(it.get("size") or 0))
+    direct = str(chosen["dlink"])
+    fname = str(chosen.get("server_filename") or "terabox_file")
+    size = int(chosen.get("size") or 0)
+    return ExtractedHostLink(
+        host="terabox",
+        direct_url=direct,
+        filename=fname,
+        size_bytes=size,
+        headers={"Referer": "https://www.terabox.com/"},
+    )
+
+
+async def _extract_yandex(url: str) -> ExtractedHostLink:
+    api_meta = f"https://cloud-api.yandex.net/v1/disk/public/resources?public_key={quote(url, safe='')}"
+    st_m, txt_m, _, _ = await _http_get_text(api_meta)
+    if st_m in (404, 410):
+        raise HostLinkError("Yandex Disk: el enlace público no existe o fue eliminado (404).")
+    meta: dict[str, Any] = {}
+    with contextlib.suppress(ValueError):
+        meta = json.loads(txt_m or "{}") if isinstance(txt_m, str) else {}
+    fname = str(meta.get("name") or "") if isinstance(meta, dict) else ""
+    size = int(meta.get("size") or 0) if isinstance(meta, dict) else 0
+
+    api_dl = f"https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key={quote(url, safe='')}"
+    st_d, txt_d, _, _ = await _http_get_text(api_dl)
+    if st_d in (404, 410):
+        raise HostLinkError("Yandex Disk: archivo no encontrado (404).")
+    if st_d in (403, 429):
+        raise BrowserDownloadRequiredError(f"Yandex Disk devolvió HTTP {st_d}; intentando con Chromium.", target_url=url)
+    try:
+        dl_data = json.loads(txt_d or "{}")
+    except ValueError:
+        dl_data = {}
+    href = str(dl_data.get("href") or "") if isinstance(dl_data, dict) else ""
+    if href.startswith(("http://", "https://")):
+        fname = fname or unquote(urlparse(href).path.rsplit("/", 1)[-1]) or "yandex_file"
+        return ExtractedHostLink(host="yandex", direct_url=href, filename=fname, size_bytes=size)
+    raise BrowserDownloadRequiredError("Yandex Disk requiere navegador Chromium para resolver la descarga.", target_url=url)
+
+
+def _archive_best_files(item_id: str, files: list[dict[str, Any]]) -> list[tuple[str, int, str]]:
+    skip_exts = (".xml", ".sqlite", ".torrent", ".txt", ".json", ".jpg", ".jpeg", ".png", ".gif", ".thumb")
+    pref_exts = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".zip", ".rar", ".7z", ".iso", ".epub", ".pdf", ".mp3", ".flac")
+    out: list[tuple[int, int, str, str]] = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        name = str(f.get("name") or "").strip()
+        if not name or name.endswith("/"):
+            continue
+        low = name.lower()
+        if "_thumbs/" in low or low.endswith("_meta.xml") or low.endswith("_files.xml"):
+            continue
+        sz = int(f.get("size") or 0) if str(f.get("size") or "").isdigit() else 0
+        tier = 2 if low.endswith(pref_exts) else (0 if low.endswith(skip_exts) else 1)
+        dl_url = f"https://archive.org/download/{quote(item_id)}/{quote(name, safe='/._-()[]')}"
+        out.append((tier, sz, name, dl_url))
+    out.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [(n, sz, u) for _, sz, n, u in out]
+
+
+async def _extract_archive(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    if "/download/" in path:
+        fname = unquote(path.rstrip("/").rsplit("/", 1)[-1]) or "archive_file"
+        return ExtractedHostLink(host="archive", direct_url=url, filename=fname)
+    m_det = re.search(r"/(?:details|embed)/([^/?#]+)", path)
+    if not m_det:
+        fname = unquote(path.rstrip("/").rsplit("/", 1)[-1]) or "archive_file"
+        return ExtractedHostLink(host="archive", direct_url=url, filename=fname)
+    item_id = m_det.group(1)
+    st, txt, _, _ = await _http_get_text(f"https://archive.org/metadata/{quote(item_id)}")
+    if st in (404, 410):
+        raise HostLinkError("Archive.org: elemento no encontrado (404).")
+    try:
+        meta = json.loads(txt or "{}")
+    except ValueError:
+        meta = {}
+    files = meta.get("files") if isinstance(meta, dict) else None
+    if isinstance(files, list):
+        ranked = _archive_best_files(item_id, files)
+        if ranked:
+            name, sz, dl_url = ranked[0]
+            return ExtractedHostLink(host="archive", direct_url=dl_url, filename=name, size_bytes=sz)
+    raise HostLinkError("Archive.org: no se encontraron archivos descargables en este elemento.")
+
+
+async def _extract_xfss_host(url: str, host_label: str) -> ExtractedHostLink:
+    """Extractor genérico para servidores basados en XFileSharing (Send.cm, Hexload, Usersdrive, Uploady, Bowfile...)."""
+    parsed = urlparse(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    fname_guess = unquote(segs[-1]) if len(segs) >= 2 and "." in segs[-1] else f"{host_label}_file"
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError(f"{host_label}: el archivo no existe o fue eliminado (HTTP {status}).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"{host_label} devolvió HTTP {status}; intentando descarga con Chromium.", target_url=final_url)
+    if status >= 400:
+        raise HostLinkError(f"{host_label} devolvió HTTP {status}.")
+    low = (html or "").lower()
+    if any(m in low for m in ("file not found", "no such file", "file was deleted", "has been removed")):
+        raise HostLinkError(f"{host_label}: el archivo no existe o fue eliminado (404).")
+    if ("just a moment" in low and "cf-browser-verification" in low):
+        raise BrowserDownloadRequiredError(f"{host_label} bloqueó con Cloudflare; intentando descarga con Chromium.", target_url=final_url)
+
+    def _find_direct(page_html: str) -> str:
+        for pat in (
+            r'href="(https?://[^"]+\.(?:mp4|mkv|avi|webm|rar|zip|7z|iso|apk|exe|bin|pdf|epub)(?:\?[^"]*)?)"',
+            r'<a[^>]+id=["\']?(?:downloadbtn|direct_link)["\']?[^>]+href=["\'](https?://[^"\']+)["\']',
+        ):
+            m = re.search(pat, page_html, re.IGNORECASE)
+            if m:
+                cand = html_lib.unescape(m.group(1))
+                if cand.rstrip("/") != final_url.rstrip("/"):
+                    return cand
+        return ""
+
+    direct = _find_direct(html)
+    if direct:
+        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or fname_guess
+        return ExtractedHostLink(host=host_label, direct_url=direct, filename=fname, headers={"Referer": final_url})
+
+    m_form = re.search(r'<form[^>]+method=["\']?post["\']?[^>]*>(.*?)</form>', html, re.IGNORECASE | re.DOTALL)
+    if m_form:
+        form_data: dict[str, str] = {}
+        for inp in re.finditer(r'<input[^>]+name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']', m_form.group(1), re.IGNORECASE):
+            form_data[inp.group(1)] = html_lib.unescape(inp.group(2))
+        if form_data:
+            form_data.setdefault("method_free", "Free Download")
+            if form_data.get("op") == "download1":
+                form_data["op"] = "download2"
+            m_act = re.search(r'<form[^>]+action=["\']([^"\']+)["\']', html, re.IGNORECASE)
+            post_url = urljoin(final_url, m_act.group(1)) if m_act else final_url
+            p_status, p_html, p_hdrs, _ = await _http_post_form_text(
+                post_url,
+                form_data,
+                headers={"Referer": final_url},
+                allow_redirects=False,
+            )
+            loc = p_hdrs.get("location") or ""
+            if loc and loc.startswith(("http://", "https://")) and loc.rstrip("/") != final_url.rstrip("/"):
+                fname = unquote(urlparse(loc).path.rsplit("/", 1)[-1]) or fname_guess
+                return ExtractedHostLink(host=host_label, direct_url=loc, filename=fname, headers={"Referer": final_url})
+            if p_status < 400 and p_html:
+                direct2 = _find_direct(p_html)
+                if direct2:
+                    fname = unquote(urlparse(direct2).path.rsplit("/", 1)[-1]) or fname_guess
+                    return ExtractedHostLink(host=host_label, direct_url=direct2, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError(f"{host_label} requiere navegador Chromium para resolver la descarga.", target_url=final_url)
+
+
+async def _extract_workupload(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    m = re.search(r"/(?:file|start)/([A-Za-z0-9]+)", parsed.path or "")
+    if not m:
+        raise HostLinkError("Workupload: URL no válida.")
+    fid = m.group(1)
+    status, html, _, final_url = await _http_get_text(f"https://workupload.com/file/{fid}")
+    if status in (404, 410):
+        raise HostLinkError("Workupload: el archivo no existe o fue eliminado (404).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"Workupload devolvió HTTP {status}; intentando con Chromium.", target_url=url)
+    low = (html or "").lower()
+    if "file not found" in low or "this file does not exist" in low:
+        raise HostLinkError("Workupload: el archivo no existe o fue eliminado (404).")
+    fname = f"workupload_{fid}"
+    m_fn = re.search(r'<h1[^>]*class="[^"]*fileName[^"]*"[^>]*>([^<]+)</h1>', html, re.IGNORECASE)
+    if m_fn:
+        fname = html_lib.unescape(m_fn.group(1)).strip()
+    api_st, api_txt, _, _ = await _http_get_text(
+        f"https://workupload.com/api/file/getDownloadServer/{fid}",
+        headers={"Referer": final_url, "X-Requested-With": "XMLHttpRequest"},
+    )
+    if api_st < 400 and api_txt:
+        try:
+            payload = json.loads(api_txt)
+            dl_u = str(((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("url") or "")
+            if dl_u.startswith(("http://", "https://")):
+                return ExtractedHostLink(host="workupload", direct_url=dl_u, filename=fname, headers={"Referer": final_url})
+        except ValueError:
+            pass
+    raise BrowserDownloadRequiredError("Workupload requiere Chromium para generar el enlace del servidor.", target_url=url)
+
+
+async def _extract_modsfire(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError("ModsFire: el archivo no existe o fue eliminado (404).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"ModsFire devolvió HTTP {status}; intentando con Chromium.", target_url=url)
+    m_dl = re.search(r'href="(https?://modsfire\.com/d/[A-Za-z0-9_-]+)"', html, re.IGNORECASE)
+    if m_dl:
+        d_url = html_lib.unescape(m_dl.group(1))
+        ok_b, sc, fu, sz, cdn_fn = await _probe_direct_binary(d_url, {"Referer": final_url})
+        if ok_b:
+            fname = cdn_fn or unquote(urlparse(fu).path.rsplit("/", 1)[-1]) or "modsfire_file"
+            return ExtractedHostLink(host="modsfire", direct_url=fu, filename=fname, size_bytes=sz, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError("ModsFire requiere navegador Chromium para resolver la descarga.", target_url=url)
+
+
+async def _extract_simple_or_browser_host(
+    url: str,
+    host_label: str,
+    *,
+    cdn_patterns: tuple[str, ...] = (),
+) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError(f"{host_label}: el archivo fue eliminado o no existe (HTTP {status}).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"{host_label} devolvió HTTP {status}; intentando con Chromium.", target_url=url)
+    low = (html or "").lower()
+    if any(m in low for m in ("file not found", "has been deleted", "no longer available", "does not exist")):
+        raise HostLinkError(f"{host_label}: el archivo no existe o fue eliminado (404).")
+    for pat in (
+        *cdn_patterns,
+        r'(?:href|src)=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|zip|rar|7z|iso|apk|exe|tar\.gz)(?:\?[^"\']*)?)["\']',
+    ):
+        m = re.search(pat, html, re.IGNORECASE)
+        if m:
+            cand = html_lib.unescape(m.group(1))
+            if cand.rstrip("/") != final_url.rstrip("/"):
+                fname = unquote(urlparse(cand).path.rsplit("/", 1)[-1]) or f"{host_label}_file"
+                return ExtractedHostLink(host=host_label, direct_url=cand, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError(f"{host_label} requiere navegador Chromium para obtener el enlace directo.", target_url=url)
+
+
+async def _extract_rootz(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    short = segs[-1] if segs else ""
+    if short:
+        api_st, api_txt, _, _ = await _http_get_text(f"https://www.rootz.so/api/files/download-by-short/{quote(short)}")
+        if api_st < 400 and api_txt:
+            try:
+                data = json.loads(api_txt)
+                if isinstance(data, dict):
+                    dl_u = str(data.get("url") or (data.get("data") or {}).get("url") or "")
+                    if dl_u.startswith(("http://", "https://")):
+                        fname = str(data.get("fileName") or data.get("name") or unquote(urlparse(dl_u).path.rsplit("/", 1)[-1]) or f"rootz_{short}")
+                        return ExtractedHostLink(host="rootz", direct_url=dl_u, filename=fname, headers={"Referer": url})
+            except ValueError:
+                pass
+    return await _extract_simple_or_browser_host(url, "rootz")
+
+
+async def _fetch_swisstransfer_items(url: str) -> tuple[str, str, list[dict[str, Any]]]:
+    parsed = urlparse(url)
+    m = re.search(r"/d/([A-Za-z0-9-]+)", parsed.path or "")
+    if not m:
+        raise HostLinkError("SwissTransfer: enlace no válido.")
+    tid = m.group(1)
+    st, txt, _, _ = await _http_get_text(f"https://www.swisstransfer.com/api/links/{tid}")
+    if st in (404, 410):
+        raise HostLinkError("SwissTransfer: el enlace expiró o no existe (404).")
+    try:
+        payload = json.loads(txt or "{}")
+    except ValueError:
+        payload = {}
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        raise BrowserDownloadRequiredError("SwissTransfer no devolvió metadatos; intentando con Chromium.", target_url=url)
+    dl_host = str(data.get("downloadHost") or "").strip()
+    container = data.get("container") if isinstance(data.get("container"), dict) else {}
+    files = container.get("files") if isinstance(container.get("files"), list) else []
+    if not dl_host or not files:
+        raise HostLinkError("SwissTransfer: el enlace expiró o no contiene archivos.")
+    title = str(container.get("message") or files[0].get("fileName") or f"swisstransfer_{tid}")
+    return dl_host, tid, [f for f in files if isinstance(f, dict) and f.get("UUID")]
+
+
+async def _extract_swisstransfer(url: str) -> ExtractedHostLink:
+    dl_host, tid, files = await _fetch_swisstransfer_items(url)
+    chosen = max(files, key=lambda f: int(f.get("fileSizeInBytes") or 0))
+    f_uuid = str(chosen["UUID"])
+    fname = str(chosen.get("fileName") or f"swisstransfer_{f_uuid}")
+    size = int(chosen.get("fileSizeInBytes") or 0)
+    direct = f"https://{dl_host}/api/download/{tid}/{f_uuid}"
+    return ExtractedHostLink(host="swisstransfer", direct_url=direct, filename=fname, size_bytes=size)
+
+
+async def _extract_catbox(url: str) -> ExtractedHostLink:
+    fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "catbox_file"
+    return ExtractedHostLink(host="catbox", direct_url=url, filename=fname)
+
+
+async def _extract_tmpfiles(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    direct = url if path.startswith("/dl/") else f"{parsed.scheme or 'https'}://{parsed.netloc}/dl{path}"
+    fname = unquote(path.rstrip("/").rsplit("/", 1)[-1]) or "tmpfiles_file"
+    return ExtractedHostLink(host="tmpfiles", direct_url=direct, filename=fname)
+
+
+async def _extract_filebin(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    if len(segs) >= 2:
+        return ExtractedHostLink(host="filebin", direct_url=url, filename=unquote(segs[-1]))
+    if len(segs) == 1:
+        bin_id = segs[0]
+        st, html, _, _ = await _http_get_text(url)
+        if st in (404, 410):
+            raise HostLinkError("Filebin: el contenedor expiró o no existe (404).")
+        m = re.search(rf'href=["\'](https?://filebin\.net/{re.escape(bin_id)}/[^"\']+)["\']', html, re.IGNORECASE)
+        if not m:
+            m_rel = re.search(rf'href=["\'](/{re.escape(bin_id)}/[^"\']+)["\']', html, re.IGNORECASE)
+            if m_rel:
+                cand = f"https://filebin.net{m_rel.group(1)}"
+                return ExtractedHostLink(host="filebin", direct_url=cand, filename=unquote(cand.rsplit("/", 1)[-1]))
+        else:
+            cand = html_lib.unescape(m.group(1))
+            return ExtractedHostLink(host="filebin", direct_url=cand, filename=unquote(cand.rsplit("/", 1)[-1]))
+    raise HostLinkError("Filebin: no se encontró archivo descargable.")
+
+
+async def _extract_video_embed_host(url: str, host_label: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError(f"{host_label}: el video fue eliminado o no existe (HTTP {status}).")
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(f"{host_label} devolvió HTTP {status}; intentando con Chromium.", target_url=url)
+    low = (html or "").lower()
+    if any(m in low for m in ("video not found", "file not found", "file was deleted", "we can't find the file")):
+        raise HostLinkError(f"{host_label}: el video fue eliminado o no existe (404).")
+    for pat in (
+        r'sources:\s*\[\s*\{\s*file:\s*["\'](https?://[^"\']+\.(?:m3u8|mp4)[^"\']*)["\']',
+        r'["\'](https?://[^"\']+\.m3u8[^"\']*)["\']',
+        r'MDCore\.wurl\s*=\s*["\'](//[^"\']+|https?://[^"\']+)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+\.mp4[^"\']*)["\']',
+    ):
+        m = re.search(pat, html, re.IGNORECASE)
+        if m:
+            raw_u = html_lib.unescape(m.group(1))
+            direct = f"https:{raw_u}" if raw_u.startswith("//") else raw_u
+            fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or f"{host_label}.mp4"
+            return ExtractedHostLink(host=host_label, direct_url=direct, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError(f"{host_label} requiere navegador Chromium para extraer el enlace.", target_url=url)
+
+
 async def _extract_generic_host(url: str, host_name: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     if status >= 400:
@@ -1288,6 +2037,180 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
             m_title = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
             title = html_lib.unescape(m_title.group(1)).split("-")[0].strip() if m_title else "MegaUp Folder"
             return HostFolder(host="megaup", title=title or "MegaUp Folder", items=items)
+    if host == "mediafire" and "/folder/" in (urlparse(url).path or "").lower():
+        m_mf = re.search(r"/folder/([A-Za-z0-9]{8,24})", urlparse(url).path or "", re.IGNORECASE)
+        if m_mf:
+            root_fk = m_mf.group(1)
+            folder_title = f"MediaFire {root_fk}"
+            with contextlib.suppress(Exception):
+                _, itxt, _, _ = await _http_get_text(
+                    f"https://www.mediafire.com/api/1.5/folder/get_info.php?folder_key={quote(root_fk)}&response_format=json"
+                )
+                ip = json.loads(itxt or "{}")
+                fn = str((((ip.get("response") or {}).get("folder_info") or {}).get("name")) or "").strip()
+                if fn:
+                    folder_title = fn
+            items: list[HostFolderItem] = []
+            pending: list[tuple[str, str]] = [(root_fk, "")]
+            calls = 0
+            while pending and calls < 15:
+                fk, prefix = pending.pop(0)
+                calls += 1
+                _, ftxt, _, _ = await _http_get_text(
+                    f"https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key={quote(fk)}&content_type=files&chunk=1&response_format=json"
+                )
+                try:
+                    fp = json.loads(ftxt or "{}")
+                except ValueError:
+                    fp = {}
+                fc = ((fp.get("response") or {}).get("folder_content") or {}) if isinstance(fp, dict) else {}
+                for fobj in (fc.get("files") or []):
+                    if not isinstance(fobj, dict):
+                        continue
+                    fname = str(fobj.get("filename") or "").strip()
+                    qk = str(fobj.get("quickkey") or "").strip()
+                    links = fobj.get("links") if isinstance(fobj.get("links"), dict) else {}
+                    dl_page = str(links.get("normal_download") or (f"https://www.mediafire.com/file/{qk}/file" if qk else ""))
+                    if fname and dl_page:
+                        sz = int(fobj.get("size") or 0) if str(fobj.get("size") or "").isdigit() else 0
+                        items.append(HostFolderItem(name=fname, size=sz, url=dl_page, rel_path=f"{prefix}{fname}"))
+                if calls < 15:
+                    calls += 1
+                    _, stxt, _, _ = await _http_get_text(
+                        f"https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key={quote(fk)}&content_type=folders&chunk=1&response_format=json"
+                    )
+                    try:
+                        sp = json.loads(stxt or "{}")
+                    except ValueError:
+                        sp = {}
+                    sc = ((sp.get("response") or {}).get("folder_content") or {}) if isinstance(sp, dict) else {}
+                    for sf in (sc.get("folders") or []):
+                        if isinstance(sf, dict) and sf.get("folderkey"):
+                            sname = str(sf.get("name") or sf["folderkey"]).strip()
+                            pending.append((str(sf["folderkey"]), f"{prefix}{sname}/"))
+            if items:
+                return HostFolder(host="mediafire", title=folder_title, items=items)
+    if host == "pixeldrain" and "/l/" in (urlparse(url).path or "").lower():
+        m_pd = re.search(r"/l/([A-Za-z0-9]+)", urlparse(url).path or "")
+        if m_pd:
+            lid = m_pd.group(1)
+            _, txt, _, _ = await _http_get_text(f"https://pixeldrain.com/api/list/{lid}")
+            try:
+                data = json.loads(txt or "{}")
+            except ValueError:
+                data = {}
+            files = data.get("files") if isinstance(data, dict) else None
+            if isinstance(files, list) and len(files) > 1:
+                return HostFolder(
+                    host="pixeldrain",
+                    title=str(data.get("title") or f"Pixeldrain {lid}"),
+                    items=[
+                        HostFolderItem(
+                            name=str(f.get("name") or f"file_{f.get('id')}"),
+                            size=int(f.get("size") or 0),
+                            url=f"https://pixeldrain.com/u/{f.get('id')}",
+                            rel_path=str(f.get("name") or f"file_{f.get('id')}"),
+                        )
+                        for f in files
+                        if isinstance(f, dict) and f.get("id")
+                    ],
+                )
+    if host == "terabox":
+        try:
+            title, files = await _fetch_terabox_list(url)
+            if len(files) > 1:
+                return HostFolder(
+                    host="terabox",
+                    title=title,
+                    items=[
+                        HostFolderItem(
+                            name=str(f.get("server_filename") or "terabox_file"),
+                            size=int(f.get("size") or 0),
+                            url=str(f["dlink"]),
+                            rel_path=str(f.get("path") or f.get("server_filename") or "").lstrip("/"),
+                        )
+                        for f in files
+                    ],
+                )
+        except Exception:
+            pass
+    if host == "yandex":
+        st, txt, _, _ = await _http_get_text(
+            f"https://cloud-api.yandex.net/v1/disk/public/resources?public_key={quote(url, safe='')}&limit=200"
+        )
+        if st < 400:
+            try:
+                data = json.loads(txt or "{}")
+            except ValueError:
+                data = {}
+            if isinstance(data, dict) and data.get("type") == "dir":
+                emb = ((data.get("_embedded") or {}).get("items") or []) if isinstance(data.get("_embedded"), dict) else []
+                items = [
+                    HostFolderItem(
+                        name=str(it.get("name") or "yandex_file"),
+                        size=int(it.get("size") or 0),
+                        url=str(it.get("file") or ""),
+                        rel_path=str(it.get("name") or "yandex_file"),
+                    )
+                    for it in emb
+                    if isinstance(it, dict) and it.get("type") == "file" and it.get("file")
+                ]
+                if len(items) > 1:
+                    return HostFolder(host="yandex", title=str(data.get("name") or "Yandex Disk"), items=items)
+    if host == "archive" and "/details/" in (urlparse(url).path or ""):
+        m_ia = re.search(r"/details/([^/?#]+)", urlparse(url).path or "")
+        if m_ia:
+            item_id = m_ia.group(1)
+            st, txt, _, _ = await _http_get_text(f"https://archive.org/metadata/{quote(item_id)}")
+            if st < 400:
+                try:
+                    meta = json.loads(txt or "{}")
+                except ValueError:
+                    meta = {}
+                files = meta.get("files") if isinstance(meta, dict) else None
+                if isinstance(files, list):
+                    ranked = _archive_best_files(item_id, files)
+                    if len(ranked) > 1:
+                        return HostFolder(
+                            host="archive",
+                            title=str(((meta.get("metadata") or {}) if isinstance(meta.get("metadata"), dict) else {}).get("title") or item_id),
+                            items=[HostFolderItem(name=n, size=sz, url=u, rel_path=n) for n, sz, u in ranked],
+                        )
+    if host == "swisstransfer":
+        try:
+            dl_host, tid, files = await _fetch_swisstransfer_items(url)
+            if len(files) > 1:
+                return HostFolder(
+                    host="swisstransfer",
+                    title=f"SwissTransfer {tid[:8]}",
+                    items=[
+                        HostFolderItem(
+                            name=str(f.get("fileName") or f"file_{f['UUID']}"),
+                            size=int(f.get("fileSizeInBytes") or 0),
+                            url=f"https://{dl_host}/api/download/{tid}/{f['UUID']}",
+                            rel_path=str(f.get("fileName") or f"file_{f['UUID']}"),
+                        )
+                        for f in files
+                    ],
+                )
+        except Exception:
+            pass
+    if host == "filebin":
+        segs = [s for s in (urlparse(url).path or "").split("/") if s]
+        if len(segs) == 1:
+            bin_id = segs[0]
+            st, html, _, _ = await _http_get_text(url)
+            if st < 400:
+                seen_fb: set[str] = set()
+                fb_items: list[HostFolderItem] = []
+                for m_fb in re.finditer(rf'href=["\'](?:https?://filebin\.net)?(/{re.escape(bin_id)}/[^"\'?#]+)["\']', html, re.IGNORECASE):
+                    full_u = f"https://filebin.net{m_fb.group(1)}"
+                    if full_u not in seen_fb and not full_u.endswith(("/archive", "/zip", "/tar")):
+                        seen_fb.add(full_u)
+                        fn = unquote(full_u.rsplit("/", 1)[-1])
+                        fb_items.append(HostFolderItem(name=fn, size=0, url=full_u, rel_path=fn))
+                if len(fb_items) > 1:
+                    return HostFolder(host="filebin", title=f"Filebin {bin_id}", items=fb_items)
     return None
 
 
@@ -1393,6 +2316,46 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_vikingfile(url)
         elif host == "datanodes":
             res = await _extract_datanodes(url)
+        elif host == "qiwi":
+            res = await _extract_qiwi(url)
+        elif host == "terabox":
+            res = await _extract_terabox(url)
+        elif host == "yandex":
+            res = await _extract_yandex(url)
+        elif host == "archive":
+            res = await _extract_archive(url)
+        elif host in {"sendcm", "hexload", "usersdrive", "uploady", "desiupload", "bowfile"}:
+            res = await _extract_xfss_host(url, host)
+        elif host == "workupload":
+            res = await _extract_workupload(url)
+        elif host == "modsfire":
+            res = await _extract_modsfire(url)
+        elif host == "akirabox":
+            res = await _extract_simple_or_browser_host(
+                url, "akirabox", cdn_patterns=(r'href=["\'](https?://[^"\']*akirabox[^"\']+/download[^"\']*)["\']',)
+            )
+        elif host == "ranoz":
+            res = await _extract_simple_or_browser_host(
+                url, "ranoz", cdn_patterns=(r'(?:href|src)=["\'](https?://st\d*\.ranoz\.gg/[^"\']+)["\']',)
+            )
+        elif host == "rootz":
+            res = await _extract_rootz(url)
+        elif host == "1cloudfile":
+            res = await _extract_simple_or_browser_host(
+                url, "1cloudfile", cdn_patterns=(r'href=["\'](https?://[^"\']*1cloudfile\.com/[^"\']+/download[^"\']*)["\']',)
+            )
+        elif host == "swisstransfer":
+            res = await _extract_swisstransfer(url)
+        elif host == "uploadhaven":
+            res = await _extract_simple_or_browser_host(url, "uploadhaven")
+        elif host == "catbox":
+            res = await _extract_catbox(url)
+        elif host == "tmpfiles":
+            res = await _extract_tmpfiles(url)
+        elif host == "filebin":
+            res = await _extract_filebin(url)
+        elif host in {"streamtape", "mixdrop", "voe", "filemoon"}:
+            res = await _extract_video_embed_host(url, host)
         else:
             res = await _extract_generic_host(url, host)
         record_host_result(host, True)
@@ -1400,4 +2363,5 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
     except Exception as exc:
         record_host_result(host, False, str(exc))
         raise
+
 

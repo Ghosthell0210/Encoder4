@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 import tempfile
@@ -28,7 +29,11 @@ class _FakeBadRequest(Exception):
 
 def _ensure_ui_and_handler_stubs() -> None:
     import hydrogram
-    from hydrogram import enums, errors
+    from hydrogram import enums, errors, types as h_types
+
+    for type_name in ("CallbackQuery", "InlineKeyboardButton", "InlineKeyboardMarkup", "Message"):
+        if not hasattr(h_types, type_name):
+            setattr(h_types, type_name, type(type_name, (), {}))
 
     if not hasattr(errors, "BadRequest"):
         errors.BadRequest = _FakeBadRequest  # type: ignore[attr-defined]
@@ -41,6 +46,16 @@ def _ensure_ui_and_handler_stubs() -> None:
         class _MessageNotModified(Exception):
             pass
         errors.MessageNotModified = _MessageNotModified  # type: ignore[attr-defined]
+    for err_name in (
+        "PasswordHashInvalid",
+        "PhoneCodeExpired",
+        "PhoneCodeInvalid",
+        "PhoneNumberInvalid",
+        "SessionPasswordNeeded",
+        "RPCError",
+    ):
+        if not hasattr(errors, err_name):
+            setattr(errors, err_name, type(err_name, (Exception,), {}))
     if not hasattr(enums, "ChatType"):
         class _ChatType:
             PRIVATE = "private"
@@ -87,11 +102,15 @@ def _ensure_ui_and_handler_stubs() -> None:
 
         hydrogram.filters = _Filters()  # type: ignore[attr-defined]
     if "aiosqlite" not in sys.modules:
-        import types
-        aio_mod = types.ModuleType("aiosqlite")
-        aio_mod.Connection = object  # type: ignore[attr-defined]
-        aio_mod.connect = AsyncMock()  # type: ignore[attr-defined]
-        sys.modules["aiosqlite"] = aio_mod
+        try:
+            importlib.import_module("aiosqlite")
+        except ImportError:
+            import types
+            aio_mod = types.ModuleType("aiosqlite")
+            aio_mod.Connection = object  # type: ignore[attr-defined]
+            aio_mod.Row = dict  # type: ignore[attr-defined]
+            aio_mod.connect = AsyncMock()  # type: ignore[attr-defined]
+            sys.modules["aiosqlite"] = aio_mod
 
 
 _ensure_ui_and_handler_stubs()
@@ -572,7 +591,7 @@ class TestPhase2DownloadersUploadersAndTTL(unittest.IsolatedAsyncioTestCase):
             qm._resolve_destination_chat = AsyncMock(return_value=(100, "Privado"))  # type: ignore[method-assign]
             qm._send_text_safe = AsyncMock()  # type: ignore[method-assign]
 
-            st_msg = SimpleNamespace(chat=SimpleNamespace(id=100), edit_text=AsyncMock())
+            st_msg = SimpleNamespace(chat=SimpleNamespace(id=100), edit_text=AsyncMock(), delete=AsyncMock())
             job = CompressionJob(
                 job_id="save01",
                 user_id=100,
@@ -604,7 +623,95 @@ class TestPhase2DownloadersUploadersAndTTL(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(saved.is_file())
             ttl_map = archive_tools.load_workspace_ttl(data_dir)
             self.assertIn("Movie (2026).mkv", ttl_map)
+            st_msg.edit_text.assert_awaited()
+            edited_txt = str(st_msg.edit_text.await_args.args[0])
+            self.assertIn("Guardado en Servidor", edited_txt)
+            self.assertIn("/ls", edited_txt)
+            qm._send_text_safe.assert_not_awaited()
+            st_msg.delete.assert_not_awaited()
+            fake_db.record_job_completion.assert_awaited()
+
+    async def test_queue_manager_save_to_server_fallbacks_when_edit_fails(self) -> None:
+        from core import queue_manager as qm_mod
+        from core.media_probe import MediaInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            ws_dir = root / "workspace"
+            data_dir = root / "data"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            src_file = work_dir / "Backup.zip"
+            src_file.write_bytes(b"zipbytes" * 16)
+
+            cfg = BotConfig(
+                api_id=1,
+                api_hash="x",
+                bot_token="1:x",
+                owner_id=100,
+                work_dir=work_dir,
+                workspace_dir=ws_dir,
+                data_dir=data_dir,
+                links_dir=root / "links",
+                bin_dir=root / "bin",
+                db_path=root / "bot.db",
+            )
+            fake_db = MagicMock()
+            fake_db.get_setting = AsyncMock(return_value="pixeldrain")
+            fake_db.get_effective_output_channel = AsyncMock(return_value=None)
+            fake_db.record_job_completion = AsyncMock()
+            fake_db.record_job_metrics = AsyncMock()
+            fake_db.get_custom_thumb = AsyncMock(return_value="")
+            fake_db.delete_persisted_job = AsyncMock()
+            qm = QueueManager(
+                SimpleNamespace(),
+                cfg,
+                fake_db,
+                SimpleNamespace(),
+                SimpleNamespace(is_connected=False, is_premium=False),
+            )
+            qm._resolve_destination_chat = AsyncMock(return_value=(100, "Privado"))  # type: ignore[method-assign]
+            qm._send_text_safe = AsyncMock()  # type: ignore[method-assign]
+
+            st_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=100),
+                edit_text=AsyncMock(side_effect=RuntimeError("Message can't be edited")),
+                delete=AsyncMock(),
+            )
+            job = CompressionJob(
+                job_id="save02",
+                user_id=100,
+                user_label="tester",
+                chat_id=100,
+                status_message=st_msg,
+                filename="Backup.zip",
+                local_input_path=src_file,
+                options=CompressionOptions(),
+                action_kind="leech",
+                save_to_server=True,
+            )
+            fake_info = MediaInfo(
+                path=src_file,
+                file_size=src_file.stat().st_size,
+                duration=0.0,
+                width=0,
+                height=0,
+                video_codec="unknown",
+                audio_codec="unknown",
+            )
+            with (
+                patch.object(qm_mod, "probe_media", AsyncMock(return_value=fake_info)),
+                patch.object(qm_mod, "is_non_video_file", return_value=True),
+            ):
+                await qm._execute_job(job)
+
+            self.assertTrue((ws_dir / "Backup.zip").is_file())
             qm._send_text_safe.assert_awaited()
+            st_msg.delete.assert_awaited()
+            fake_db.record_job_completion.assert_awaited()
 
 
 class TestPhase2GitUpdaterSpecificity(unittest.TestCase):

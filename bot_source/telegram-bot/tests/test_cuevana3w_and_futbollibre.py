@@ -86,6 +86,9 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
         gatonplayseries.clear_gatonplay_cache()
         futbol_handlers.pending_futbol_agendas.clear()
 
+    def tearDown(self) -> None:
+        futbol_handlers.pending_futbol_agendas.clear()
+
     def test_compression_job_has_poster_card_slot(self) -> None:
         job = CompressionJob(
             job_id="j1234",
@@ -1591,6 +1594,186 @@ https://cdn.example.net/live/480p.m3u8
                     delattr(fake_hydro, "raw")
                 else:
                     fake_hydro.raw = orig_raw
+
+        asyncio.run(_run())
+
+    def test_multi_user_rtmp_concurrent_cap_threads_and_per_user_config(self) -> None:
+        from types import SimpleNamespace
+        from typing import Any
+        from core import database, rtmp_streamer
+        from handlers import futbol_handlers
+
+        args = rtmp_streamer.build_rtmp_ffmpeg_args(
+            "/usr/bin/ffmpeg",
+            "https://edge.example.com/live/index.m3u8",
+            "rtmps://dc1-1.rtmp.t.me/s",
+            "111:secretkey",
+        )
+        self.assertIn("-threads", args)
+        self.assertEqual(args[args.index("-threads") + 1], "2")
+        self.assertIn("-reconnect_at_eof", args)
+        self.assertIn("-reconnect_on_network_error", args)
+
+        class _LiveProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.stderr = None
+                self._wait_evt = asyncio.Event()
+
+            async def wait(self) -> int:
+                await self._wait_evt.wait()
+                return 0 if self.returncode is None else self.returncode
+
+            def terminate(self) -> None:
+                self.returncode = 0
+                self._wait_evt.set()
+
+            def kill(self) -> None:
+                self.returncode = -9
+                self._wait_evt.set()
+
+        async def _run() -> None:
+            mgr = rtmp_streamer.RtmpLiveManager(Path("/tmp"), max_concurrent=3)
+            procs: list[_LiveProc] = []
+
+            async def _fake_exec(*_a, **_kw):
+                p = _LiveProc(len(procs) + 5000)
+                procs.append(p)
+                return p
+
+            with (
+                patch.object(rtmp_streamer, "ensure_ffmpeg", return_value=("/usr/bin/ffmpeg", "")),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            ):
+                s1 = await mgr.start_stream(
+                    match_title="Match 1",
+                    channel_name="OP1",
+                    hls_url="https://edge.example.com/m1.m3u8",
+                    rtmp_url="rtmps://dc1-1.rtmp.t.me/s",
+                    stream_key="user1_key_aaaa",
+                    user_id=101,
+                    startup_verify_sec=0.05,
+                )
+                s2 = await mgr.start_stream(
+                    match_title="Match 2",
+                    channel_name="OP2",
+                    hls_url="https://edge.example.com/m2.m3u8",
+                    rtmp_url="rtmps://dc1-1.rtmp.t.me/s",
+                    stream_key="user2_key_bbbb",
+                    user_id=102,
+                    startup_verify_sec=0.05,
+                )
+                # Same destination conflict rejected before hitting 3-stream cap
+                with self.assertRaises(RuntimeError):
+                    await mgr.start_stream(
+                        match_title="Same Dest Conflict",
+                        channel_name="OP1",
+                        hls_url="https://edge.example.com/m4.m3u8",
+                        rtmp_url="rtmps://dc1-1.rtmp.t.me/s",
+                        stream_key="user1_key_aaaa",
+                        user_id=105,
+                        startup_verify_sec=0.05,
+                    )
+                s3 = await mgr.start_stream(
+                    match_title="Match 3",
+                    channel_name="OP3",
+                    hls_url="https://edge.example.com/m3.m3u8",
+                    rtmp_url="rtmps://dc1-1.rtmp.t.me/s",
+                    stream_key="user3_key_cccc",
+                    user_id=103,
+                    startup_verify_sec=0.05,
+                )
+                self.assertEqual(mgr.active_count(), 3)
+
+                # 4th distinct stream hits server capacity cap (3)
+                with self.assertRaises(RuntimeError):
+                    await mgr.start_stream(
+                        match_title="Over Capacity",
+                        channel_name="OP1",
+                        hls_url="https://edge.example.com/m4.m3u8",
+                        rtmp_url="rtmps://dc1-1.rtmp.t.me/s",
+                        stream_key="user4_key_dddd",
+                        user_id=104,
+                        startup_verify_sec=0.05,
+                    )
+
+                await mgr.stop(stream_id=s1.stream_id)
+                self.assertEqual(mgr.active_count(), 2)
+                self.assertFalse(mgr.is_active(s1.stream_id))
+                self.assertTrue(mgr.is_active(s2.stream_id))
+                self.assertTrue(mgr.is_active(s3.stream_id))
+                await mgr.stop()
+                self.assertEqual(mgr.active_count(), 0)
+
+            # Verify non-owner /futbol rtmp sets per-user RTMP & /futbol rtmp off clears it
+            from test_health_backup import _LOCAL_ASQL
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = BotConfig(
+                    api_id=1,
+                    api_hash="x",
+                    bot_token="1:x",
+                    owner_id=42,
+                    work_dir=Path(tmp) / "work",
+                    workspace_dir=Path(tmp) / "ws",
+                    data_dir=Path(tmp) / "data",
+                    bin_dir=Path(tmp) / "bin",
+                )
+                cfg.work_dir.mkdir(parents=True, exist_ok=True)
+                cfg.data_dir.mkdir(parents=True, exist_ok=True)
+                db = database.Database(cfg.db_path)
+                with patch.object(database, "aiosqlite", _LOCAL_ASQL):
+                    await db.init(
+                        owner_id=42,
+                        default_access_mode="public",
+                        default_concurrent_jobs=1,
+                        default_max_threads=2,
+                        default_uploader="gofile",
+                    )
+                    try:
+                        await db.add_user(99, 42, "member")
+                        from hydrogram import filters
+
+                        registered: list[Any] = []
+
+                        class _App:
+                            def on_message(self, *a, **kw):
+                                def _dec(fn):
+                                    registered.append((a[0] if a else None, fn))
+                                    return fn
+                                return _dec
+
+                            def on_callback_query(self, *a, **kw):
+                                return lambda fn: fn
+
+                        futbol_handlers.register_futbol_handlers(_App(), cfg, db, SimpleNamespace(), mgr)
+                        cmd_fn = next(
+                            fn for flt, fn in registered if hasattr(flt, "commands") and "futbol" in flt.commands
+                        )
+                        replies: list[str] = []
+
+                        class _Msg:
+                            def __init__(self, text: str) -> None:
+                                self.text = text
+                                self.from_user = SimpleNamespace(id=99, username="member", first_name="Member")
+                                self.chat = SimpleNamespace(id=99, type="private")
+
+                            async def reply_text(self, text: str, **_kw):
+                                replies.append(text)
+                                return SimpleNamespace(edit_text=AsyncMock())
+
+                        await cmd_fn(None, _Msg("/futbol rtmp rtmps://dc4-1.rtmp.t.me/s 9999:USERSECRETKEY9"))
+                        u_url, u_key = await db.get_user_futbol_rtmp(99)
+                        self.assertEqual(u_url, "rtmps://dc4-1.rtmp.t.me/s")
+                        self.assertEqual(u_key, "9999:USERSECRETKEY9")
+                        self.assertTrue(any("Destino RTMP personal" in r and "guardado" in r for r in replies))
+                        self.assertEqual(await db.get_setting("futbol_rtmp_key", ""), "")
+
+                        await cmd_fn(None, _Msg("/futbol rtmp off"))
+                        self.assertEqual(await db.get_user_futbol_rtmp(99), ("", ""))
+                    finally:
+                        await db.close()
 
         asyncio.run(_run())
 

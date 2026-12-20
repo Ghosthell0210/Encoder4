@@ -15,7 +15,7 @@ from urllib.parse import urlparse, urlunparse
 from config import BotConfig
 from core import net_guard
 from core.database import Database
-from core.futbollibre import DEFAULT_FUTBOL_BASE
+from core.futbollibre import DEFAULT_FUTBOL_BASE, FUTBOL_FALLBACK_BASES
 from core.gatonplayseries import GATONPLAY_BASE
 from core.resource_monitor import OwnerTelemetry, quick_owner_telemetry
 from core.rtmp_streamer import mask_url_credentials
@@ -519,7 +519,7 @@ class HealthCheckResult:
     checked_at: float = 0.0
 
 
-async def probe_domain_http(url: str, timeout_sec: float = 8.0) -> tuple[str, str, float]:
+async def probe_domain_http(url: str, timeout_sec: float = 10.0, retries: int = 1) -> tuple[str, str, float]:
     """Comprueba accesibilidad HTTP de un dominio externo sin filtrar query strings ni credenciales."""
     try:
         safe_url = _validate_external_url(url)
@@ -527,7 +527,6 @@ async def probe_domain_http(url: str, timeout_sec: float = 8.0) -> tuple[str, st
         return "fail", f"URL inválida: {exc}", 0.0
 
     display_url = sanitize_url_for_log(safe_url)
-    t0 = time.monotonic()
     try:
         import aiohttp  # Lazy para permitir pruebas aisladas sin aiohttp instalado
     except ImportError as exc:
@@ -541,29 +540,56 @@ async def probe_domain_http(url: str, timeout_sec: float = 8.0) -> tuple[str, st
         ),
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
     }
-    timeout = aiohttp.ClientTimeout(total=timeout_sec)
-    proxy_url = net_guard.get_active_proxy(safe_url)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(safe_url, allow_redirects=True, proxy=proxy_url) as resp:
-                ms = (time.monotonic() - t0) * 1000.0
-                code = int(resp.status)
-                if 200 <= code < 400:
-                    return "ok", f"HTTP {code} ({display_url})", ms
-                if code in {403, 429, 503}:
-                    return "warn", f"HTTP {code} / posible reto anti-bot ({display_url})", ms
-                if code >= 500:
-                    return "fail", f"HTTP {code} error del servidor ({display_url})", ms
-                return "warn", f"HTTP {code} ({display_url})", ms
-    except asyncio.TimeoutError:
-        ms = (time.monotonic() - t0) * 1000.0
-        logger.warning("Timeout sondeando dominio %s tras %.0f ms", display_url, ms)
-        return "fail", f"Timeout tras {timeout_sec:.0f}s ({display_url})", ms
-    except Exception as exc:
-        ms = (time.monotonic() - t0) * 1000.0
-        err_name = type(exc).__name__
-        logger.warning("Error sondeando dominio %s: %s: %s", display_url, err_name, exc)
-        return "fail", f"{err_name}: {str(exc)[:90]} ({display_url})", ms
+    max_attempts = max(1, 1 + int(retries))
+    last_result: tuple[str, str, float] = ("fail", f"Sin respuesta ({display_url})", 0.0)
+    for attempt in range(max_attempts):
+        t0 = time.monotonic()
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        proxy_url = net_guard.get_active_proxy(safe_url)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(safe_url, allow_redirects=True, proxy=proxy_url) as resp:
+                    ms = (time.monotonic() - t0) * 1000.0
+                    code = int(resp.status)
+                    if 200 <= code < 400:
+                        return "ok", f"HTTP {code} ({display_url})", ms
+                    if code in {403, 429, 503}:
+                        return "warn", f"HTTP {code} / posible reto anti-bot ({display_url})", ms
+                    if code >= 500:
+                        last_result = ("fail", f"HTTP {code} error del servidor ({display_url})", ms)
+                    else:
+                        return "warn", f"HTTP {code} ({display_url})", ms
+        except asyncio.TimeoutError:
+            ms = (time.monotonic() - t0) * 1000.0
+            logger.warning("Timeout sondeando dominio %s tras %.0f ms (intento %d/%d)", display_url, ms, attempt + 1, max_attempts)
+            last_result = ("fail", f"Timeout tras {timeout_sec:.0f}s ({display_url})", ms)
+        except Exception as exc:
+            ms = (time.monotonic() - t0) * 1000.0
+            err_name = type(exc).__name__
+            logger.warning("Error sondeando dominio %s: %s: %s (intento %d/%d)", display_url, err_name, exc, attempt + 1, max_attempts)
+            last_result = ("fail", f"{err_name}: {str(exc)[:90]} ({display_url})", ms)
+        if attempt + 1 < max_attempts:
+            await asyncio.sleep(0.5)
+    return last_result
+
+
+async def probe_futbol_domain_with_fallback(
+    primary_url: str,
+    probe_fn: Callable[[str], Awaitable[tuple[str, str, float]]] | None = None,
+) -> tuple[str, str, float]:
+    """Sondea el dominio /futbol principal y, si falla, comprueba espejos alternativos antes de alertar."""
+    fn = probe_fn or probe_domain_http
+    st, det, ms = await fn(primary_url)
+    if st != "fail":
+        return st, det, ms
+    prim_norm = primary_url.rstrip("/").lower()
+    for alt in FUTBOL_FALLBACK_BASES:
+        if alt.rstrip("/").lower() == prim_norm:
+            continue
+        alt_st, alt_det, alt_ms = await fn(alt)
+        if alt_st == "ok":
+            return "ok", f"Primario lento/caído; espejo OK ({sanitize_url_for_log(alt)})", alt_ms
+    return st, det, ms
 
 
 class HealthMonitor:
@@ -583,10 +609,12 @@ class HealthMonitor:
         system_interval_sec: float = SYSTEM_INTERVAL_SEC,
         network_interval_sec: float = NETWORK_INTERVAL_SEC,
         reminder_cooldown_sec: float = REMINDER_COOLDOWN_SEC,
+        domain_fail_threshold: int = 1,
     ) -> None:
         self._client = client
         self._config = config
         self._db = db
+        self._custom_domain_probe = domain_probe_fn is not None
         self._domain_probe_fn = domain_probe_fn or probe_domain_http
         self._telemetry_fn = telemetry_fn or quick_owner_telemetry
         self._proxy_summary_fn = proxy_summary_fn or (lambda: net_guard.get_net_guard().proxy_status_summary())
@@ -595,6 +623,7 @@ class HealthMonitor:
         self._system_interval_sec = max(10.0, float(system_interval_sec))
         self._network_interval_sec = max(30.0, float(network_interval_sec))
         self._reminder_cooldown_sec = max(60.0, float(reminder_cooldown_sec))
+        self._domain_fail_threshold = max(1, int(domain_fail_threshold))
 
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -604,6 +633,7 @@ class HealthMonitor:
         self._last_results: dict[str, HealthCheckResult] = {}
         self._last_status: dict[str, str] = {}
         self._last_alert_ts: dict[str, float] = {}
+        self._domain_fail_streaks: dict[str, int] = {}
 
     def get_last_results(self) -> list[HealthCheckResult]:
         order = ("disk", "ram", "proxies", "futbol_domain", "gatonplay_domain")
@@ -802,7 +832,10 @@ class HealthMonitor:
 
         # Dominio /futbol
         futbol_base = (await self._db.get_setting("futbol_domain", DEFAULT_FUTBOL_BASE)).strip() or DEFAULT_FUTBOL_BASE
-        st_f, det_f, ms_f = await self._domain_probe_fn(futbol_base)
+        if self._custom_domain_probe:
+            st_f, det_f, ms_f = await self._domain_probe_fn(futbol_base)
+        else:
+            st_f, det_f, ms_f = await probe_futbol_domain_with_fallback(futbol_base, self._domain_probe_fn)
         results.append(
             HealthCheckResult(
                 key="futbol_domain",
@@ -853,6 +886,17 @@ class HealthMonitor:
             for res in batch:
                 prev = self._last_status.get(res.key, "ok")
                 self._last_results[res.key] = res
+
+                if res.key in {"futbol_domain", "gatonplay_domain"}:
+                    if res.status in {"warn", "fail"}:
+                        streak = self._domain_fail_streaks.get(res.key, 0) + 1
+                        self._domain_fail_streaks[res.key] = streak
+                        if streak < self._domain_fail_threshold and prev == "ok":
+                            # Confirmar fallo en el siguiente ciclo antes de alertar al dueño
+                            continue
+                    else:
+                        self._domain_fail_streaks[res.key] = 0
+
                 self._last_status[res.key] = res.status
 
                 if res.status in {"warn", "fail"}:

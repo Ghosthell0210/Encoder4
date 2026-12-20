@@ -443,12 +443,43 @@ def build_user_settings_keyboard(
 def format_help_card(category: str = "main", is_owner: bool = False) -> str:
     """Guía interactiva por categorías para /help."""
     cat = (category or "main").strip().lower()
+    aliases = {
+        "paginas": "sites",
+        "páginas": "sites",
+        "sitios": "sites",
+        "servers": "sites",
+        "servidores": "sites",
+        "buscadores": "search",
+        "archivos": "files",
+        "ajustes": "settings",
+    }
+    cat = aliases.get(cat, cat)
+    if cat == "sites":
+        return (
+            "🌐 **Guía · Páginas y Servidores Compatibles**\n"
+            f"`{DIVIDER}`\n"
+            "🎬 **Cine, Series y TV en Vivo:**\n"
+            "`CompucaliTV` · `Gatonplay` · `Mega-MKV` · `Cuevana3w` · `Fútbol Libre`\n\n"
+            "🌸 **Anime, Donghua y Manga:**\n"
+            "`AnimeYT` · `AnimeFLV` · `SeriesDonghua` · `DonghuaLife` · `Xiansear` · `SubManhwa` · `Olympus`\n\n"
+            "🎮 **Juegos PC, APKs y Libros:**\n"
+            "`DODI Repacks` · `Gamezfull` · `Uptodown` · `APKPure` · `Open Library` · `Google Books` · `Gutenberg`\n\n"
+            "☁️ **Servidores de Descarga (Archivos y Carpetas):**\n"
+            "`MediaFire` · `Mega.nz` · `Google Drive` · `Pixeldrain` · `GoFile` · `Buzzheavier` · `FuckingFast` · "
+            "`1Fichier` · `TeraBox` · `Dropbox` · `Yandex Disk` · `Krakenfiles` · `Qiwi` · `Bunkr` · `DataNodes` · "
+            "`MegaUp` · `VikingFile` · `Transfer.it` · `Send.cm` · `Workupload` · `ModsFire` · `Akirabox` · "
+            "`Ranoz` · `Rootz` · `1Cloudfile` · `Hexload` · `UsersDrive` · `Uploady` · `DesiUpload` · `Bowfile` · "
+            "`SwissTransfer` · `UploadHaven` · `Catbox` · `TmpFiles` · `Filebin` · `Archive.org`\n\n"
+            "▶️ **Video, Streaming y Redes:**\n"
+            "`YouTube` · `Streamtape` · `MixDrop` · `Voe.sx` · `Filemoon` · `VideoApp` · `HLS/M3U8` · "
+            "`Magnets/Torrents` · sitios de `yt-dlp` y detección web automática"
+        )
     if cat == "search":
         return (
             "🔎 **Guía · Buscadores y Catálogos**\n"
             f"`{DIVIDER}`\n"
             "├ `/buscar <texto>` — Cine, Series, Gatonplay, Anime, Donghuas y Manga\n"
-            "├ `/futbol` — Agenda en vivo, emisión RTMP al canal y grabación DVR\n"
+            "├ `/futbol` — Agenda en vivo, emisión RTMP (global o personal) y DVR\n"
             "├ `/gaton <texto|url>` · `/estrenos` · `/ranking`\n"
             "├ `/anime <nombre>` · `/manga <nombre>` (descarga `.cbz`/`.zip`)\n"
             "├ `/youtube <texto>` (o `@bot <texto>` en cualquier chat)\n"
@@ -472,6 +503,7 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
             "├ `/auto` — Encola videos seguidos automáticamente con tu preset\n"
             "├ `/canal <id|@canal|aqui|off>` — Define el chat/canal destino\n"
             "├ `/canales [url]` y `/seguir <url>` — Alertas y descarga de estrenos\n"
+            "├ `/futbol rtmp <url> <clave>` — Configura tu RTMP personal o usa el global\n"
             "├ `/setthumb` · `/delthumb` — Miniatura personalizada (responde a foto)\n"
             "└ `/setwatermark [tl|tr|bl|br] texto` · `/delwatermark` — Marca de agua"
         )
@@ -492,6 +524,7 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
         "Envía directamente cualquier **video**, **archivo comprimido**, **enlace web** o **magnet**.\n\n"
         "├ **Cola y Estado:** `/queue` · `/stats` · `/cancel` · `/id`\n"
         "├ **Explorador Servidor:** `/ls` · `/unzip` · `/leech`\n"
+        "├ **Páginas Compatibles:** pulsa **🌐 Páginas** o envía `/help paginas`\n"
         "└ **Menú Principal:** `/start`\n\n"
         "👇 *Elige una categoría para ver los detalles:*"
     )
@@ -504,15 +537,18 @@ def build_help_keyboard(active_cat: str = "main", is_owner: bool = False) -> Inl
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(_lbl("main", "🏠 Resumen"), callback_data="menu:help_cat:main"),
-            InlineKeyboardButton(_lbl("search", "🔎 Buscadores"), callback_data="menu:help_cat:search"),
+            InlineKeyboardButton(_lbl("sites", "🌐 Páginas"), callback_data="menu:help_cat:sites"),
         ],
         [
+            InlineKeyboardButton(_lbl("search", "🔎 Buscadores"), callback_data="menu:help_cat:search"),
             InlineKeyboardButton(_lbl("files", "📁 Archivos /ls"), callback_data="menu:help_cat:files"),
+        ],
+        [
             InlineKeyboardButton(_lbl("settings", "⚙️ Ajustes"), callback_data="menu:help_cat:settings"),
         ],
     ]
     if is_owner:
-        rows.append([InlineKeyboardButton(_lbl("admin", "🛠️ Comandos Admin"), callback_data="menu:help_cat:admin")])
+        rows[-1].append(InlineKeyboardButton(_lbl("admin", "🛠️ Comandos Admin"), callback_data="menu:help_cat:admin"))
     rows.append([InlineKeyboardButton("⬅️ Volver al Menú", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
@@ -777,6 +813,33 @@ _SERVER_PROVIDER_NAMES: dict[str, str] = {
     "transfer": "Transfer.it",
     "transferit": "Transfer.it",
     "megaup": "MegaUp",
+    "vikingfile": "VikingFile",
+    "datanodes": "DataNodes",
+    "qiwi": "Qiwi.gg",
+    "terabox": "TeraBox",
+    "yandex": "Yandex Disk",
+    "archive": "Archive.org",
+    "sendcm": "Send.cm",
+    "workupload": "Workupload",
+    "modsfire": "ModsFire",
+    "akirabox": "AkiraBox",
+    "ranoz": "Ranoz",
+    "rootz": "Rootz",
+    "1cloudfile": "1CloudFile",
+    "hexload": "HexLoad",
+    "usersdrive": "UsersDrive",
+    "uploady": "Uploady",
+    "desiupload": "DesiUpload",
+    "bowfile": "BowFile",
+    "swisstransfer": "SwissTransfer",
+    "uploadhaven": "UploadHaven",
+    "catbox": "Catbox",
+    "tmpfiles": "TmpFiles",
+    "filebin": "Filebin",
+    "streamtape": "Streamtape",
+    "mixdrop": "MixDrop",
+    "voe": "VOE",
+    "filemoon": "Filemoon",
     "embed": "Embeds",
     "magnet": "Magnet",
 }

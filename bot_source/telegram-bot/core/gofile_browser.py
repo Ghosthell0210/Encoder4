@@ -579,8 +579,14 @@ async def download_via_browser_click(
             def _watch_resp(resp: Any) -> None:
                 rurl = str(resp.url or "").lower()
                 st = int(getattr(resp, "status", 0) or 0)
+                if any(s in rurl for s in ("favicon", ".css", ".png", ".jpg", ".svg", ".woff", "cdn-cgi/")):
+                    return
                 if st in (401, 403, 404, 410) and any(
-                    k in rurl for k in ("download", "/dl/", "mediafire", "megaup", "1fichier", "buzzheavier", "krakenfiles", "transfer.it")
+                    k in rurl for k in (
+                        "download", "/dl/", "mediafire", "megaup", "1fichier", "buzzheavier",
+                        "krakenfiles", "transfer.it", "workupload", "modsfire", "send.cm", "qiwi.gg",
+                        "ranoz", "akirabox", "1cloudfile", "rootz", "terabox",
+                    )
                 ):
                     http_fail_reasons.append(f"HTTP {st}")
 
@@ -639,7 +645,9 @@ async def download_via_browser_click(
                                     const h = mf.getAttribute('href') || '';
                                     if (h.startsWith('http') && !h.includes('mediafire.com/file')) return h;
                                 }
-                                const mu = document.querySelector('a.btn-free[href], a[href*="download.megaup.net"]');
+                                const mu = document.querySelector(
+                                    'a.btn-free[href], a[href*="download.megaup.net"], a[href*="spyderrock.com"], a[href*="ranoz.gg"], a[href*="1cloudfile.com"][href*="download"], a[href*="modsfire.com/d/"]'
+                                );
                                 if (mu) {
                                     const h = mu.getAttribute('href') || '';
                                     if (h.startsWith('http')) return h;

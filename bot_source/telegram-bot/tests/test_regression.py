@@ -714,6 +714,12 @@ class TestHydroCompress40UX(unittest.TestCase):
 
         # Ayuda interactiva por categorías y ajustes personales
         self.assertIn("Buscadores", ui_helpers.format_help_card("search", is_owner=False))
+        sites_help = ui_helpers.format_help_card("sites", is_owner=False)
+        self.assertLess(len(sites_help), 3500)
+        for site_kw in ("CompucaliTV", "MediaFire", "TeraBox", "DODI Repacks", "YouTube", "Pixeldrain"):
+            self.assertIn(site_kw, sites_help)
+        self.assertEqual(sites_help, ui_helpers.format_help_card("paginas", is_owner=False))
+        self.assertIn("menu:help_cat:sites", [getattr(b, "callback_data", "") for r in ui_helpers.build_help_keyboard("main", is_owner=False).inline_keyboard for b in r])
         self.assertIn("🛠️ Comandos Admin", [getattr(b, "text", "") for r in ui_helpers.build_help_keyboard("main", is_owner=True).inline_keyboard for b in r])
         self.assertNotIn("admin", [getattr(b, "callback_data", "").split(":")[-1] for r in ui_helpers.build_help_keyboard("main", is_owner=False).inline_keyboard for b in r])
 

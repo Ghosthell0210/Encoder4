@@ -15,13 +15,99 @@ from urllib.parse import quote
 
 import aiohttp
 
-from core.ffmpeg_bootstrap import ensure_ytdlp
+import signal
+from core.ffmpeg_bootstrap import ensure_ffmpeg, ensure_ytdlp
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import _extract_buzzheavier
 
 logger = logging.getLogger("hydrocompress.external_transfer")
 
 DownloadProgressCb = Callable[[int, int, float], Awaitable[None]]
+DvrRefreshCb = Callable[[], Awaitable[tuple[str, dict[str, str]] | None]]
+
+
+async def _graceful_stop_dvr_proc(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    send_sig = getattr(proc, "send_signal", None)
+    try:
+        if callable(send_sig) and hasattr(signal, "SIGINT"):
+            send_sig(signal.SIGINT)
+            await asyncio.wait_for(proc.wait(), timeout=12.0)
+            return
+    except (asyncio.TimeoutError, ProcessLookupError, ValueError, OSError):
+        pass
+    try:
+        if proc.returncode is None:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=10.0)
+    except (asyncio.TimeoutError, ProcessLookupError, OSError):
+        kill_fn = getattr(proc, "kill", None)
+        if callable(kill_fn) and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                kill_fn()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+
+
+async def _concat_dvr_segments(
+    parts: list[Path],
+    dest_path: Path,
+    bin_dir: Path,
+) -> Path:
+    non_empty = [p for p in parts if p.is_file() and p.stat().st_size > 0]
+    if not non_empty:
+        raise RuntimeError("La grabación DVR terminó sin datos válidos.")
+    if len(non_empty) == 1:
+        single = non_empty[0]
+        if single != dest_path:
+            single.replace(dest_path)
+        return dest_path
+
+    ffmpeg_bin, _ = await asyncio.to_thread(ensure_ffmpeg, bin_dir)
+    if not ffmpeg_bin:
+        largest = max(non_empty, key=lambda p: p.stat().st_size)
+        if largest != dest_path:
+            largest.replace(dest_path)
+        return dest_path
+
+    concat_list = dest_path.parent / f"{dest_path.stem}_parts.txt"
+    concat_lines = []
+    for p in non_empty:
+        escaped = str(p.resolve()).replace("'", "'\\''")
+        concat_lines.append(f"file '{escaped}'")
+    concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+    merged_tmp = dest_path.parent / f"{dest_path.stem}_merged.mp4"
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-nostdin",
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", str(concat_list),
+        "-c", "copy",
+        "-movflags", "+faststart",
+        str(merged_tmp),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    rc = await proc.wait()
+    with contextlib.suppress(OSError):
+        concat_list.unlink(missing_ok=True)
+    if rc == 0 and merged_tmp.is_file() and merged_tmp.stat().st_size > 0:
+        for p in non_empty:
+            if p != dest_path:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+        merged_tmp.replace(dest_path)
+        return dest_path
+
+    with contextlib.suppress(OSError):
+        merged_tmp.unlink(missing_ok=True)
+    largest = max(non_empty, key=lambda p: p.stat().st_size)
+    if largest != dest_path:
+        largest.replace(dest_path)
+    return dest_path
 
 
 async def record_livestream(
@@ -34,10 +120,11 @@ async def record_livestream(
     on_progress: DownloadProgressCb | None = None,
     *,
     headers: dict[str, str] | None = None,
+    refresh_url_cb: DvrRefreshCb | None = None,
     ensure_ytdlp_fn: Callable[[Path], Any] | None = None,
     split_cmd_fn: Callable[[str], list[str]] | None = None,
 ) -> Path:
-    """Graba una transmisión en directo (DVR) con yt-dlp/ffmpeg hasta finalizar o detenerse."""
+    """Graba una transmisión en directo (DVR) con reconexión, recuperación de cortes y cierre limpio."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     _ensure_ytdlp = ensure_ytdlp_fn or ensure_ytdlp
     _split_cmd = split_cmd_fn or shlex.split
@@ -51,42 +138,92 @@ async def record_livestream(
         if max_height
         else "best"
     )
-    cmd = [
-        *_split_cmd(str(ytdlp)),
-        "-f", fmt_arg,
-        "--hls-use-mpegts",
-        "--no-part",
-    ]
-    for hk, hv in (headers or {}).items():
-        clean_k = str(hk or "").replace("\r", "").replace("\n", "").replace("\x00", "").replace(":", "").strip()
-        clean_v = str(hv or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
-        if clean_k and clean_v and clean_k.lower() in {"user-agent", "referer", "origin", "cookie"}:
-            cmd.extend(["--add-header", f"{clean_k}:{clean_v}"])
-    cmd.extend(["-o", str(out_path), url])
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-    )
+    cur_url = url
+    cur_headers = dict(headers or {})
+    recorded_parts: list[Path] = []
     t0 = time.monotonic()
-    while proc.returncode is None:
-        if cancel_event.is_set():
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            await proc.wait()
-            raise JobCancelledError("Grabación DVR cancelada.")
-        if stop_event is not None and stop_event.is_set():
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            await asyncio.wait_for(proc.wait(), timeout=15)
-            break
-        if on_progress and out_path.is_file():
-            sz = out_path.stat().st_size
-            elapsed = max(1.0, time.monotonic() - t0)
-            await on_progress(sz, 0, sz / elapsed)
-        await asyncio.sleep(2.0)
+    prior_bytes = 0
+    max_segments = 4 if refresh_url_cb is not None else 2
 
-    if not out_path.is_file() or out_path.stat().st_size <= 0:
-        raise RuntimeError("La grabación DVR terminó sin datos válidos.")
-    return out_path
+    for seg_idx in range(max_segments):
+        part_path = out_path if seg_idx == 0 else dest_dir / f"{out_path.stem}_part{seg_idx}.mp4"
+        cmd = [
+            *_split_cmd(str(ytdlp)),
+            "-f", fmt_arg,
+            "--hls-use-mpegts",
+            "--no-part",
+            "--retries", "10",
+            "--fragment-retries", "15",
+            "--retry-sleep", "fragment:2",
+            "--downloader", "ffmpeg",
+            "--downloader-args",
+            "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_at_eof 1 -reconnect_on_network_error 1 -reconnect_delay_max 5 -rw_timeout 15000000",
+        ]
+        for hk, hv in cur_headers.items():
+            clean_k = str(hk or "").replace("\r", "").replace("\n", "").replace("\x00", "").replace(":", "").strip()
+            clean_v = str(hv or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+            if clean_k and clean_v and clean_k.lower() in {"user-agent", "referer", "origin", "cookie"}:
+                cmd.extend(["--add-header", f"{clean_k}:{clean_v}"])
+        cmd.extend(["-o", str(part_path), cur_url])
+
+        seg_start = time.monotonic()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        user_stopped = False
+        while proc.returncode is None:
+            if cancel_event.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                await proc.wait()
+                raise JobCancelledError("Grabación DVR cancelada.")
+            if stop_event is not None and stop_event.is_set():
+                user_stopped = True
+                await _graceful_stop_dvr_proc(proc)
+                break
+            if on_progress and part_path.is_file():
+                sz = prior_bytes + part_path.stat().st_size
+                elapsed = max(1.0, time.monotonic() - t0)
+                await on_progress(sz, 0, sz / elapsed)
+            await asyncio.sleep(2.0)
+
+        if part_path.is_file() and part_path.stat().st_size > 0:
+            recorded_parts.append(part_path)
+            prior_bytes += part_path.stat().st_size
+
+        if cancel_event.is_set():
+            raise JobCancelledError("Grabación DVR cancelada.")
+        if user_stopped or (stop_event is not None and stop_event.is_set()):
+            break
+
+        # Si el proceso salió rápido con datos ya escritos (corte/expiración de token tras grabar),
+        # intenta renovar URL (si hay callback) o esperar brevemente si aún merece continuar
+        rc = int(proc.returncode or 0)
+        seg_elapsed = time.monotonic() - seg_start
+        if rc == 0 and seg_elapsed < 10.0 and not refresh_url_cb:
+            break
+        if rc == 0 and seg_idx == 0 and refresh_url_cb is None:
+            break
+        if seg_idx + 1 >= max_segments:
+            break
+
+        if refresh_url_cb is not None:
+            try:
+                refreshed = await refresh_url_cb()
+                if refreshed and refreshed[0]:
+                    cur_url = str(refreshed[0])
+                    cur_headers = dict(refreshed[1] or {})
+                    logger.info("DVR renovó URL del directo para continuar grabación (segmento #%d).", seg_idx + 2)
+                    continue
+            except Exception as ref_exc:
+                logger.warning("No se pudo refrescar URL para DVR: %s", ref_exc)
+                break
+        if seg_elapsed >= 120.0:
+            await asyncio.sleep(2.0)
+            continue
+        break
+
+    return await _concat_dvr_segments(recorded_parts, out_path, bin_dir)
 
 
 async def upload_to_gofile(

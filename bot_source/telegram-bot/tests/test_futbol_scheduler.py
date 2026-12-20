@@ -358,6 +358,7 @@ class TestFutbolScheduler(unittest.TestCase):
                             channels=[futbollibre.FutbolChannelOption(name="ESPN 1")],
                         ),
                     ]
+                    futbol_handlers.pending_futbol_agendas.clear()
                     msg = _FakeMsg("/futbol", uid=42)
                     with patch.object(
                         futbol_handlers,

@@ -420,6 +420,7 @@ async def main() -> None:
         client=app,
         config=config,
         db=db,
+        domain_fail_threshold=2,
     )
     register_admin_handlers(
         app,

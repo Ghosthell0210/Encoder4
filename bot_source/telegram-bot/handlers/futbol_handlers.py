@@ -43,6 +43,7 @@ from core.futbol_scheduler import (
 )
 from core.queue_manager import CompressionJob
 from core.rtmp_streamer import (
+    MAX_CONCURRENT_RTMP_STREAMS,
     RtmpLiveManager,
     RtmpStreamState,
     mask_stream_key,
@@ -59,6 +60,7 @@ _MATCHES_PER_PAGE = 7
 _CHANNELS_PER_PAGE = 8
 
 _ACTIVE_LIVE_WATCHER: asyncio.Task[None] | None = None
+_FAILOVER_COOLDOWN_SEC = 90.0
 
 
 def _cleanup_agendas() -> None:
@@ -81,7 +83,12 @@ def _format_elapsed(started_at: float) -> str:
     return f"{m:02d}m {s:02d}s"
 
 
-def _format_live_status_text(state: RtmpStreamState) -> str:
+def _format_live_status_text(
+    state: RtmpStreamState,
+    *,
+    active_count: int = 1,
+    max_concurrent: int = MAX_CONCURRENT_RTMP_STREAMS,
+) -> str:
     status_badge = "🔴 <b>EN VIVO EN TELEGRAM (RTMP)</b>" if state.active else "⏹️ <b>Transmisión RTMP Finalizada</b>"
     q_line = f"{html.escape(state.quality_label)} · <code>{html.escape(state.video_bitrate)}</code>"
     lines = [
@@ -93,6 +100,12 @@ def _format_live_status_text(state: RtmpStreamState) -> str:
         f"├ <b>Tiempo:</b> <code>{_format_elapsed(state.started_at)}</code> · <b>Modo:</b> <code>{html.escape(state.mode)}</code>",
         f"├ <b>Destino RTMP:</b> <code>{html.escape(state.rtmp_url_masked)}</code> (clave <code>{html.escape(state.stream_key_masked)}</code>)",
     ]
+    if state.owner_label or state.dest_label:
+        who = html.escape(state.owner_label or f"ID {state.user_id}")
+        where = f" · <code>{html.escape(state.dest_label)}</code>" if state.dest_label and state.dest_label != "manual" else ""
+        lines.append(f"├ <b>Emisor:</b> <code>{who}</code>{where}")
+    if state.active and active_count > 1:
+        lines.append(f"├ <b>Directos en servidor:</b> <code>{active_count}/{max_concurrent}</code>")
     if state.reconnects > 0:
         lines.append(f"├ <b>Reconexiones:</b> <code>{state.reconnects}</code>")
     if state.switches > 0 and state.last_switch_note:
@@ -115,19 +128,21 @@ def build_futbol_live_keyboard(
     *,
     has_live_controls: bool = False,
     dvr_active: bool = False,
+    stream_id: str = "",
 ) -> InlineKeyboardMarkup:
+    sid_suf = f":{stream_id}" if stream_id else ""
     rows: list[list[InlineKeyboardButton]] = []
     if active and has_live_controls:
         rows.append([
-            InlineKeyboardButton("🎚 Calidad", callback_data=f"fut:lqsel:{agenda_id}"),
-            InlineKeyboardButton("🔀 Servidor", callback_data=f"fut:lsrv:{agenda_id}"),
+            InlineKeyboardButton("🎚 Calidad", callback_data=f"fut:lqsel:{agenda_id}{sid_suf}"),
+            InlineKeyboardButton("🔀 Servidor", callback_data=f"fut:lsrv:{agenda_id}{sid_suf}"),
         ])
         if dvr_active:
-            rows.append([InlineKeyboardButton("⏹ Detener DVR paralelo", callback_data=f"fut:ldvrstop:{agenda_id}")])
+            rows.append([InlineKeyboardButton("⏹ Detener DVR paralelo", callback_data=f"fut:ldvrstop:{agenda_id}{sid_suf}")])
         else:
-            rows.append([InlineKeyboardButton("🎥 Grabar DVR en paralelo", callback_data=f"fut:ldvr:{agenda_id}")])
+            rows.append([InlineKeyboardButton("🎥 Grabar DVR en paralelo", callback_data=f"fut:ldvr:{agenda_id}{sid_suf}")])
     if active:
-        rows.append([InlineKeyboardButton("⏹️ Detener Transmisión Live", callback_data=f"fut:stop:{agenda_id}")])
+        rows.append([InlineKeyboardButton("⏹️ Detener Transmisión Live", callback_data=f"fut:stop:{agenda_id}{sid_suf}")])
     rows.append([InlineKeyboardButton("⚽ Volver a Agenda", callback_data=f"fut:pg:{agenda_id}:0")])
     return InlineKeyboardMarkup(rows)
 
@@ -138,6 +153,9 @@ def _format_agenda_summary(
     base_url: str,
     page: int = 0,
     live_state: RtmpStreamState | None = None,
+    active_states: list[RtmpStreamState] | None = None,
+    max_concurrent: int = MAX_CONCURRENT_RTMP_STREAMS,
+    rtmp_source_hint: str = "",
     target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
     filter_query: str = "",
 ) -> str:
@@ -158,11 +176,26 @@ def _format_agenda_summary(
         f"🌐 Fuente: <code>{html.escape(base_url)}</code> · Partidos: <b>{total}</b>",
         f"🕒 Horario: <code>{html.escape(tz_label)}</code>",
     ]
+    if rtmp_source_hint:
+        lines.append(f"📡 Tu RTMP: <code>{html.escape(rtmp_source_hint)}</code>")
     if filter_query:
         lines.append(f"🔎 Filtro activo: <code>{html.escape(filter_query[:40])}</code>")
-    if live_state and live_state.active:
+    running_list = [s for s in (active_states or []) if s.active]
+    if not running_list and live_state and live_state.active:
+        running_list = [live_state]
+    if len(running_list) == 1:
+        st0 = running_list[0]
+        who = f" ({html.escape(st0.owner_label)})" if st0.owner_label else ""
         lines.append(
-            f"🔴 <b>Live activo:</b> <code>{html.escape(live_state.match_title[:40])}</code> ({_format_elapsed(live_state.started_at)})"
+            f"🔴 <b>Live activo (1/{max_concurrent}):</b> <code>{html.escape(st0.match_title[:38])}</code>{who} · {_format_elapsed(st0.started_at)}"
+        )
+    elif len(running_list) > 1:
+        summary_items = ", ".join(
+            f"{html.escape(s.match_title[:20])} ({html.escape(s.owner_label or str(s.user_id))})"
+            for s in running_list[:3]
+        )
+        lines.append(
+            f"🔴 <b>Directos activos ({len(running_list)}/{max_concurrent}):</b> <code>{summary_items}</code>"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     if not slice_items:
@@ -250,13 +283,14 @@ def _format_match_channels_caption(
     rtmp_configured: bool,
     *,
     selected_quality_label: str = "⚡ Mejor disponible",
+    rtmp_hint: str = "",
 ) -> str:
     t_line = f"├ <b>Horario:</b> <code>{html.escape(match.time_str)}</code>\n" if match.time_str else ""
-    rtmp_line = (
-        "├ <b>RTMP Telegram:</b> ✅ Listo para transmitir en vivo\n"
-        if rtmp_configured
-        else "├ <b>RTMP Telegram:</b> ⚠️ Sin configurar (usa <code>/futbol rtmp &lt;url&gt; &lt;clave&gt;</code> o graba DVR)\n"
-    )
+    if rtmp_configured:
+        hint_suffix = f" ({html.escape(rtmp_hint)})" if rtmp_hint else ""
+        rtmp_line = f"├ <b>RTMP Telegram:</b> ✅ Listo para transmitir en vivo{hint_suffix}\n"
+    else:
+        rtmp_line = "├ <b>RTMP Telegram:</b> ⚠️ Sin configurar (usa <code>/futbol rtmp &lt;url&gt; &lt;clave&gt;</code> o graba DVR)\n"
     return (
         f"⚽ <b>{html.escape(match.title)}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -420,25 +454,35 @@ def register_futbol_handlers(
     futbol_scheduler: Any = None,
 ) -> None:
     """Registra `/futbol`, `/partidos` y callbacks interactivos `fut:`."""
-    auto_live_meta: dict[str, Any] = {"chat_id": 0, "auto_created": False, "username": ""}
+    auto_live_metas: dict[str, dict[str, Any]] = {}
     pending_futbol_prompts: dict[int, dict[str, Any]] = {}
-    live_session: dict[str, Any] = {
-        "agenda_id": "",
-        "match_idx": None,
-        "match_title": "",
-        "channel_idx": None,
-        "channel_name": "",
-        "base_url": DEFAULT_FUTBOL_BASE,
-        "stream_url": "",
-        "headers": {},
-        "probe": None,
-        "quality_opt": None,
-        "dvr_job_id": "",
-        "user_id": 0,
-        "username": "",
-        "chat_id": 0,
-        "status_msg": None,
-    }
+    live_sessions: dict[str, dict[str, Any]] = {}
+    live_watchers: dict[str, asyncio.Task[None]] = {}
+
+    def _can_control_live(sess: dict[str, Any] | None, uid: int) -> bool:
+        if uid == config.owner_id:
+            return True
+        if not sess:
+            return False
+        return int(sess.get("user_id") or 0) == int(uid)
+
+    def _pick_live_session(stream_id: str | None = None, uid: int = 0) -> tuple[str, dict[str, Any] | None]:
+        if stream_id and stream_id in live_sessions:
+            return stream_id, live_sessions[stream_id]
+        st_match = (
+            rtmp_manager.get_status(stream_id, user_id=uid if (not stream_id and uid and uid != config.owner_id) else None)
+            if hasattr(rtmp_manager, "get_status")
+            else None
+        )
+        if st_match is not None and st_match.stream_id in live_sessions:
+            return st_match.stream_id, live_sessions[st_match.stream_id]
+        for sid, sdict in reversed(list(live_sessions.items())):
+            if uid and int(sdict.get("user_id") or 0) == int(uid):
+                return sid, sdict
+        if uid == config.owner_id and live_sessions:
+            sid, sdict = next(reversed(list(live_sessions.items())))
+            return sid, sdict
+        return "", None
 
     def _safe_default_channel_id() -> int:
         raw_def = getattr(config, "default_output_channel_id", 0)
@@ -520,6 +564,15 @@ def register_futbol_handlers(
         key = (await db.get_setting("futbol_rtmp_key", "")).strip()
         return url, key
 
+    async def _get_user_personal_rtmp(uid: int) -> tuple[str, str]:
+        if hasattr(db, "get_user_futbol_rtmp"):
+            try:
+                u, k = await db.get_user_futbol_rtmp(uid)
+                return (u or "").strip(), (k or "").strip()
+            except Exception as exc:
+                logger.debug("No se pudo leer RTMP personal de usuario %s: %s", uid, exc)
+        return "", ""
+
     async def _get_futbol_domain() -> str:
         raw = (await db.get_setting("futbol_domain", "")).strip()
         if not raw:
@@ -540,10 +593,11 @@ def register_futbol_handlers(
             or getattr(user_session, "client", None) is None
         ):
             return 0, ""
-        default_cid = _safe_default_channel_id()
+        is_owner = int(uid) == int(config.owner_id)
+        default_cid = _safe_default_channel_id() if is_owner else 0
         cid = 0
         title = ""
-        if hasattr(db, "get_effective_output_channel"):
+        if is_owner and hasattr(db, "get_effective_output_channel"):
             try:
                 eff_cid, eff_title = await db.get_effective_output_channel(uid, default_cid)
                 cid = int(eff_cid or 0)
@@ -551,7 +605,15 @@ def register_futbol_handlers(
             except Exception as exc:
                 logger.warning("Error consultando /canal para auto-live: %s", exc)
                 cid = 0
-        if not cid:
+        elif not is_owner and hasattr(db, "get_output_channel"):
+            try:
+                eff_cid, eff_title = await db.get_output_channel(uid)
+                cid = int(eff_cid or 0)
+                title = str(eff_title or "")
+            except Exception as exc:
+                logger.warning("Error consultando /canal personal para auto-live: %s", exc)
+                cid = 0
+        if not cid and is_owner:
             cid = default_cid
             raw_title = getattr(config, "default_output_channel_title", "")
             title = raw_title if isinstance(raw_title, str) else ""
@@ -560,11 +622,26 @@ def register_futbol_handlers(
         return int(cid), (title or str(cid))
 
     async def _is_rtmp_ready(uid: int) -> bool:
+        p_u, p_k = await _get_user_personal_rtmp(uid)
+        if p_u and p_k:
+            return True
         auto_cid, _ = await _resolve_auto_rtmp_channel(uid)
         if auto_cid != 0:
             return True
         rtmp_u, rtmp_k = await _get_rtmp_config()
         return bool(rtmp_u and rtmp_k)
+
+    async def _rtmp_source_hint(uid: int) -> str:
+        p_u, p_k = await _get_user_personal_rtmp(uid)
+        if p_u and p_k:
+            return f"Tu grupo/canal ({mask_stream_key(p_k)})"
+        auto_cid, ch_title = await _resolve_auto_rtmp_channel(uid)
+        if auto_cid:
+            return f"Auto-Live · {ch_title[:24]}"
+        g_u, g_k = await _get_rtmp_config()
+        if g_u and g_k:
+            return f"RTMP global ({mask_stream_key(g_k)})"
+        return "Sin configurar (/futbol rtmp)"
 
     def _explain_groupcall_error(exc: Exception) -> str:
         err_up = str(exc).upper()
@@ -585,8 +662,23 @@ def register_futbol_handlers(
             )
         return f"No se pudo crear el directo RTMP en Telegram: {str(exc)[:180]}"
 
-    async def _ensure_auto_rtmp_credentials(uid: int, match_title: str) -> tuple[str, str, str, int, str]:
-        """Devuelve `(rtmp_url, rtmp_key, destino_label, chat_id, username)` priorizando /canal + /login."""
+    async def _ensure_auto_rtmp_credentials(
+        uid: int,
+        match_title: str,
+        *,
+        meta_key: str = "",
+    ) -> tuple[str, str, str, int, str]:
+        """Devuelve `(rtmp_url, rtmp_key, destino_label, chat_id, username)` por usuario con respaldo global."""
+        is_owner = int(uid) == int(config.owner_id)
+        mkey = meta_key or str(uid)
+
+        # Para usuarios no dueños, priorizar su RTMP personal configurado vía /futbol rtmp
+        if not is_owner:
+            p_u, p_k = await _get_user_personal_rtmp(uid)
+            if p_u and p_k:
+                auto_live_metas[mkey] = {"chat_id": 0, "auto_created": False, "username": "", "user_id": uid}
+                return p_u, p_k, "RTMP personal", 0, ""
+
         auto_cid, ch_title = await _resolve_auto_rtmp_channel(uid)
         if auto_cid:
             u_client = getattr(user_session, "client", None)
@@ -656,81 +748,205 @@ def register_futbol_handlers(
                         "Verifica permisos de «Gestionar videochats» en /login."
                     )
 
-                auto_live_meta["chat_id"] = auto_cid
-                auto_live_meta["auto_created"] = True
-                auto_live_meta["username"] = chat_username
+                auto_live_metas[mkey] = {
+                    "chat_id": auto_cid,
+                    "auto_created": True,
+                    "username": chat_username,
+                    "user_id": uid,
+                }
                 return clean_u, clean_k, ch_title, auto_cid, chat_username
+
+        if is_owner:
+            p_u, p_k = await _get_user_personal_rtmp(uid)
+            if p_u and p_k:
+                auto_live_metas[mkey] = {"chat_id": 0, "auto_created": False, "username": "", "user_id": uid}
+                return p_u, p_k, "RTMP personal", 0, ""
 
         rtmp_u, rtmp_k = await _get_rtmp_config()
         if rtmp_u and rtmp_k:
-            auto_live_meta["chat_id"] = 0
-            auto_live_meta["auto_created"] = False
-            auto_live_meta["username"] = ""
-            return rtmp_u, rtmp_k, "manual", 0, ""
+            auto_live_metas[mkey] = {"chat_id": 0, "auto_created": False, "username": "", "user_id": uid}
+            return rtmp_u, rtmp_k, ("manual" if is_owner else "RTMP global"), 0, ""
 
         return "", "", "", 0, ""
 
-    async def _stop_live_and_cleanup() -> bool:
-        stopped = await rtmp_manager.stop()
-        if auto_live_meta.get("auto_created") and auto_live_meta.get("chat_id"):
-            cid = int(auto_live_meta["chat_id"])
-            auto_live_meta["auto_created"] = False
-            auto_live_meta["chat_id"] = 0
-            auto_live_meta["username"] = ""
-            u_client = getattr(user_session, "client", None)
-            if u_client is not None:
-                try:
-                    from hydrogram import raw  # type: ignore
+    async def _discard_auto_groupcall(meta_key: str) -> None:
+        meta = auto_live_metas.pop(meta_key, None)
+        if not meta or not meta.get("auto_created") or not meta.get("chat_id"):
+            return
+        cid = int(meta["chat_id"])
+        u_client = getattr(user_session, "client", None)
+        if u_client is not None:
+            try:
+                from hydrogram import raw  # type: ignore
 
-                    peer = await u_client.resolve_peer(cid)
-                    full = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
-                    call_obj = getattr(getattr(full, "full_chat", None), "call", None)
-                    if call_obj is not None:
-                        await u_client.invoke(raw.functions.phone.DiscardGroupCall(call=call_obj))
-                except Exception as exc:
-                    logger.warning("No se pudo cerrar el directo RTMP del canal %s: %s", cid, exc)
+                peer = await u_client.resolve_peer(cid)
+                full = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+                call_obj = getattr(getattr(full, "full_chat", None), "call", None)
+                if call_obj is not None:
+                    await u_client.invoke(raw.functions.phone.DiscardGroupCall(call=call_obj))
+            except Exception as exc:
+                logger.warning("No se pudo cerrar el directo RTMP del canal %s: %s", cid, exc)
+
+    async def _stop_live_and_cleanup(stream_id: str | None = None, *, user_id: int | None = None) -> bool:
+        if stream_id:
+            stopped = await rtmp_manager.stop(stream_id)
+            s_obj = live_sessions.get(stream_id)
+            mkey = str((s_obj or {}).get("auto_meta_key") or stream_id)
+            await _discard_auto_groupcall(mkey)
+            w = live_watchers.pop(stream_id, None)
+            if w is not None and not w.done():
+                w.cancel()
+            return stopped
+        if user_id is not None:
+            stopped = await rtmp_manager.stop(user_id=user_id)
+            for mk, mv in list(auto_live_metas.items()):
+                if int(mv.get("user_id") or 0) == int(user_id) or mk == str(user_id):
+                    await _discard_auto_groupcall(mk)
+            for sid, sdict in list(live_sessions.items()):
+                if int(sdict.get("user_id") or 0) == int(user_id):
+                    w = live_watchers.pop(sid, None)
+                    if w is not None and not w.done():
+                        w.cancel()
+            return stopped
+        stopped = await rtmp_manager.stop()
+        for mk in list(auto_live_metas.keys()):
+            await _discard_auto_groupcall(mk)
+        for sid, w in list(live_watchers.items()):
+            live_watchers.pop(sid, None)
+            if w is not None and not w.done():
+                w.cancel()
         return stopped
 
-    def _live_kb_for_state(agenda_id: str, active: bool) -> InlineKeyboardMarkup:
+    def _build_circular_failover_cb(
+        *,
+        candidates: list[FutbolChannelOption],
+        match_chs: list[FutbolChannelOption],
+        match_title: str,
+        base_url: str,
+        target_height: int | None,
+        quality_label: str,
+        session_holder: dict[str, Any],
+    ) -> Any:
+        cooldown_until: dict[str, float] = {}
+
+        async def _rotate_failover(failed_ch_name: str, _reason: str) -> dict[str, Any] | None:
+            nonlocal candidates
+            now = time.monotonic()
+            if failed_ch_name:
+                cooldown_until[failed_ch_name] = now + _FAILOVER_COOLDOWN_SEC
+            avail = [c for c in candidates if not c.is_drm]
+            if not avail:
+                return None
+
+            # Ordenar circularmente empezando después del canal recién caído
+            start_idx = 0
+            for idx, ch in enumerate(avail):
+                if ch.name == failed_ch_name:
+                    start_idx = (idx + 1) % len(avail)
+                    break
+            ordered = avail[start_idx:] + avail[:start_idx]
+
+            # Ronda 1: probar servidores que no estén en cooldown; Ronda 2: limpiar cooldowns para re-extraer tokens frescos
+            passes = [
+                [c for c in ordered if now >= cooldown_until.get(c.name, 0.0)],
+            ]
+            # Siempre agregar ronda completa al final si todos estaban en cooldown o por si el actual renovó token
+            if len(passes[0]) < len(ordered):
+                passes.append(ordered)
+
+            for round_idx, group in enumerate(passes):
+                if round_idx == 1:
+                    cooldown_until.clear()
+                for alt_ch in group:
+                    try:
+                        alt_stream = await resolve_futbol_stream(
+                            alt_ch,
+                            match_title=match_title,
+                            base_url=base_url,
+                            bin_dir=config.bin_dir,
+                        )
+                        if alt_stream.is_drm or not alt_stream.stream_url:
+                            cooldown_until[alt_ch.name] = time.monotonic() + _FAILOVER_COOLDOWN_SEC
+                            continue
+                        ci = match_chs.index(alt_ch) if alt_ch in match_chs else session_holder.get("channel_idx")
+                        session_holder["channel_idx"] = ci
+                        session_holder["channel_name"] = alt_ch.name
+                        session_holder["stream_url"] = alt_stream.stream_url
+                        session_holder["headers"] = dict(alt_stream.headers or {})
+                        return {
+                            "channel_name": alt_ch.name,
+                            "hls_url": alt_stream.stream_url,
+                            "headers": dict(alt_stream.headers or {}),
+                            "target_height": target_height,
+                            "quality_label": quality_label,
+                        }
+                    except Exception as exc:
+                        logger.warning("Auto-failover circular no pudo resolver %s: %s", alt_ch.name, exc)
+                        cooldown_until[alt_ch.name] = time.monotonic() + _FAILOVER_COOLDOWN_SEC
+            return None
+
+        return _rotate_failover
+
+    def _live_kb_for_state(agenda_id: str, active: bool, stream_id: str = "") -> InlineKeyboardMarkup:
+        sess = live_sessions.get(stream_id) if stream_id else _pick_live_session(None)[1]
         return build_futbol_live_keyboard(
             agenda_id,
             active=active,
-            has_live_controls=bool(active and live_session.get("stream_url")),
-            dvr_active=bool(live_session.get("dvr_job_id")),
+            has_live_controls=bool(active and sess and sess.get("stream_url")),
+            dvr_active=bool(sess and sess.get("dvr_job_id")),
+            stream_id=stream_id,
         )
 
-    def _spawn_live_watcher(panel_msg: Message, agenda_id: str) -> None:
+    def _max_rtmp_slots() -> int:
+        return int(getattr(rtmp_manager, "max_concurrent", MAX_CONCURRENT_RTMP_STREAMS) or MAX_CONCURRENT_RTMP_STREAMS)
+
+    def _active_rtmp_count() -> int:
+        if hasattr(rtmp_manager, "active_count"):
+            return int(rtmp_manager.active_count())
+        return 1 if rtmp_manager.is_active() else 0
+
+    def _list_active_rtmp_states() -> list[RtmpStreamState]:
+        if hasattr(rtmp_manager, "list_active_states"):
+            return list(rtmp_manager.list_active_states())
+        st = rtmp_manager.get_status()
+        return [st] if (st is not None and st.active) else []
+
+    def _spawn_live_watcher(panel_msg: Message, agenda_id: str, stream_id: str = "") -> None:
         global _ACTIVE_LIVE_WATCHER
-        if _ACTIVE_LIVE_WATCHER is not None and not _ACTIVE_LIVE_WATCHER.done():
-            _ACTIVE_LIVE_WATCHER.cancel()
+        wkey = stream_id or "__default__"
+        prev = live_watchers.pop(wkey, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
 
         async def _loop() -> None:
             try:
-                while rtmp_manager.is_active():
+                while (rtmp_manager.is_active(stream_id) if stream_id else rtmp_manager.is_active()):
                     await asyncio.sleep(15.0)
-                    st = rtmp_manager.get_status()
+                    st = rtmp_manager.get_status(stream_id) if stream_id else rtmp_manager.get_status()
                     if st is None:
                         break
                     await _safe_edit_html(
                         panel_msg,
-                        _format_live_status_text(st),
-                        reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                        _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                        reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                     )
                     if not st.active:
                         break
-                st_end = rtmp_manager.get_status()
+                st_end = rtmp_manager.get_status(stream_id) if stream_id else rtmp_manager.get_status()
                 if st_end is not None and not st_end.active:
                     await _safe_edit_html(
                         panel_msg,
-                        _format_live_status_text(st_end),
-                        reply_markup=_live_kb_for_state(agenda_id, active=False),
+                        _format_live_status_text(st_end, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                        reply_markup=_live_kb_for_state(agenda_id, active=False, stream_id=st_end.stream_id),
                     )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.debug("Actualizador panel live /futbol detenido: %s", exc)
 
-        _ACTIVE_LIVE_WATCHER = asyncio.create_task(_loop())
+        task = asyncio.create_task(_loop())
+        live_watchers[wkey] = task
+        _ACTIVE_LIVE_WATCHER = task
 
     async def _render_favorites_view(
         agenda_id: str,
@@ -963,56 +1179,7 @@ def register_futbol_handlers(
             )
             return True, f"DVR encolado (#{pos}, ID {job_id}) · {selected_ch.name}"
 
-        failed_chs: set[str] = {selected_ch.name}
-
-        async def _sched_failover(failed_ch_name: str, _reason: str) -> dict[str, Any] | None:
-            failed_chs.add(failed_ch_name)
-            for alt_ch in candidates:
-                if alt_ch.name in failed_chs:
-                    continue
-                try:
-                    alt_st = await resolve_futbol_stream(
-                        alt_ch,
-                        match_title=match_obj.title,
-                        base_url=base_u,
-                        bin_dir=config.bin_dir,
-                    )
-                    if alt_st.is_drm or not alt_st.stream_url:
-                        failed_chs.add(alt_ch.name)
-                        continue
-                    live_session["channel_name"] = alt_ch.name
-                    live_session["stream_url"] = alt_st.stream_url
-                    live_session["headers"] = dict(alt_st.headers or {})
-                    return {
-                        "channel_name": alt_ch.name,
-                        "hls_url": alt_st.stream_url,
-                        "headers": dict(alt_st.headers or {}),
-                        "target_height": eff_h,
-                        "quality_label": eff_lbl,
-                    }
-                except Exception as fb_exc:
-                    logger.warning("Failover programado falló (%s): %s", alt_ch.name, fb_exc)
-                    failed_chs.add(alt_ch.name)
-            return None
-
-        rtmp_u, rtmp_k, dest_label, target_chat_id, target_username = await _ensure_auto_rtmp_credentials(
-            sched.user_id, match_obj.title
-        )
-        if not rtmp_u or not rtmp_k:
-            return False, "No hay destino RTMP configurado ni canal conectado en /canal + /login."
-
-        state = await rtmp_manager.start_stream(
-            match_title=match_obj.title,
-            channel_name=selected_ch.name,
-            hls_url=live_stream.stream_url,
-            rtmp_url=rtmp_u,
-            stream_key=rtmp_k,
-            headers=live_stream.headers,
-            target_height=eff_h,
-            quality_label=eff_lbl,
-            failover_cb=_sched_failover,
-        )
-        live_session.update({
+        sess_holder: dict[str, Any] = {
             "agenda_id": "",
             "match_idx": None,
             "match_title": match_obj.title,
@@ -1028,9 +1195,51 @@ def register_futbol_handlers(
             "username": "",
             "chat_id": sched.chat_id,
             "status_msg": status_msg,
-        })
+            "auto_meta_key": f"sched:{sched.schedule_id}",
+        }
+        _sched_failover = _build_circular_failover_cb(
+            candidates=candidates,
+            match_chs=match_obj.channels,
+            match_title=match_obj.title,
+            base_url=base_u,
+            target_height=eff_h,
+            quality_label=eff_lbl,
+            session_holder=sess_holder,
+        )
+
+        rtmp_u, rtmp_k, dest_label, target_chat_id, target_username = await _ensure_auto_rtmp_credentials(
+            sched.user_id, match_obj.title, meta_key=sess_holder["auto_meta_key"]
+        )
+        if not rtmp_u or not rtmp_k:
+            return False, "No hay destino RTMP configurado ni canal conectado en /canal + /login."
+
+        start_kwargs: dict[str, Any] = {
+            "match_title": match_obj.title,
+            "channel_name": selected_ch.name,
+            "hls_url": live_stream.stream_url,
+            "rtmp_url": rtmp_u,
+            "stream_key": rtmp_k,
+            "headers": live_stream.headers,
+            "target_height": eff_h,
+            "quality_label": eff_lbl,
+            "failover_cb": _sched_failover,
+        }
+        if "user_id" in inspect.signature(rtmp_manager.start_stream).parameters:
+            start_kwargs.update({
+                "user_id": int(sched.user_id),
+                "owner_label": "Programado",
+                "dest_label": dest_label,
+            })
+        state = await rtmp_manager.start_stream(**start_kwargs)
+        live_sessions[state.stream_id] = sess_holder
         dvr_note = ""
         if action == "livedvr":
+            async def _sched_dvr_refresh() -> tuple[str, dict[str, str]] | None:
+                res_fb = await _sched_failover(str(sess_holder.get("channel_name") or ""), "dvr_refresh")
+                if res_fb and res_fb.get("hls_url"):
+                    return str(res_fb["hls_url"]), dict(res_fb.get("headers") or {})
+                return None
+
             try:
                 dvr_msg = await app.send_message(
                     sched.chat_id,
@@ -1047,9 +1256,13 @@ def register_futbol_handlers(
                     stream_url=live_stream.stream_url,
                     headers=live_stream.headers,
                     max_height=eff_h,
+                    refresh_url_cb=_sched_dvr_refresh,
                 )
-                live_session["dvr_job_id"] = dvr_id
-                rtmp_manager.set_dvr_job_id(dvr_id)
+                sess_holder["dvr_job_id"] = dvr_id
+                try:
+                    rtmp_manager.set_dvr_job_id(dvr_id, stream_id=state.stream_id)
+                except TypeError:
+                    rtmp_manager.set_dvr_job_id(dvr_id)
                 dvr_note = f" + DVR ({dvr_id})"
             except Exception as dvr_exc:
                 logger.warning("No se pudo iniciar DVR paralelo programado: %s", dvr_exc)
@@ -1057,10 +1270,10 @@ def register_futbol_handlers(
             await _announce_live_in_channel(target_chat_id, match_obj.title, selected_ch.name, target_username)
         await _safe_edit_html(
             status_msg,
-            _format_live_status_text(state),
-            reply_markup=_live_kb_for_state("", active=True),
+            _format_live_status_text(state, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+            reply_markup=_live_kb_for_state("", active=True, stream_id=state.stream_id),
         )
-        _spawn_live_watcher(status_msg, "")
+        _spawn_live_watcher(status_msg, "", state.stream_id)
         return True, f"Live iniciado en {dest_label or 'RTMP'} · {selected_ch.name}{dvr_note}"
 
     if futbol_scheduler is not None and hasattr(futbol_scheduler, "set_runner"):
@@ -1138,6 +1351,9 @@ def register_futbol_handlers(
                 base_url=active_base,
                 page=0,
                 live_state=st,
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(uid),
                 target_tz=target_tz,
                 filter_query=filter_query[:50],
             )
@@ -1161,12 +1377,35 @@ def register_futbol_handlers(
         sub = parts[1].lower() if len(parts) > 1 else ""
 
         if sub == "stop":
-            if message.from_user.id != config.owner_id:
-                await message.reply_text("🔒 Solo el dueño del bot puede detener la emisión RTMP del canal.")
-                return
-            stopped = await _stop_live_and_cleanup()
+            uid = message.from_user.id
+            is_owner = uid == config.owner_id
+            arg = parts[2].strip() if len(parts) > 2 else ""
+            if is_owner:
+                if arg.lower() in {"all", "todos"}:
+                    stopped = await _stop_live_and_cleanup()
+                elif arg:
+                    stopped = await _stop_live_and_cleanup(stream_id=arg)
+                else:
+                    own_st = rtmp_manager.get_session_for_user(uid) if hasattr(rtmp_manager, "get_session_for_user") else None
+                    active_list = _list_active_rtmp_states()
+                    if own_st is not None:
+                        stopped = await _stop_live_and_cleanup(stream_id=own_st.stream_id)
+                    elif len(active_list) <= 1:
+                        stopped = await _stop_live_and_cleanup()
+                    else:
+                        lines = ["🛑 <b>Directos RTMP activos</b>", "━━━━━━━━━━━━━━━━━━━━"]
+                        for s_item in active_list:
+                            lines.append(
+                                f"├ <code>{html.escape(s_item.stream_id)}</code> · <b>{html.escape(s_item.match_title[:36])}</b> "
+                                f"({html.escape(s_item.owner_label or str(s_item.user_id))})"
+                            )
+                        lines.append("\nUsa <code>/futbol stop &lt;id&gt;</code> o <code>/futbol stop all</code>.")
+                        await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+                        return
+            else:
+                stopped = await _stop_live_and_cleanup(user_id=uid)
             await message.reply_text(
-                "⏹️ <b>Transmisión RTMP detenida limpiamente.</b>" if stopped else "ℹ️ No había ninguna transmisión RTMP activa.",
+                "⏹️ <b>Transmisión RTMP detenida limpiamente.</b>" if stopped else "ℹ️ No tenías ninguna transmisión RTMP activa.",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -1203,26 +1442,45 @@ def register_futbol_handlers(
             return
 
         if sub == "rtmp":
-            if message.from_user.id != config.owner_id:
-                await message.reply_text("🔒 Solo el dueño del bot puede configurar la clave RTMP del directo.")
-                return
+            uid = message.from_user.id
+            is_owner = uid == config.owner_id
             with contextlib.suppress(Exception):
                 await message.delete()
             if len(parts) >= 3 and parts[2].lower() in {"off", "clear", "borrar"}:
-                await db.set_setting("futbol_rtmp_url", "")
-                await db.set_setting("futbol_rtmp_key", "")
-                await message.reply_text("🗑️ Configuración RTMP borrada.", parse_mode=ParseMode.HTML)
+                if is_owner:
+                    await db.set_setting("futbol_rtmp_url", "")
+                    await db.set_setting("futbol_rtmp_key", "")
+                if hasattr(db, "clear_user_futbol_rtmp"):
+                    await db.clear_user_futbol_rtmp(uid)
+                await message.reply_text(
+                    "🗑️ Configuración RTMP borrada."
+                    if is_owner
+                    else "🗑️ Tu RTMP personal fue borrado (se usará el RTMP global cuando esté libre).",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             if len(parts) < 4:
-                cur_u, cur_k = await _get_rtmp_config()
-                if cur_u and cur_k:
+                p_u, p_k = await _get_user_personal_rtmp(uid)
+                g_u, g_k = await _get_rtmp_config()
+                if p_u and p_k:
                     await message.reply_text(
-                        f"📡 <b>RTMP configurado</b>\n"
-                        f"├ URL: <code>{html.escape(mask_url_credentials(cur_u))}</code>\n"
-                        f"└ Clave: <code>{html.escape(mask_stream_key(cur_k))}</code>\n\n"
-                        "Para cambiarla usa:\n"
+                        f"📡 <b>Tu RTMP personal configurado</b>\n"
+                        f"├ URL: <code>{html.escape(mask_url_credentials(p_u))}</code>\n"
+                        f"└ Clave: <code>{html.escape(mask_stream_key(p_k))}</code>\n\n"
+                        "Para cambiarlo usa:\n"
                         "<code>/futbol rtmp rtmps://... tu_stream_key</code>\n"
-                        "Para borrarla: <code>/futbol rtmp off</code>",
+                        "Para borrarlo y usar el global: <code>/futbol rtmp off</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                elif g_u and g_k:
+                    src_note = "RTMP global configurado" if is_owner else "Usando RTMP global como respaldo"
+                    await message.reply_text(
+                        f"📡 <b>{src_note}</b>\n"
+                        f"├ URL: <code>{html.escape(mask_url_credentials(g_u))}</code>\n"
+                        f"└ Clave: <code>{html.escape(mask_stream_key(g_k))}</code>\n\n"
+                        "Para usar tu propio grupo/canal envía:\n"
+                        "<code>/futbol rtmp rtmps://... tu_stream_key</code>\n"
+                        + ("Para borrarlo: <code>/futbol rtmp off</code>" if is_owner else ""),
                         parse_mode=ParseMode.HTML,
                     )
                 else:
@@ -1240,13 +1498,20 @@ def register_futbol_handlers(
             except ValueError as exc:
                 await message.reply_text(f"⚠️ Configuración RTMP inválida: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
                 return
-            await db.set_setting("futbol_rtmp_url", clean_u)
-            await db.set_setting("futbol_rtmp_key", clean_k)
+            if is_owner:
+                await db.set_setting("futbol_rtmp_url", clean_u)
+                await db.set_setting("futbol_rtmp_key", clean_k)
+            elif hasattr(db, "set_user_futbol_rtmp"):
+                await db.set_user_futbol_rtmp(uid, clean_u, clean_k)
+            else:
+                await db.set_setting("futbol_rtmp_url", clean_u)
+                await db.set_setting("futbol_rtmp_key", clean_k)
+            scope_lbl = "global" if is_owner else "personal (tu grupo/canal)"
             await message.reply_text(
-                f"✅ <b>Destino RTMP guardado de forma segura</b>\n"
+                f"✅ <b>Destino RTMP {scope_lbl} guardado de forma segura</b>\n"
                 f"├ Servidor: <code>{html.escape(mask_url_credentials(clean_u))}</code>\n"
                 f"└ Clave: <code>{html.escape(mask_stream_key(clean_k))}</code>\n\n"
-                "Ahora entra a <code>/futbol</code> y elige cualquier partido para iniciar la transmisión en vivo.",
+                "Ahora entra a <code>/futbol</code> y elige cualquier partido para transmitir en tu propio directo.",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -1376,6 +1641,9 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=0,
                 live_state=rtmp_manager.get_status(),
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(uid),
                 target_tz=target_tz,
                 filter_query=ctx["filter_query"],
             )
@@ -1453,6 +1721,7 @@ def register_futbol_handlers(
         stream_url: str,
         headers: dict[str, str],
         max_height: int | None,
+        refresh_url_cb: Any = None,
     ) -> tuple[str, int]:
         u = await db.get_user(user_id)
         saved = await db.get_default_options(user_id)
@@ -1467,6 +1736,9 @@ def register_futbol_handlers(
             for c in f"{match_title} - {channel_name}"
         ).strip(" .")[:80] or "futbol_live"
         job_id = secrets.token_hex(4)
+        meta: dict[str, Any] = {}
+        if callable(refresh_url_cb):
+            meta["_dvr_refresh_cb"] = refresh_url_cb
         job = CompressionJob(
             job_id=job_id,
             user_id=user_id,
@@ -1481,6 +1753,7 @@ def register_futbol_handlers(
             action_kind="record_live_raw",
             try_dvr=True,
             dedup_key=make_canonical_item_key(stream_url),
+            media_meta=meta,
         )
         pos = await queue_mgr.enqueue(job)
         return job_id, pos
@@ -1497,17 +1770,12 @@ def register_futbol_handlers(
         channel_idx: int | None = None,
     ) -> None:
         assert query.from_user is not None
-        is_owner = query.from_user.id == config.owner_id
-        rtmp_ready = await _is_rtmp_ready(query.from_user.id)
+        uid = query.from_user.id
+        uname = query.from_user.username or ""
+        is_owner = uid == config.owner_id
+        rtmp_ready = await _is_rtmp_ready(uid)
 
-        if mode in {"live", "livedvr"} and (not rtmp_ready or not is_owner):
-            if not is_owner:
-                await _safe_answer_cb(
-                    query,
-                    "Solo el dueño inicia el live RTMP del canal; usa Grabar DVR para verlo aquí.",
-                    show_alert=True,
-                )
-                return
+        if mode in {"live", "livedvr"} and not rtmp_ready:
             kb_rows: list[list[InlineKeyboardButton]] = []
             if back_match_idx is not None:
                 ch_list = ctx["matches"][back_match_idx].channels
@@ -1517,18 +1785,37 @@ def register_futbol_handlers(
                         InlineKeyboardButton("🎥 Grabar DVR y enviar a Telegram", callback_data=f"fut:dvr:{agenda_id}:{back_match_idx}:{c_i}")
                     ])
                 kb_rows.append([InlineKeyboardButton("⬅️ Volver al partido", callback_data=f"fut:match:{agenda_id}:{back_match_idx}")])
+            setup_hint = (
+                "• Configura tu canal destino con <code>/canal</code> y vincula tu cuenta admin con <code>/login</code> (auto-live automático).\n"
+                if is_owner
+                else "• Abre un Video Chat en tu grupo/canal → <b>Transmitir con (OBS/FFmpeg)</b> y envía aquí:\n"
+            )
             await _safe_edit_html(
                 query.message,
-                "⚙️ <b>RTMP o Canal Auto-Live no configurado todavía</b>\n"
+                "⚙️ <b>RTMP no configurado todavía</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 "Opciones para emitir en vivo en Telegram:\n"
-                "• Configura tu canal destino con <code>/canal</code> y vincula tu cuenta admin con <code>/login</code> (auto-live automático).\n"
-                "• O configura clave manual: <code>/futbol rtmp &lt;url_rtmps&gt; &lt;stream_key&gt;</code>.\n\n"
+                f"{setup_hint}"
+                "• Configura tu destino con: <code>/futbol rtmp &lt;url_rtmps&gt; &lt;stream_key&gt;</code>.\n\n"
                 "También puedes pulsar <b>🎥 Grabar DVR</b> para recibir el video.",
                 reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
             )
-            await _safe_answer_cb(query, "Configura /canal + /login o /futbol rtmp primero.")
+            await _safe_answer_cb(query, "Configura /futbol rtmp primero.")
             return
+
+        if mode in {"live", "livedvr"}:
+            has_own_live = (
+                rtmp_manager.get_session_for_user(uid) is not None
+                if hasattr(rtmp_manager, "get_session_for_user")
+                else False
+            )
+            if not has_own_live and _active_rtmp_count() >= _max_rtmp_slots():
+                await _safe_answer_cb(
+                    query,
+                    f"Límite alcanzado: {_active_rtmp_count()}/{_max_rtmp_slots()} directos activos en el servidor.",
+                    show_alert=True,
+                )
+                return
 
         await _safe_answer_cb(query, f"Resolviendo señal de {ch_opt.name}...")
 
@@ -1608,11 +1895,39 @@ def register_futbol_handlers(
 
         chosen_q = _selected_quality_for(ctx, back_match_idx, selected_c_idx)
         eff_url, eff_height, eff_qlabel = _effective_stream_and_quality(live_stream.stream_url, chosen_q)
+        match_chs_all = (
+            list(ctx["matches"][back_match_idx].channels)
+            if back_match_idx is not None and 0 <= back_match_idx < len(ctx.get("matches") or [])
+            else [selected_ch]
+        )
 
         if mode == "dvr":
+            dvr_holder: dict[str, Any] = {
+                "channel_idx": selected_c_idx,
+                "channel_name": selected_ch.name,
+                "stream_url": live_stream.stream_url,
+                "headers": dict(live_stream.headers or {}),
+            }
+            dvr_rotator = _build_circular_failover_cb(
+                candidates=candidates,
+                match_chs=match_chs_all,
+                match_title=match_title,
+                base_url=base_u,
+                target_height=eff_height,
+                quality_label=eff_qlabel,
+                session_holder=dvr_holder,
+            )
+
+            async def _dvr_refresh() -> tuple[str, dict[str, str]] | None:
+                fb = await dvr_rotator(str(dvr_holder.get("channel_name") or ""), "dvr_expired")
+                if fb and fb.get("hls_url"):
+                    u_eff, _h_eff, _l_eff = _effective_stream_and_quality(str(fb["hls_url"]), chosen_q)
+                    return u_eff, dict(fb.get("headers") or {})
+                return None
+
             job_id, pos = await _enqueue_dvr_recording(
-                user_id=query.from_user.id,
-                username=query.from_user.username or "",
+                user_id=uid,
+                username=uname,
                 chat_id=query.message.chat.id,
                 status_message=query.message,
                 match_title=match_title,
@@ -1620,6 +1935,7 @@ def register_futbol_handlers(
                 stream_url=eff_url,
                 headers=live_stream.headers,
                 max_height=eff_height,
+                refresh_url_cb=_dvr_refresh,
             )
             await _safe_edit_html(
                 query.message,
@@ -1631,81 +1947,8 @@ def register_futbol_handlers(
             )
             return
 
-        # Auto-failover callback para cambiar a OP2/OP3 sin cerrar la llamada de Telegram
-        failed_channels: set[str] = {selected_ch.name}
-
-        async def _auto_failover(failed_ch_name: str, _reason: str) -> dict[str, Any] | None:
-            failed_channels.add(failed_ch_name)
-            if back_match_idx is None or not (0 <= back_match_idx < len(ctx.get("matches") or [])):
-                return None
-            match_chs = ctx["matches"][back_match_idx].channels
-            for ci, alt_ch in enumerate(match_chs):
-                if alt_ch.is_drm or alt_ch.name in failed_channels:
-                    continue
-                try:
-                    alt_stream = await resolve_futbol_stream(
-                        alt_ch,
-                        match_title=match_title,
-                        base_url=base_u,
-                        bin_dir=config.bin_dir,
-                    )
-                    if alt_stream.is_drm or not alt_stream.stream_url:
-                        failed_channels.add(alt_ch.name)
-                        continue
-                    live_session["channel_idx"] = ci
-                    live_session["channel_name"] = alt_ch.name
-                    live_session["stream_url"] = alt_stream.stream_url
-                    live_session["headers"] = dict(alt_stream.headers or {})
-                    return {
-                        "channel_name": alt_ch.name,
-                        "hls_url": alt_stream.stream_url,
-                        "headers": dict(alt_stream.headers or {}),
-                        "target_height": eff_height,
-                        "quality_label": eff_qlabel,
-                    }
-                except Exception as exc:
-                    logger.warning("Auto-failover no pudo resolver %s: %s", alt_ch.name, exc)
-                    failed_channels.add(alt_ch.name)
-            return None
-
-        rtmp_k = ""
-        target_chat_id = 0
-        target_username = ""
-        try:
-            await _safe_edit_html(
-                query.message,
-                f"📡 <b>Creando transmisión RTMP en Telegram...</b>\n"
-                f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
-                f"├ <b>Calidad:</b> <code>{html.escape(eff_qlabel)}</code>\n"
-                f"└ <b>Señal:</b> <code>{html.escape(selected_ch.name)}</code>\n\n"
-                "<i>Verificando arranque de FFmpeg y estado del canal (3–5 s)...</i>",
-            )
-            rtmp_u, rtmp_k, dest_label, target_chat_id, target_username = await _ensure_auto_rtmp_credentials(
-                query.from_user.id, match_title
-            )
-            if not rtmp_u or not rtmp_k:
-                raise RuntimeError("No hay destino RTMP configurado ni canal conectado en /canal + /login.")
-            state = await rtmp_manager.start_stream(
-                match_title=match_title,
-                channel_name=selected_ch.name,
-                hls_url=eff_url,
-                rtmp_url=rtmp_u,
-                stream_key=rtmp_k,
-                headers=live_stream.headers,
-                target_height=eff_height,
-                quality_label=eff_qlabel,
-                failover_cb=_auto_failover if back_match_idx is not None else None,
-            )
-        except Exception as exc:
-            await _stop_live_and_cleanup()
-            await _safe_edit_html(
-                query.message,
-                f"❌ <b>Error iniciando directo RTMP</b>\n"
-                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k)[:260])}</code>",
-            )
-            return
-
-        live_session.update({
+        meta_key = f"u:{uid}"
+        sess_holder: dict[str, Any] = {
             "agenda_id": agenda_id,
             "match_idx": back_match_idx,
             "match_title": match_title,
@@ -1717,21 +1960,100 @@ def register_futbol_handlers(
             "probe": (ctx.get("probes") or {}).get(f"{back_match_idx}:{selected_c_idx}") if back_match_idx is not None and selected_c_idx is not None else None,
             "quality_opt": chosen_q,
             "dvr_job_id": "",
-            "user_id": query.from_user.id,
-            "username": query.from_user.username or "",
+            "user_id": uid,
+            "username": uname,
             "chat_id": query.message.chat.id,
             "status_msg": query.message,
-        })
+            "auto_meta_key": meta_key,
+        }
+
+        _auto_failover = _build_circular_failover_cb(
+            candidates=candidates,
+            match_chs=match_chs_all,
+            match_title=match_title,
+            base_url=base_u,
+            target_height=eff_height,
+            quality_label=eff_qlabel,
+            session_holder=sess_holder,
+        )
+
+        rtmp_k = ""
+        target_chat_id = 0
+        target_username = ""
+        dest_label = ""
+        try:
+            await _safe_edit_html(
+                query.message,
+                f"📡 <b>Creando transmisión RTMP en Telegram...</b>\n"
+                f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
+                f"├ <b>Calidad:</b> <code>{html.escape(eff_qlabel)}</code>\n"
+                f"└ <b>Señal:</b> <code>{html.escape(selected_ch.name)}</code>\n\n"
+                "<i>Verificando arranque de FFmpeg y estado del destino (3–5 s)...</i>",
+            )
+            rtmp_u, rtmp_k, dest_label, target_chat_id, target_username = await _ensure_auto_rtmp_credentials(
+                uid, match_title, meta_key=meta_key
+            )
+            if not rtmp_u or not rtmp_k:
+                raise RuntimeError("No hay destino RTMP configurado. Usa /futbol rtmp <url> <clave>.")
+            if hasattr(rtmp_manager, "is_destination_in_use"):
+                conflict_st = rtmp_manager.is_destination_in_use(rtmp_u, rtmp_k, exclude_user_id=uid)
+                if conflict_st is not None:
+                    raise RuntimeError(
+                        f"Ese destino RTMP ya está en uso por {conflict_st.owner_label or 'otro usuario'} "
+                        f"({conflict_st.match_title[:36]}). Configura tu propio grupo con /futbol rtmp."
+                    )
+
+            start_kwargs: dict[str, Any] = {
+                "match_title": match_title,
+                "channel_name": selected_ch.name,
+                "hls_url": eff_url,
+                "rtmp_url": rtmp_u,
+                "stream_key": rtmp_k,
+                "headers": live_stream.headers,
+                "target_height": eff_height,
+                "quality_label": eff_qlabel,
+                "failover_cb": _auto_failover,
+            }
+            if "user_id" in inspect.signature(rtmp_manager.start_stream).parameters:
+                start_kwargs.update({
+                    "user_id": int(uid),
+                    "owner_label": f"@{uname}" if uname else f"ID {uid}",
+                    "dest_label": dest_label,
+                })
+            state = await rtmp_manager.start_stream(**start_kwargs)
+        except Exception as exc:
+            await _stop_live_and_cleanup(user_id=uid)
+            await _safe_edit_html(
+                query.message,
+                f"❌ <b>Error iniciando directo RTMP</b>\n"
+                f"<code>{html.escape(mask_url_credentials(str(exc), rtmp_k)[:260])}</code>",
+            )
+            return
+
+        sess_holder["failover_cb"] = _auto_failover
+        live_sessions[state.stream_id] = sess_holder
 
         if mode == "livedvr":
+            async def _livedvr_refresh() -> tuple[str, dict[str, str]] | None:
+                latest_url = str(sess_holder.get("stream_url") or "")
+                latest_hdrs = dict(sess_holder.get("headers") or {})
+                if latest_url and latest_url != live_stream.stream_url:
+                    u_eff, _h, _l = _effective_stream_and_quality(latest_url, sess_holder.get("quality_opt"))
+                    return u_eff, latest_hdrs
+                fb = await _auto_failover(str(sess_holder.get("channel_name") or ""), "dvr_expired")
+                if fb and fb.get("hls_url"):
+                    u_eff, _h, _l = _effective_stream_and_quality(str(fb["hls_url"]), sess_holder.get("quality_opt"))
+                    return u_eff, dict(fb.get("headers") or {})
+                return None
+
             try:
                 dvr_msg = await query.message.reply_text(
                     "🎥 <b>Iniciando grabación DVR en paralelo...</b>",
                     parse_mode=ParseMode.HTML,
                 )
                 dvr_id, _pos = await _enqueue_dvr_recording(
-                    user_id=query.from_user.id,
-                    username=query.from_user.username or "",
+                    user_id=uid,
+                    username=uname,
                     chat_id=query.message.chat.id,
                     status_message=dvr_msg,
                     match_title=match_title,
@@ -1739,9 +2061,13 @@ def register_futbol_handlers(
                     stream_url=eff_url,
                     headers=live_stream.headers,
                     max_height=eff_height,
+                    refresh_url_cb=_livedvr_refresh,
                 )
-                live_session["dvr_job_id"] = dvr_id
-                rtmp_manager.set_dvr_job_id(dvr_id)
+                sess_holder["dvr_job_id"] = dvr_id
+                try:
+                    rtmp_manager.set_dvr_job_id(dvr_id, stream_id=state.stream_id)
+                except TypeError:
+                    rtmp_manager.set_dvr_job_id(dvr_id)
             except Exception as dvr_exc:
                 logger.warning("No se pudo iniciar DVR paralelo: %s", dvr_exc)
 
@@ -1754,17 +2080,19 @@ def register_futbol_handlers(
                 target_username,
             )
 
-        status_txt = _format_live_status_text(state)
-        if dest_label and dest_label != "manual":
+        status_txt = _format_live_status_text(
+            state, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()
+        )
+        if target_chat_id and dest_label:
             status_txt += f"\n📡 <b>Canal Telegram:</b> <code>{html.escape(dest_label)}</code> (Auto-Live)"
             if announced:
                 status_txt += "\n📢 <i>Aviso con enlace al directo publicado en el canal.</i>"
         await _safe_edit_html(
             query.message,
             status_txt,
-            reply_markup=_live_kb_for_state(agenda_id, active=True),
+            reply_markup=_live_kb_for_state(agenda_id, active=True, stream_id=state.stream_id),
         )
-        _spawn_live_watcher(query.message, agenda_id)
+        _spawn_live_watcher(query.message, agenda_id, state.stream_id)
 
     @app.on_callback_query(filters.regex(r"^fut:"))
     async def cb_futbol(_client: Client, query: CallbackQuery) -> None:
@@ -1793,16 +2121,25 @@ def register_futbol_handlers(
 
         if action == "stop":
             assert query.from_user is not None
-            if query.from_user.id != config.owner_id:
-                await _safe_answer_cb(query, "Solo el dueño puede detener el live RTMP.", show_alert=True)
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede detenerlo.", show_alert=True)
                 return
-            stopped = await _stop_live_and_cleanup()
-            st = rtmp_manager.get_status()
+            if sid:
+                stopped = await _stop_live_and_cleanup(stream_id=sid)
+                st = rtmp_manager.get_status(sid)
+            else:
+                stopped = await _stop_live_and_cleanup(user_id=None if uid == config.owner_id else uid)
+                st = rtmp_manager.get_status()
             if st is not None:
                 await _safe_edit_html(
                     query.message,
-                    _format_live_status_text(st),
-                    reply_markup=build_futbol_live_keyboard(agenda_id, active=False) if agenda_id in pending_futbol_agendas else None,
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=build_futbol_live_keyboard(agenda_id, active=False, stream_id=st.stream_id)
+                    if agenda_id in pending_futbol_agendas
+                    else None,
                 )
             else:
                 await _safe_edit_html(query.message, "⏹️ <b>Transmisión RTMP detenida.</b>")
@@ -1949,6 +2286,9 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=0,
                 live_state=rtmp_manager.get_status(),
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
             )
             kb = build_futbol_agenda_keyboard(agenda_id, ctx["matches"], page=0, live_active=rtmp_manager.is_active())
@@ -2056,6 +2396,9 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=0,
                 live_state=rtmp_manager.get_status(),
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
                 filter_query=active_filter,
             )
@@ -2076,6 +2419,9 @@ def register_futbol_handlers(
                 base_url=ctx["base_url"],
                 page=pg,
                 live_state=rtmp_manager.get_status(),
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
                 filter_query=active_filter,
             )
@@ -2106,15 +2452,18 @@ def register_futbol_handlers(
 
         if action == "rtmphelp":
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a Agenda", callback_data=f"fut:pg:{agenda_id}:0")]])
+            cur_hint = await _rtmp_source_hint(query.from_user.id)
             await _safe_edit_html(
                 query.message,
-                "⚙️ <b>Cómo transmitir partidos en tu canal de Telegram</b>\n"
+                "⚙️ <b>Cómo transmitir partidos en tu canal o grupo de Telegram</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
+                f"├ <b>Tu destino actual:</b> <code>{html.escape(cur_hint)}</code>\n"
+                f"├ <b>Capacidad simultánea:</b> <code>{_active_rtmp_count()}/{_max_rtmp_slots()} directos activos</code>\n\n"
                 "1. Entra a tu canal/grupo de Telegram → <b>Iniciar Directo / Video Chat</b> → <b>Transmitir con (OBS / FFmpeg)</b>.\n"
                 "2. Copia la <b>URL del servidor</b> (<code>rtmps://...</code>) y tu <b>Stream Key</b>.\n"
                 "3. Envía aquí:\n"
                 "<code>/futbol rtmp rtmps://url_servidor stream_key</code>\n\n"
-                "El mensaje con tu clave se borrará del chat y se guardará cifrada/enmascarada en el bot.",
+                "El mensaje con tu clave se borrará del chat al instante. Si lo borras con <code>/futbol rtmp off</code>, usarás el RTMP global cuando esté libre.",
                 reply_markup=kb,
             )
             await _safe_answer_cb(query)
@@ -2128,12 +2477,14 @@ def register_futbol_handlers(
                 return
             match_obj = matches[m_idx]
             sel_q = _selected_quality_for(ctx, m_idx, None)
+            rtmp_hint = await _rtmp_source_hint(query.from_user.id)
             await _safe_edit_html(
                 query.message,
                 _format_match_channels_caption(
                     match_obj,
                     rtmp_configured=rtmp_ready,
                     selected_quality_label=sel_q.label if sel_q else "⚡ Mejor disponible",
+                    rtmp_hint=rtmp_hint,
                 ),
                 reply_markup=build_match_channels_keyboard(
                     agenda_id,
@@ -2303,93 +2654,115 @@ def register_futbol_handlers(
             return
 
         if action == "lqsel":
-            if query.from_user.id != config.owner_id:
-                await _safe_answer_cb(query, "Solo el dueño puede cambiar la calidad del live.", show_alert=True)
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede cambiar la calidad.", show_alert=True)
                 return
-            if not rtmp_manager.is_active() or not live_session.get("stream_url"):
+            is_running = (rtmp_manager.is_active(sid) if sid else rtmp_manager.is_active())
+            if not is_running or not sess or not sess.get("stream_url"):
                 await _safe_answer_cb(query, "No hay transmisión activa.", show_alert=True)
                 return
-            pinfo_live: SignalProbeInfo | None = live_session.get("probe")
+            pinfo_live: SignalProbeInfo | None = sess.get("probe")
             if pinfo_live is None:
                 try:
                     tmp_st = FutbolLiveStream(
-                        channel_name=str(live_session.get("channel_name") or ""),
-                        match_title=str(live_session.get("match_title") or ""),
-                        page_url=str(live_session.get("base_url") or DEFAULT_FUTBOL_BASE),
-                        embed_url=str(live_session.get("base_url") or DEFAULT_FUTBOL_BASE),
-                        stream_url=str(live_session["stream_url"]),
-                        headers=dict(live_session.get("headers") or {}),
+                        channel_name=str(sess.get("channel_name") or ""),
+                        match_title=str(sess.get("match_title") or ""),
+                        page_url=str(sess.get("base_url") or DEFAULT_FUTBOL_BASE),
+                        embed_url=str(sess.get("base_url") or DEFAULT_FUTBOL_BASE),
+                        stream_url=str(sess["stream_url"]),
+                        headers=dict(sess.get("headers") or {}),
                     )
                     pinfo_live = await probe_futbol_stream_signal(tmp_st, bin_dir=config.bin_dir, timeout_sec=8.0)
-                    live_session["probe"] = pinfo_live
+                    sess["probe"] = pinfo_live
                 except Exception as exc:
                     logger.warning("No se pudo sondear señal en vivo: %s", exc)
             q_opts = build_signal_quality_options(pinfo_live)
-            live_session["live_qual_opts"] = {o.key: o for o in q_opts}
-            cur_q = live_session.get("quality_opt")
+            sess["live_qual_opts"] = {o.key: o for o in q_opts}
+            cur_q = sess.get("quality_opt")
+            sid_suf = f":{sid}" if sid else ""
             await _safe_edit_html(
                 query.message,
                 f"🎚 <b>Cambiar calidad EN VIVO (sin cortar)</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"├ <b>Canal:</b> <code>{html.escape(str(live_session.get('channel_name') or ''))}</code>\n"
+                f"├ <b>Canal:</b> <code>{html.escape(str(sess.get('channel_name') or ''))}</code>\n"
                 f"└ <b>Señal:</b> <code>{html.escape(pinfo_live.badge() if pinfo_live else 'HLS')}</code>",
                 reply_markup=build_quality_selector_keyboard(
                     q_opts,
                     selected_key=cur_q.key if cur_q else "auto",
-                    select_prefix=f"fut:lqset:{agenda_id}",
-                    back_callback=f"fut:lback:{agenda_id}",
+                    select_prefix=f"fut:lqset:{agenda_id}{sid_suf}",
+                    back_callback=f"fut:lback:{agenda_id}{sid_suf}",
                 ),
             )
             await _safe_answer_cb(query)
             return
 
         if action == "lqset" and len(parts) > 3:
-            if query.from_user.id != config.owner_id:
-                await _safe_answer_cb(query, "Solo el dueño puede cambiar la calidad del live.", show_alert=True)
+            assert query.from_user is not None
+            uid = query.from_user.id
+            if len(parts) > 4 and parts[3] in live_sessions:
+                sid_arg = parts[3]
+                q_key = parts[4]
+            else:
+                sid_arg = None
+                q_key = parts[3]
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede cambiar la calidad.", show_alert=True)
                 return
-            q_key = parts[3]
-            chosen = (live_session.get("live_qual_opts") or {}).get(q_key)
-            if chosen is None or not live_session.get("stream_url"):
+            chosen = (sess.get("live_qual_opts") or {}).get(q_key) if sess else None
+            if chosen is None or not sess or not sess.get("stream_url"):
                 await _safe_answer_cb(query, "Opción de calidad no disponible.", show_alert=True)
                 return
-            eff_url, eff_h, eff_lbl = _effective_stream_and_quality(str(live_session["stream_url"]), chosen)
+            eff_url, eff_h, eff_lbl = _effective_stream_and_quality(str(sess["stream_url"]), chosen)
             await _safe_answer_cb(query, f"Cambiando a {eff_lbl}...")
             try:
-                st = await rtmp_manager.switch_stream(
-                    hls_url=eff_url,
-                    headers=dict(live_session.get("headers") or {}),
-                    target_height=eff_h,
-                    quality_label=eff_lbl,
-                )
-                live_session["quality_opt"] = chosen
+                sw_kwargs: dict[str, Any] = {
+                    "hls_url": eff_url,
+                    "headers": dict(sess.get("headers") or {}),
+                    "target_height": eff_h,
+                    "quality_label": eff_lbl,
+                }
+                if sid and "stream_id" in inspect.signature(rtmp_manager.switch_stream).parameters:
+                    sw_kwargs["stream_id"] = sid
+                st = await rtmp_manager.switch_stream(**sw_kwargs)
+                sess["quality_opt"] = chosen
             except Exception as sw_exc:
-                st = rtmp_manager.get_status()
+                st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
                 await _safe_answer_cb(query, f"Error cambiando calidad: {str(sw_exc)[:120]}", show_alert=True)
                 if st is not None:
                     await _safe_edit_html(
                         query.message,
-                        _format_live_status_text(st),
-                        reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                        _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                        reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                     )
                 return
             await _safe_edit_html(
                 query.message,
-                _format_live_status_text(st),
-                reply_markup=_live_kb_for_state(agenda_id, active=True),
+                _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                reply_markup=_live_kb_for_state(agenda_id, active=True, stream_id=st.stream_id),
             )
             return
 
         if action == "lsrv":
-            if query.from_user.id != config.owner_id:
-                await _safe_answer_cb(query, "Solo el dueño puede cambiar de servidor.", show_alert=True)
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede cambiar de servidor.", show_alert=True)
                 return
-            m_idx = live_session.get("match_idx")
-            if m_idx is None or not (0 <= int(m_idx) < len(ctx.get("matches") or [])):
+            m_idx = sess.get("match_idx") if sess else None
+            if sess is None or m_idx is None or not (0 <= int(m_idx) < len(ctx.get("matches") or [])):
                 await _safe_answer_cb(query, "No hay servidores alternativos para este canal.", show_alert=True)
                 return
             match_obj = ctx["matches"][int(m_idx)]
             badges = _match_probe_badges(ctx, int(m_idx))
-            cur_ch_name = str(live_session.get("channel_name") or "")
+            cur_ch_name = str(sess.get("channel_name") or "")
+            sid_suf = f":{sid}" if sid else ""
             srv_rows: list[list[InlineKeyboardButton]] = []
             for ci, ch in enumerate(match_obj.channels[:12]):
                 if ch.is_drm:
@@ -2399,10 +2772,10 @@ def register_futbol_handlers(
                 srv_rows.append([
                     InlineKeyboardButton(
                         f"{mark}{ch.name}{b_txt}"[:48],
-                        callback_data=f"fut:lsrvgo:{agenda_id}:{ci}",
+                        callback_data=f"fut:lsrvgo:{agenda_id}{sid_suf}:{ci}",
                     )
                 ])
-            srv_rows.append([InlineKeyboardButton("⬅️ Volver al live", callback_data=f"fut:lback:{agenda_id}")])
+            srv_rows.append([InlineKeyboardButton("⬅️ Volver al live", callback_data=f"fut:lback:{agenda_id}{sid_suf}")])
             await _safe_edit_html(
                 query.message,
                 f"🔀 <b>Cambiar servidor EN VIVO (sin cortar)</b>\n"
@@ -2414,13 +2787,24 @@ def register_futbol_handlers(
             await _safe_answer_cb(query)
             return
 
-        if action == "lsrvgo" and len(parts) > 3 and parts[3].isdigit():
-            if query.from_user.id != config.owner_id:
-                await _safe_answer_cb(query, "Solo el dueño puede cambiar de servidor.", show_alert=True)
+        if action == "lsrvgo" and len(parts) > 3:
+            assert query.from_user is not None
+            uid = query.from_user.id
+            if len(parts) > 4 and parts[4].isdigit():
+                sid_arg = parts[3]
+                ci = int(parts[4])
+            elif parts[3].isdigit():
+                sid_arg = None
+                ci = int(parts[3])
+            else:
+                await _safe_answer_cb(query, "Servidor no disponible.", show_alert=True)
                 return
-            ci = int(parts[3])
-            m_idx = live_session.get("match_idx")
-            if m_idx is None or not (0 <= int(m_idx) < len(ctx.get("matches") or [])):
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede cambiar de servidor.", show_alert=True)
+                return
+            m_idx = sess.get("match_idx") if sess else None
+            if sess is None or m_idx is None or not (0 <= int(m_idx) < len(ctx.get("matches") or [])):
                 await _safe_answer_cb(query, "Partido no disponible.", show_alert=True)
                 return
             match_chs = ctx["matches"][int(m_idx)].channels
@@ -2433,107 +2817,134 @@ def register_futbol_handlers(
             try:
                 new_res = await resolve_futbol_stream(
                     target_ch,
-                    match_title=str(live_session.get("match_title") or target_ch.name),
+                    match_title=str(sess.get("match_title") or target_ch.name),
                     base_url=base_u,
                     bin_dir=config.bin_dir,
                 )
                 if new_res.is_drm or not new_res.stream_url:
                     raise RuntimeError(new_res.drm_reason or "Canal sin señal HLS válida.")
-                cur_q = live_session.get("quality_opt")
+                cur_q = sess.get("quality_opt")
                 eff_url, eff_h, eff_lbl = _effective_stream_and_quality(new_res.stream_url, cur_q)
-                st = await rtmp_manager.switch_stream(
-                    hls_url=eff_url,
-                    headers=new_res.headers,
-                    channel_name=target_ch.name,
-                    target_height=eff_h,
-                    quality_label=eff_lbl,
-                )
-                live_session["channel_idx"] = ci
-                live_session["channel_name"] = target_ch.name
-                live_session["stream_url"] = new_res.stream_url
-                live_session["headers"] = dict(new_res.headers or {})
-                live_session["probe"] = (ctx.get("probes") or {}).get(f"{int(m_idx)}:{ci}")
+                sw_kwargs = {
+                    "hls_url": eff_url,
+                    "headers": new_res.headers,
+                    "channel_name": target_ch.name,
+                    "target_height": eff_h,
+                    "quality_label": eff_lbl,
+                }
+                if sid and "stream_id" in inspect.signature(rtmp_manager.switch_stream).parameters:
+                    sw_kwargs["stream_id"] = sid
+                st = await rtmp_manager.switch_stream(**sw_kwargs)
+                sess["channel_idx"] = ci
+                sess["channel_name"] = target_ch.name
+                sess["stream_url"] = new_res.stream_url
+                sess["headers"] = dict(new_res.headers or {})
+                sess["probe"] = (ctx.get("probes") or {}).get(f"{int(m_idx)}:{ci}")
             except Exception as sw_exc:
-                st = rtmp_manager.get_status()
+                st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
                 await _safe_answer_cb(query, f"No se pudo cambiar: {str(sw_exc)[:120]}", show_alert=True)
                 if st is not None:
                     await _safe_edit_html(
                         query.message,
-                        _format_live_status_text(st),
-                        reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                        _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                        reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                     )
                 return
             await _safe_edit_html(
                 query.message,
-                _format_live_status_text(st),
-                reply_markup=_live_kb_for_state(agenda_id, active=True),
+                _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                reply_markup=_live_kb_for_state(agenda_id, active=True, stream_id=st.stream_id),
             )
             return
 
         if action == "lback":
-            st = rtmp_manager.get_status()
+            uid = query.from_user.id if query.from_user else 0
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, _sess = _pick_live_session(sid_arg, uid=uid)
+            st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
             if st is not None:
                 await _safe_edit_html(
                     query.message,
-                    _format_live_status_text(st),
-                    reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                 )
             await _safe_answer_cb(query)
             return
 
         if action == "ldvr":
-            if not live_session.get("stream_url"):
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not sess or not sess.get("stream_url"):
                 await _safe_answer_cb(query, "No hay transmisión activa para grabar.", show_alert=True)
                 return
-            if live_session.get("dvr_job_id"):
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede activar su DVR.", show_alert=True)
+                return
+            if sess.get("dvr_job_id"):
                 await _safe_answer_cb(query, "Ya hay un DVR paralelo grabando.")
                 return
             try:
-                cur_q = live_session.get("quality_opt")
-                eff_url, eff_h, _eff_lbl = _effective_stream_and_quality(str(live_session["stream_url"]), cur_q)
+                cur_q = sess.get("quality_opt")
+                eff_url, eff_h, _eff_lbl = _effective_stream_and_quality(str(sess["stream_url"]), cur_q)
                 dvr_msg = await query.message.reply_text(
                     "🎥 <b>Iniciando grabación DVR en paralelo...</b>",
                     parse_mode=ParseMode.HTML,
                 )
                 dvr_id, _pos = await _enqueue_dvr_recording(
-                    user_id=query.from_user.id,
+                    user_id=uid,
                     username=query.from_user.username or "",
                     chat_id=query.message.chat.id,
                     status_message=dvr_msg,
-                    match_title=str(live_session.get("match_title") or "Evento"),
-                    channel_name=str(live_session.get("channel_name") or "Live"),
+                    match_title=str(sess.get("match_title") or "Evento"),
+                    channel_name=str(sess.get("channel_name") or "Live"),
                     stream_url=eff_url,
-                    headers=dict(live_session.get("headers") or {}),
+                    headers=dict(sess.get("headers") or {}),
                     max_height=eff_h,
                 )
-                live_session["dvr_job_id"] = dvr_id
-                rtmp_manager.set_dvr_job_id(dvr_id)
+                sess["dvr_job_id"] = dvr_id
+                try:
+                    rtmp_manager.set_dvr_job_id(dvr_id, stream_id=sid)
+                except TypeError:
+                    rtmp_manager.set_dvr_job_id(dvr_id)
                 await _safe_answer_cb(query, f"DVR paralelo iniciado ({dvr_id}).")
             except Exception as exc:
                 logger.warning("Error iniciando DVR paralelo: %s", exc)
                 await _safe_answer_cb(query, f"No se pudo iniciar DVR: {str(exc)[:100]}", show_alert=True)
                 return
-            st = rtmp_manager.get_status()
+            st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
             if st is not None:
                 await _safe_edit_html(
                     query.message,
-                    _format_live_status_text(st),
-                    reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                 )
             return
 
         if action == "ldvrstop":
-            dvr_id = str(live_session.get("dvr_job_id") or "")
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede detener su DVR.", show_alert=True)
+                return
+            dvr_id = str((sess or {}).get("dvr_job_id") or "")
             if dvr_id and hasattr(queue_mgr, "stop_dvr_job"):
                 queue_mgr.stop_dvr_job(dvr_id)
-            live_session["dvr_job_id"] = ""
-            rtmp_manager.set_dvr_job_id("")
-            st = rtmp_manager.get_status()
+            if sess is not None:
+                sess["dvr_job_id"] = ""
+            try:
+                rtmp_manager.set_dvr_job_id("", stream_id=sid)
+            except TypeError:
+                rtmp_manager.set_dvr_job_id("")
+            st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
             if st is not None:
                 await _safe_edit_html(
                     query.message,
-                    _format_live_status_text(st),
-                    reply_markup=_live_kb_for_state(agenda_id, active=st.active),
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
                 )
             await _safe_answer_cb(query, "DVR paralelo detenido; enviando video..." if dvr_id else "Sin DVR paralelo.")
             return

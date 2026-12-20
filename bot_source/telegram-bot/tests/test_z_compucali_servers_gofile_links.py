@@ -1367,6 +1367,119 @@ class TestPerformanceOptimizations(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res.is_file())
             self.assertEqual(yt_calls, [False, False])
 
+    async def test_mediafire_direct_cdn_recovery_and_expanded_download_hosts(self) -> None:
+        import json
+        from core import host_extractors
+
+        cdn_url = (
+            "https://download2290.mediafire.com/"
+            "6k889w8ndnmgjCT3Xk9kIhyZO1m0wASVmTbe/n8eououirfemg0y/Latino+fifa+19.rar"
+        )
+        self.assertEqual(host_extractors.identify_file_host(cdn_url), "mediafire")
+
+        # 1) Direct CDN valid (probe returns binary 200) -> returns immediately without scraping HTML
+        with patch.object(
+            host_extractors,
+            "_probe_direct_binary",
+            AsyncMock(return_value=(True, 200, cdn_url, 1315520225, "Latino fifa 19.rar")),
+        ):
+            res_ok = await host_extractors.resolve_host_link(cdn_url)
+            self.assertIsNotNone(res_ok)
+            assert res_ok is not None
+            self.assertEqual(res_ok.direct_url, cdn_url)
+            self.assertEqual(res_ok.filename, "Latino fifa 19.rar")
+            self.assertEqual(res_ok.size_bytes, 1315520225)
+
+        # 2) Direct CDN expired/IP-locked (probe 403) -> canonicalizes quickkey n8eououirfemg0y & resolves fresh link
+        api_json = json.dumps({
+            "response": {
+                "result": "Success",
+                "file_info": {
+                    "quickkey": "n8eououirfemg0y",
+                    "filename": "Latino fifa 19.rar",
+                    "size": "1315520225",
+                    "password_protected": "no",
+                    "links": {"normal_download": "https://www.mediafire.com/file/n8eououirfemg0y/Latino_fifa_19.rar/file"},
+                },
+            }
+        })
+        fresh_html = '<a id="downloadButton" href="https://download9999.mediafire.com/NEWTOK/n8eououirfemg0y/Latino+fifa+19.rar">DL</a>'
+
+        async def _fake_get(u: str, headers=None):
+            if "get_info.php" in u:
+                return (200, api_json, {}, u)
+            return (200, fresh_html, {}, u)
+
+        with (
+            patch.object(host_extractors, "_probe_direct_binary", AsyncMock(return_value=(False, 403, cdn_url, 0, ""))),
+            patch.object(host_extractors, "_http_get_text", side_effect=_fake_get),
+        ):
+            res_refreshed = await host_extractors.resolve_host_link(cdn_url)
+            assert res_refreshed is not None
+            self.assertIn("download9999.mediafire.com/NEWTOK", res_refreshed.direct_url)
+            self.assertEqual(res_refreshed.filename, "Latino fifa 19.rar")
+            self.assertEqual(res_refreshed.size_bytes, 1315520225)
+
+        # 3) CDN expired + page returns Cloudflare 403 -> BrowserDownloadRequiredError carries canonical target_url
+        with (
+            patch.object(host_extractors, "_probe_direct_binary", AsyncMock(return_value=(False, 403, cdn_url, 0, ""))),
+            patch.object(
+                host_extractors,
+                "_http_get_text",
+                side_effect=lambda u, headers=None: (200, api_json, {}, u) if "get_info.php" in u else (403, "cf", {}, u),
+            ),
+        ):
+            with self.assertRaises(host_extractors.BrowserDownloadRequiredError) as bd_ctx:
+                await host_extractors.resolve_host_link(cdn_url)
+            self.assertEqual(
+                bd_ctx.exception.target_url,
+                "https://www.mediafire.com/file/n8eououirfemg0y/Latino_fifa_19.rar/file",
+            )
+
+        # 4) Verify identification of newly added hosts + API/direct extractors
+        expected_hosts = {
+            "https://www.terabox.com/s/1AbCdEfGh": "terabox",
+            "https://1024tera.com/s/1AbCdEfGh": "terabox",
+            "https://disk.yandex.com/d/xyz123": "yandex",
+            "https://yadi.sk/d/xyz123": "yandex",
+            "https://archive.org/details/sample_item": "archive",
+            "https://send.cm/abc123def": "sendcm",
+            "https://workupload.com/file/abcd1234": "workupload",
+            "https://modsfire.com/abc123": "modsfire",
+            "https://akirabox.com/abc123/file": "akirabox",
+            "https://ranoz.gg/file/abc123": "ranoz",
+            "https://www.rootz.so/d/short1": "rootz",
+            "https://1cloudfile.com/abc": "1cloudfile",
+            "https://hexload.com/abc123": "hexload",
+            "https://usersdrive.com/abc123.html": "usersdrive",
+            "https://www.swisstransfer.com/d/1111-2222": "swisstransfer",
+            "https://uploadhaven.com/download/abc": "uploadhaven",
+            "https://files.catbox.moe/abcdef.mp4": "catbox",
+            "https://tmpfiles.org/12345/rom.zip": "tmpfiles",
+            "https://filebin.net/bin123/patch.7z": "filebin",
+            "https://qiwi.gg/file/test123": "qiwi",
+            "https://streamtape.com/v/abc123": "streamtape",
+            "https://mixdrop.co/f/abc123": "mixdrop",
+            "https://voe.sx/abc123": "voe",
+            "https://filemoon.sx/d/abc123": "filemoon",
+        }
+        for sample_u, expected_h in expected_hosts.items():
+            self.assertEqual(host_extractors.identify_file_host(sample_u), expected_h, msg=sample_u)
+
+        tmp_res = await host_extractors.resolve_host_link("https://tmpfiles.org/12345/rom.zip")
+        assert tmp_res is not None
+        self.assertEqual(tmp_res.direct_url, "https://tmpfiles.org/dl/12345/rom.zip")
+
+        with patch.object(
+            host_extractors,
+            "_http_get_text",
+            AsyncMock(return_value=(200, json.dumps({"href": "https://downloader.disk.yandex.ru/disk/real.rar", "name": "Game.rar", "size": 5000}), {}, "")),
+        ):
+            yd_res = await host_extractors.resolve_host_link("https://disk.yandex.com/d/xyz123")
+            assert yd_res is not None
+            self.assertEqual(yd_res.direct_url, "https://downloader.disk.yandex.ru/disk/real.rar")
+            self.assertEqual(yd_res.size_bytes, 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

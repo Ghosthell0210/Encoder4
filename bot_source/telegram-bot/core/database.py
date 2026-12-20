@@ -80,6 +80,8 @@ class UserRecord:
     watermark_pos: str = "br"
     output_channel_id: int | None = None
     output_channel_title: str = ""
+    futbol_rtmp_url: str = ""
+    futbol_rtmp_key: str = ""
 
 
 @dataclass(slots=True)
@@ -473,6 +475,8 @@ class Database:
             "watermark_pos": "ALTER TABLE users ADD COLUMN watermark_pos TEXT NOT NULL DEFAULT 'br';",
             "output_channel_id": "ALTER TABLE users ADD COLUMN output_channel_id INTEGER;",
             "output_channel_title": "ALTER TABLE users ADD COLUMN output_channel_title TEXT NOT NULL DEFAULT '';",
+            "futbol_rtmp_url": "ALTER TABLE users ADD COLUMN futbol_rtmp_url TEXT NOT NULL DEFAULT '';",
+            "futbol_rtmp_key": "ALTER TABLE users ADD COLUMN futbol_rtmp_key TEXT NOT NULL DEFAULT '';",
         }
         for col, sql in migrations.items():
             if col not in existing:
@@ -582,7 +586,8 @@ class Database:
             SELECT user_id, username, added_by, added_at,
                    custom_thumb_file_id, send_as_document,
                    auto_mode, default_options_json, watermark_text, watermark_pos,
-                   output_channel_id, output_channel_title
+                   output_channel_id, output_channel_title,
+                   futbol_rtmp_url, futbol_rtmp_key
             FROM users
             ORDER BY added_at ASC;
             """
@@ -602,6 +607,8 @@ class Database:
                     watermark_pos=str(r["watermark_pos"] or "br"),
                     output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
                     output_channel_title=str(r["output_channel_title"] or ""),
+                    futbol_rtmp_url=str(r["futbol_rtmp_url"] or ""),
+                    futbol_rtmp_key=str(r["futbol_rtmp_key"] or ""),
                 )
                 for r in rows
             ]
@@ -612,7 +619,8 @@ class Database:
             SELECT user_id, username, added_by, added_at,
                    custom_thumb_file_id, send_as_document,
                    auto_mode, default_options_json, watermark_text, watermark_pos,
-                   output_channel_id, output_channel_title
+                   output_channel_id, output_channel_title,
+                   futbol_rtmp_url, futbol_rtmp_key
             FROM users WHERE user_id = ?;
             """,
             (user_id,),
@@ -633,6 +641,8 @@ class Database:
                 watermark_pos=str(r["watermark_pos"] or "br"),
                 output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
                 output_channel_title=str(r["output_channel_title"] or ""),
+                futbol_rtmp_url=str(r["futbol_rtmp_url"] or ""),
+                futbol_rtmp_key=str(r["futbol_rtmp_key"] or ""),
             )
 
     async def ensure_user_profile(self, user_id: int, username: str = "") -> None:
@@ -776,6 +786,32 @@ class Database:
             def_cid = int(default_channel_id)
             return def_cid, f"Grupo {def_cid}"
         return None, ""
+
+    async def set_user_futbol_rtmp(self, user_id: int, rtmp_url: str, stream_key: str) -> None:
+        await self.ensure_user_profile(user_id)
+        await self.conn.execute(
+            "UPDATE users SET futbol_rtmp_url = ?, futbol_rtmp_key = ? WHERE user_id = ?;",
+            (rtmp_url.strip(), stream_key.strip(), user_id),
+        )
+        await self._conn.commit()
+
+    async def clear_user_futbol_rtmp(self, user_id: int) -> None:
+        await self.ensure_user_profile(user_id)
+        await self.conn.execute(
+            "UPDATE users SET futbol_rtmp_url = '', futbol_rtmp_key = '' WHERE user_id = ?;",
+            (user_id,),
+        )
+        await self._conn.commit()
+
+    async def get_user_futbol_rtmp(self, user_id: int) -> tuple[str, str]:
+        async with self.conn.execute(
+            "SELECT futbol_rtmp_url, futbol_rtmp_key FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return "", ""
+            return str(row["futbol_rtmp_url"] or "").strip(), str(row["futbol_rtmp_key"] or "").strip()
 
     async def record_job_completion(
         self,

@@ -214,7 +214,7 @@ class _FakeConfig:
 class TestHealthBackup(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_db_aiosqlite = database.aiosqlite
-        if not hasattr(self._orig_db_aiosqlite, "connect"):
+        if getattr(self._orig_db_aiosqlite, "__file__", None) is None and self._orig_db_aiosqlite is not _LOCAL_ASQL:
             database.aiosqlite = _LOCAL_ASQL  # type: ignore[assignment]
 
     def tearDown(self) -> None:
@@ -731,6 +731,64 @@ class TestHealthBackup(unittest.TestCase):
                     await cmd_restore(client, restore_reply)  # type: ignore[operator]
                     self.assertTrue(any("Restauración Segura Completada" in r for r in restore_reply.replies))
                     self.assertEqual(list(cfg.work_dir.glob("restore_*.json")), [])
+                finally:
+                    await db.close()
+
+        asyncio.run(_run())
+
+    def test_domain_fail_threshold_and_user_rtmp_excluded_from_backup(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = _FakeConfig(root)
+                db = database.Database(cfg.db_path)
+                await db.init(
+                    owner_id=42,
+                    default_access_mode="private",
+                    default_concurrent_jobs=1,
+                    default_max_threads=2,
+                    default_uploader="gofile",
+                )
+                try:
+                    await db.add_user(77, 42, "socio")
+                    await db.set_user_futbol_rtmp(77, "rtmps://dc1-1.rtmp.t.me/s", "SECRET_USER_RTMP_KEY_77")
+                    payload = await health_backup.build_safe_backup_payload(db)
+                    dumped = json.dumps(payload)
+                    self.assertNotIn("SECRET_USER_RTMP_KEY_77", dumped)
+                    self.assertNotIn("futbol_rtmp_key", dumped)
+
+                    client = _FakeClient()
+                    state = {"status": "fail"}
+
+                    async def _probe(url: str):
+                        if state["status"] == "fail":
+                            return ("fail", f"Timeout ({url})", 8100.0)
+                        return ("ok", f"HTTP 200 ({url})", 120.0)
+
+                    def _telem(_path: Path, _ram_mb: int) -> OwnerTelemetry:
+                        return OwnerTelemetry(
+                            disk_free_bytes=40 * 1024**3,
+                            disk_total_bytes=100 * 1024**3,
+                            ram_used_bytes=2 * 1024**3,
+                            ram_total_bytes=8 * 1024**3,
+                        )
+
+                    monitor = health_backup.HealthMonitor(
+                        client=client,
+                        config=cfg,
+                        db=db,
+                        domain_probe_fn=_probe,
+                        telemetry_fn=_telem,
+                        proxy_summary_fn=lambda: {"enabled": False, "count": 0, "active_masked": "", "proxies": []},
+                        domain_fail_threshold=2,
+                    )
+                    # Tick 1: single transient blip should NOT trigger owner alert
+                    await monitor.run_checks(include_system=False, include_network=True, notify=True)
+                    self.assertEqual(len(client.sent), 0)
+
+                    # Tick 2: consecutive failure confirms outage -> alerts owner
+                    await monitor.run_checks(include_system=False, include_network=True, notify=True)
+                    self.assertEqual(len(client.sent), 1)
                 finally:
                     await db.close()
 

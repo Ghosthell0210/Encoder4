@@ -540,10 +540,29 @@ def register_user_handlers(
             return
         assert message.from_user is not None
         is_owner = message.from_user.id == config.owner_id
+        parts = (message.text or "").strip().split(maxsplit=1)
+        raw_cat = parts[1].strip().lower() if len(parts) > 1 else "main"
+        cat_map = {
+            "paginas": "sites",
+            "páginas": "sites",
+            "sitios": "sites",
+            "servers": "sites",
+            "servidores": "sites",
+            "sites": "sites",
+            "search": "search",
+            "buscadores": "search",
+            "files": "files",
+            "archivos": "files",
+            "settings": "settings",
+            "ajustes": "settings",
+            "admin": "admin" if is_owner else "main",
+            "main": "main",
+        }
+        cat = cat_map.get(raw_cat, "main")
         await safe_reply_text(
             message,
-            format_help_card("main", is_owner=is_owner),
-            reply_markup=build_help_keyboard("main", is_owner=is_owner),
+            format_help_card(cat, is_owner=is_owner),
+            reply_markup=build_help_keyboard(cat, is_owner=is_owner),
         )
 
     @app.on_message(filters.command("id"))

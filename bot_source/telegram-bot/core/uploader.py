@@ -3600,12 +3600,13 @@ async def download_from_url(
         eff_prog = progress_cb if progress_cb is not None else on_progress
         try:
             ext_res = resolved_init if resolved_init is not None else (await resolve_host_link(_validate_external_url(orig_host_url)) if host_kind else None)
-        except BrowserDownloadRequiredError:
+        except BrowserDownloadRequiredError as bd_err:
             from core.gofile_browser import download_via_browser_click
 
-            await _emit_stage(f"Resolviendo {format_compucali_provider_label(host_kind or '', orig_host_url)} con Chromium...")
+            browser_target_url = str(getattr(bd_err, "target_url", "") or orig_host_url)
+            await _emit_stage(f"Resolviendo {format_compucali_provider_label(host_kind or '', browser_target_url)} con Chromium...")
             return await download_via_browser_click(
-                orig_host_url,
+                browser_target_url,
                 target_dir,
                 bin_dir=bin_dir,
                 cancel_event=cancel_event,
@@ -5440,14 +5441,16 @@ async def download_from_url(
     if host:
         try:
             ext_res_init = await resolve_host_link(url)
-        except BrowserDownloadRequiredError:
+        except BrowserDownloadRequiredError as bd_err:
             from core.gofile_browser import download_via_browser_click
 
+            browser_target_url = str(getattr(bd_err, "target_url", "") or orig_url)
             return await download_via_browser_click(
-                orig_url,
+                browser_target_url,
                 dest_dir,
                 bin_dir=bin_dir,
                 cancel_event=cancel_event,
+                on_progress=on_progress,
             )
         except HostLinkError as hl_exc:
             low_hl = str(hl_exc).lower()

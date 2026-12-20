@@ -89,6 +89,7 @@ class FutbolAutoLiveFixTests(unittest.IsolatedAsyncioTestCase):
         default_channel_id: int = -100999888777,
         user_client: Any = None,
     ) -> tuple[Any, Any, list[str], list[tuple[int, str, dict[str, Any]]], rtmp_streamer.RtmpLiveManager]:
+        futbol_handlers.pending_futbol_agendas.clear()
         registered_msgs: list[Any] = []
         registered_cbs: list[Any] = []
         sent_to_channel: list[tuple[int, str, dict[str, Any]]] = []

@@ -1990,6 +1990,7 @@ class QueueManager:
                             reply_markup=build_live_recording_keyboard(job.job_id),
                         )
 
+                    refresh_cb = (job.media_meta or {}).get("_dvr_refresh_cb") if isinstance(job.media_meta, dict) else None
                     input_path = await record_livestream(
                         job.source_url,
                         job_dir,
@@ -1999,6 +2000,7 @@ class QueueManager:
                         stop_event=job.stop_dvr_event,
                         on_progress=_dvr_prog,
                         headers=job.download_headers,
+                        refresh_url_cb=refresh_cb if callable(refresh_cb) else None,
                     )
                 elif is_magnet_link(job.source_url) or job.source_url.lower().endswith(".torrent"):
                     raise RuntimeError(TORRENT_DISABLED_MSG)
@@ -2557,6 +2559,7 @@ class QueueManager:
                 )
 
                 active_batch = self._batches.get(job.batch_id) if job.batch_id else None
+                keep_status_message = False
                 if job.save_to_server:
                     job.stage = "Guardando en servidor (/ls)"
                     final_name = job.filename or output_path.name
@@ -2663,8 +2666,22 @@ class QueueManager:
                         if ws_token
                         else None
                     )
-                    await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
-                    return
+                    edited_in_place = False
+                    if job.status_message is not None:
+                        try:
+                            await safe_edit_text(
+                                job.status_message,
+                                saved_msg,
+                                reply_markup=saved_kb,
+                                disable_web_page_preview=True,
+                            )
+                            edited_in_place = True
+                            keep_status_message = True
+                        except Exception as edit_exc:
+                            logger.debug("No se pudo editar mensaje de progreso a /ls (%s): %s", job.job_id, edit_exc)
+                    if not edited_in_place:
+                        await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
+                    delivered_via_link = bool(dl_url or stream_url)
                 elif active_batch is not None:
                     defer_cleanup = True
                     metrics = await monitor.stop()
@@ -2764,8 +2781,9 @@ class QueueManager:
                     action_kind=job.action_kind,
                 )
 
-            with contextlib.suppress(Exception):
-                await job.status_message.delete()
+            if not keep_status_message and job.status_message is not None:
+                with contextlib.suppress(Exception):
+                    await job.status_message.delete()
 
             if job.batch_id and job.batch_id in self._batches:
                 await self._mark_batch_item_terminal(

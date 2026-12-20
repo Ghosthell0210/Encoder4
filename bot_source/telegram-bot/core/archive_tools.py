@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tarfile
 import time
@@ -15,7 +16,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.ffmpeg_bootstrap import ensure_7zz
+from core.ffmpeg_bootstrap import _detect_unrar, ensure_7zz, ensure_rar, ensure_unrar
 
 logger = logging.getLogger("hydrocompress.archives")
 
@@ -42,6 +43,81 @@ _MULTIPART_SEQ_RE = re.compile(r"^(.+\.(?:zip|7z|rar|tar))\.(0*\d{2,3})$", re.IG
 _MULTIPART_GENERIC_001_RE = re.compile(r"^(.+)\.(0*\d{3})$", re.IGNORECASE)
 _MULTIPART_Z_RE = re.compile(r"^(.+)\.z(\d{2})$", re.IGNORECASE)
 _MULTIPART_R_RE = re.compile(r"^(.+)\.r(\d{2})$", re.IGNORECASE)
+
+SPLIT_ARCHIVE_PRESETS_MB: tuple[int, ...] = (0, 100, 500, 1024, 1900, 3900)
+
+
+def is_secondary_multipart_member(path: Path) -> bool:
+    """Devuelve True si el archivo es una parte secundaria (ej. .part2.rar, .002, .r00, .z01)."""
+    name = path.name
+    m_rar = _MULTIPART_RAR_RE.match(name)
+    if m_rar:
+        return int(m_rar.group(2)) > 1
+    m_seq = _MULTIPART_SEQ_RE.match(name)
+    if m_seq:
+        return int(m_seq.group(2)) > 1
+    m_gen = _MULTIPART_GENERIC_001_RE.match(name)
+    if m_gen:
+        return int(m_gen.group(2)) > 1
+    if _MULTIPART_Z_RE.match(name) or _MULTIPART_R_RE.match(name):
+        return True
+    return False
+
+
+def format_archive_split_label(split_mb: int) -> str:
+    """Formatea el tamaño de volumen para etiquetas de UI."""
+    mb = int(split_mb or 0)
+    if mb <= 0:
+        return "Sin dividir"
+    if mb == 1024:
+        return "1 GB"
+    if mb == 1900:
+        return "1.9 GB"
+    if mb == 3900:
+        return "3.9 GB"
+    if mb >= 1024 and mb % 1024 == 0:
+        return f"{mb // 1024} GB"
+    return f"{mb} MB"
+
+
+def format_archive_preview_name(stem: str, fmt: str, split_mb: int = 0) -> str:
+    """Genera vista previa del nombre de salida (incluyendo sufijo de primera parte si se divide)."""
+    norm_fmt = (fmt or "zip").strip().lower()
+    if norm_fmt not in {"zip", "7z", "rar"}:
+        norm_fmt = "zip"
+    if int(split_mb or 0) > 0:
+        if norm_fmt == "rar":
+            return f"{stem}.part1.rar"
+        return f"{stem}.{norm_fmt}.001"
+    return f"{stem}.{norm_fmt}"
+
+
+def _is_rar_archive(path: Path, fmt: str = "") -> bool:
+    if (fmt or "").strip().lower() == "rar":
+        return True
+    low = path.name.lower()
+    return low.endswith(".rar") or bool(_MULTIPART_RAR_RE.match(path.name)) or bool(_MULTIPART_R_RE.match(path.name))
+
+
+def _natural_part_sort_key(path: Path) -> tuple[str, int, str]:
+    name = path.name
+    m_rar = _MULTIPART_RAR_RE.match(name)
+    if m_rar:
+        return (m_rar.group(1).lower(), int(m_rar.group(2)), name.lower())
+    m_seq = _MULTIPART_SEQ_RE.match(name)
+    if m_seq:
+        return (m_seq.group(1).lower(), int(m_seq.group(2)), name.lower())
+    m_gen = _MULTIPART_GENERIC_001_RE.match(name)
+    if m_gen:
+        return (m_gen.group(1).lower(), int(m_gen.group(2)), name.lower())
+    return (name.lower(), 0, name.lower())
+
+
+def _mask_secret(text: str, secret: str | None) -> str:
+    clean = (secret or "").strip()
+    if not clean:
+        return text
+    return text.replace(clean, "***")
 
 
 DEFAULT_WORKSPACE_TTL_HOURS: float = 48.0
@@ -736,12 +812,26 @@ async def probe_archive_status(
     if not is_multipart and any(low_target.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
         return ArchiveProbeResult("ok", "Archivo TAR válido.", format_name="tar")
 
-    exe = await asyncio.to_thread(ensure_7zz, bin_dir)
+    is_rar = _is_rar_archive(target_archive, fmt)
+    exe: str | None = None
+    if is_rar:
+        exe = await asyncio.to_thread(_detect_unrar, bin_dir)
+        if not exe:
+            exe = await asyncio.to_thread(ensure_7zz, bin_dir)
+        if not exe:
+            exe = await asyncio.to_thread(ensure_unrar, bin_dir)
+    else:
+        exe = await asyncio.to_thread(ensure_7zz, bin_dir)
     if not exe:
-        return ArchiveProbeResult("error", "No hay herramienta 7zz o unrar disponible.", format_name=fmt)
+        return ArchiveProbeResult(
+            "error",
+            "No hay herramienta 7zz o unrar/rar disponible para este formato.",
+            format_name=fmt,
+        )
 
     exe_name = Path(exe).name.lower()
-    if exe_name != "unrar" and password is None:
+    is_rar_tool = exe_name in {"unrar", "rar"}
+    if not is_rar_tool and password is None:
         list_cmd = [exe, "l", "-slt", "-y", "-p", str(target_archive)]
         list_proc = await asyncio.create_subprocess_exec(
             *list_cmd,
@@ -786,7 +876,7 @@ async def probe_archive_status(
             with contextlib.suppress(Exception):
                 await list_proc.wait()
 
-    if exe_name == "unrar":
+    if is_rar_tool:
         pwd_arg = f"-p{password}" if password else "-p-"
         cmd = [exe, "t", "-y", pwd_arg, str(target_archive)]
     else:
@@ -948,65 +1038,94 @@ async def extract_archive(
     if not is_multipart and any(low.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
         return await asyncio.to_thread(_safe_extract_tar, target_archive, dest_dir, max_bytes, max_gb)
 
-    exe = await asyncio.to_thread(ensure_7zz, bin_dir)
-    if not exe:
-        raise RuntimeError("No hay herramienta 7zz o unrar disponible para este formato.")
-
-    exe_name = Path(exe).name.lower()
-    if exe_name == "unrar":
-        pwd_arg = f"-p{password}" if password else "-p-"
-        cmd = [exe, "x", "-o+", "-y", pwd_arg, str(target_archive), str(dest_dir)]
+    is_rar = _is_rar_archive(target_archive)
+    exe: str | None = None
+    if is_rar:
+        exe = await asyncio.to_thread(_detect_unrar, bin_dir)
+        if not exe:
+            exe = await asyncio.to_thread(ensure_7zz, bin_dir)
+        if not exe:
+            exe = await asyncio.to_thread(ensure_unrar, bin_dir)
     else:
-        pwd_arg = f"-p{password}" if password else "-p"
-        cmd = [exe, "x", "-y", pwd_arg, f"-o{dest_dir}", str(target_archive)]
+        exe = await asyncio.to_thread(ensure_7zz, bin_dir)
+    if not exe:
+        raise RuntimeError("No hay herramienta 7zz o unrar/rar disponible para este formato.")
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    async def _run_extract_tool(tool_exe: str) -> tuple[int, str, str]:
+        tool_name = Path(tool_exe).name.lower()
+        if tool_name in {"unrar", "rar"}:
+            pwd_arg = f"-p{password}" if password else "-p-"
+            cmd = [tool_exe, "x", "-o+", "-y", pwd_arg, str(target_archive), str(dest_dir)]
+        else:
+            pwd_arg = f"-p{password}" if password else "-p"
+            cmd = [tool_exe, "x", "-y", pwd_arg, f"-o{dest_dir}", str(target_archive)]
 
-    async def _watch_size() -> str | None:
-        while proc.returncode is None:
-            await asyncio.sleep(0.5)
-            cur_bytes = await asyncio.to_thread(_dir_size_bytes, dest_dir)
-            if cur_bytes > max_bytes:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                return (
-                    f"El tamaño descomprimido supera el límite configurado (MAX_EXTRACT_GB={max_gb:.1f} GB)."
-                )
-        return None
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
 
-    watcher = asyncio.create_task(_watch_size())
-    try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-    except asyncio.TimeoutError as exc:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        watcher.cancel()
-        if not password:
-            raise RuntimeError(
-                f"Tiempo límite ({int(timeout_sec)}s) agotado: el archivo puede exigir contraseña y no se proporcionó ninguna."
-            ) from exc
-        raise RuntimeError(f"Tiempo límite ({int(timeout_sec)}s) agotado extrayendo {target_archive.name}.") from exc
+        async def _watch_size() -> str | None:
+            while proc.returncode is None:
+                await asyncio.sleep(0.5)
+                cur_bytes = await asyncio.to_thread(_dir_size_bytes, dest_dir)
+                if cur_bytes > max_bytes:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    return (
+                        f"El tamaño descomprimido supera el límite configurado (MAX_EXTRACT_GB={max_gb:.1f} GB)."
+                    )
+            return None
 
-    size_err = await watcher if watcher.done() else None
-    if not watcher.done():
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
+        watcher = asyncio.create_task(_watch_size())
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except asyncio.TimeoutError as exc:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            watcher.cancel()
+            if not password:
+                raise RuntimeError(
+                    f"Tiempo límite ({int(timeout_sec)}s) agotado: el archivo puede exigir contraseña y no se proporcionó ninguna."
+                ) from exc
+            raise RuntimeError(f"Tiempo límite ({int(timeout_sec)}s) agotado extrayendo {target_archive.name}.") from exc
 
-    _cleanup_symlinks(dest_dir)
+        size_err = await watcher if watcher.done() else None
+        if not watcher.done():
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
 
-    if size_err:
-        shutil.rmtree(dest_dir, ignore_errors=True)
-        raise RuntimeError(size_err)
+        _cleanup_symlinks(dest_dir)
+        if size_err:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise RuntimeError(size_err)
 
-    if proc.returncode != 0:
-        combined = (err_b or b"").decode("utf-8", errors="replace") + "\n" + (out_b or b"").decode("utf-8", errors="replace")
+        out_s = (out_b or b"").decode("utf-8", errors="replace")
+        err_s = (err_b or b"").decode("utf-8", errors="replace")
+        return int(proc.returncode or 0), out_s, err_s
+
+    rc, out_s, err_s = await _run_extract_tool(exe)
+    combined = err_s + "\n" + out_s
+
+    # Respaldo automático: si 7zz falló con un .rar por método no soportado (ej. RAR5 complejo), intentar con unrar/rar
+    if (
+        rc != 0
+        and is_rar
+        and Path(exe).name.lower() not in {"unrar", "rar"}
+        and not _is_password_error_text(combined)
+        and not _is_missing_volume_text(combined)
+    ):
+        alt_unrar = await asyncio.to_thread(ensure_unrar, bin_dir)
+        if alt_unrar and Path(alt_unrar).resolve() != Path(exe).resolve():
+            logger.info("Reintentando extracción RAR de %s con %s tras fallo de %s", target_archive.name, alt_unrar, exe)
+            rc, out_s, err_s = await _run_extract_tool(alt_unrar)
+            combined = err_s + "\n" + out_s
+
+    if rc != 0:
         if _is_missing_volume_text(combined):
             raise RuntimeError(f"Falta una parte compañera para descomprimir {target_archive.name}.")
         if _is_corrupt_archive_text(combined):
@@ -1017,7 +1136,7 @@ async def extract_archive(
             raise RuntimeError(
                 f"El archivo {target_archive.name} exige contraseña y no se proporcionó ninguna."
             )
-        detail = (err_b or out_b).decode("utf-8", errors="replace").strip()[:240]
+        detail = _mask_secret((err_s or out_s).strip(), password)[:240]
         raise RuntimeError(f"Error descomprimiendo {target_archive.name}: {detail}")
 
     total_after = _dir_size_bytes(dest_dir)
@@ -1124,7 +1243,38 @@ def _zip_pack_sync(
                         zf.write(p, arcname=arcname)
 
 
-async def create_workspace_archive(
+def _allocate_unique_volume_targets(
+    dest_dir: Path,
+    base_stem: str,
+    generated: list[Path],
+) -> list[Path]:
+    """Asigna nombres de destino sin colisiones preservando la numeración multipart de los volúmenes."""
+    if len(generated) == 1:
+        return [unique_workspace_path(dest_dir, generated[0].name)]
+    candidate_stem = base_stem
+    idx = 0
+    while True:
+        targets: list[Path] = []
+        collision = False
+        for g in generated:
+            if candidate_stem == base_stem:
+                new_name = g.name
+            elif g.name.startswith(base_stem):
+                new_name = candidate_stem + g.name[len(base_stem) :]
+            else:
+                new_name = f"{candidate_stem}_{g.name}"
+            tgt = dest_dir / new_name
+            if tgt.exists():
+                collision = True
+                break
+            targets.append(tgt)
+        if not collision:
+            return targets
+        idx += 1
+        candidate_stem = f"{base_stem}_{idx}"
+
+
+async def create_workspace_archive_parts(
     workspace_root: Path,
     rel_paths: list[str],
     output_rel_dir: str,
@@ -1134,16 +1284,18 @@ async def create_workspace_archive(
     fmt: str = "zip",
     level: str = "store",
     password: str | None = None,
+    split_mb: int = 0,
     timeout_sec: float = 900.0,
     min_free_reserve_bytes: int = 256 * 1024 * 1024,
-) -> Path:
-    """Empaqueta archivos/carpetas seleccionados de /ls en un ZIP o 7z seguro sin exponer contraseñas."""
+) -> list[Path]:
+    """Empaqueta archivos/carpetas de /ls en ZIP, 7z o RAR (con clave y división por tamaño opcionales)."""
     norm_fmt = (fmt or "zip").strip().lower()
-    if norm_fmt not in {"zip", "7z"}:
+    if norm_fmt not in {"zip", "7z", "rar"}:
         raise ValueError(f"Formato no soportado: {norm_fmt}")
     norm_level = (level or "store").strip().lower()
     if norm_level not in {"store", "normal", "max"}:
         norm_level = "store"
+    norm_split_mb = max(0, int(split_mb or 0))
 
     root_res = workspace_root.resolve()
     dest_dir = resolve_workspace_path(root_res, output_rel_dir)
@@ -1167,9 +1319,10 @@ async def create_workspace_archive(
         raise ValueError("No hay archivos válidos seleccionados para empaquetar.")
 
     stem = sanitize_archive_stem(archive_name, fallback=f"lote_{time.strftime('%Y%m%d_%H%M')}")
-    out_path = unique_workspace_path(dest_dir, f"{stem}.{norm_fmt}")
-    # Evitar auto-inclusión si alguien seleccionó una carpeta que contiene el destino
-    tmp_out = out_path.with_name(f".{out_path.name}.tmp_{os.getpid()}")
+    preview_name = format_archive_preview_name(stem, norm_fmt, norm_split_mb)
+    tmp_dir = dest_dir / f".pack_{os.getpid()}_{secrets.token_hex(4)}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_base_out = tmp_dir / f"{stem}.{norm_fmt}"
 
     total_src_bytes, _ = measure_workspace_items(
         root_res,
@@ -1178,42 +1331,68 @@ async def create_workspace_archive(
     usage = shutil.disk_usage(dest_dir)
     est_needed = int(total_src_bytes * (1.05 if norm_level == "store" else 1.0)) + min_free_reserve_bytes
     if total_src_bytes > 0 and usage.free < est_needed:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise RuntimeError(
             f"Espacio insuficiente en disco para crear el paquete (libre: {usage.free // (1024**2)} MB, requerido aprox.: {est_needed // (1024**2)} MB)."
         )
 
-    seven_bin = await asyncio.to_thread(ensure_7zz, bin_dir)
     clean_pwd = (password or "").strip()
+    rel_sources = [p.relative_to(root_res).as_posix() for p in sources]
 
     try:
-        if norm_fmt == "7z" and not seven_bin:
-            raise RuntimeError("El binario 7zz no está disponible en este servidor para crear archivos .7z.")
-        if clean_pwd and not seven_bin:
-            raise RuntimeError("Se requiere 7zz para crear paquetes protegidos con contraseña.")
-
-        if seven_bin:
-            mx_map = {"store": "0", "normal": "5", "max": "9"}
-            cmd = [
-                seven_bin,
-                "a",
-                f"-t{norm_fmt}",
-                f"-mx={mx_map[norm_level]}",
-                "-y",
-                "-bd",
-                "-bb0",
-            ]
+        if norm_fmt == "rar":
+            rar_bin = await asyncio.to_thread(ensure_rar, bin_dir)
+            if not rar_bin:
+                raise RuntimeError(
+                    "El binario oficial rar de RARLab no está disponible en este servidor "
+                    "(solo compatible con Linux x86_64 y acceso de descarga). Usa 7z o ZIP."
+                )
+            rar_lvl_map = {"store": "0", "normal": "3", "max": "5"}
+            cmd = [rar_bin, "a", f"-m{rar_lvl_map[norm_level]}", "-r", "-y", "-idq"]
             if clean_pwd:
-                cmd.append(f"-p{clean_pwd}")
-                if norm_fmt == "7z":
-                    cmd.append("-mhe=on")
-                else:
-                    cmd.append("-mem=AES256")
-            cmd.append(str(tmp_out))
-            cmd.extend(p.relative_to(root_res).as_posix() for p in sources)
+                cmd.append(f"-hp{clean_pwd}")
+            if norm_split_mb > 0:
+                cmd.append(f"-v{norm_split_mb}m")
+            cmd.append(str(tmp_base_out))
+            cmd.extend(rel_sources)
+            tool_label = "rar"
+        else:
+            seven_bin = await asyncio.to_thread(ensure_7zz, bin_dir)
+            if norm_fmt == "7z" and not seven_bin:
+                raise RuntimeError("El binario 7zz no está disponible en este servidor para crear archivos .7z.")
+            if norm_split_mb > 0 and not seven_bin:
+                raise RuntimeError("Se requiere 7zz para crear paquetes .zip divididos en partes.")
+            if clean_pwd and not seven_bin:
+                raise RuntimeError("Se requiere 7zz para crear paquetes protegidos con contraseña.")
 
+            if seven_bin:
+                mx_map = {"store": "0", "normal": "5", "max": "9"}
+                cmd = [
+                    seven_bin,
+                    "a",
+                    f"-t{norm_fmt}",
+                    f"-mx={mx_map[norm_level]}",
+                    "-y",
+                    "-bd",
+                    "-bb0",
+                ]
+                if clean_pwd:
+                    cmd.append(f"-p{clean_pwd}")
+                    cmd.append("-mhe=on" if norm_fmt == "7z" else "-mem=AES256")
+                if norm_split_mb > 0:
+                    cmd.append(f"-v{norm_split_mb}m")
+                cmd.append(str(tmp_base_out))
+                cmd.extend(rel_sources)
+                tool_label = "7zz"
+            else:
+                cmd = []
+                tool_label = "zipfile"
+
+        if cmd:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(root_res),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1224,29 +1403,68 @@ async def create_workspace_archive(
                     proc.kill()
                 await proc.wait()
                 raise RuntimeError(
-                    f"Tiempo límite ({int(timeout_sec)}s) agotado creando {out_path.name}."
+                    f"Tiempo límite ({int(timeout_sec)}s) agotado creando {preview_name}."
                 ) from exc
 
             if proc.returncode != 0:
                 detail_raw = (err_b or out_b).decode("utf-8", errors="replace").strip()
-                if clean_pwd:
-                    detail_raw = detail_raw.replace(clean_pwd, "***")
+                detail_raw = _mask_secret(detail_raw, clean_pwd)
                 detail = detail_raw[:240] or f"código {proc.returncode}"
-                logger.warning("Fallo creando paquete %s con 7zz: %s", out_path.name, detail)
-                raise RuntimeError(f"Error empaquetando {out_path.name}: {detail}")
+                logger.warning("Fallo creando paquete %s con %s: %s", preview_name, tool_label, detail)
+                raise RuntimeError(f"Error empaquetando {preview_name}: {detail}")
         else:
-            await asyncio.to_thread(_zip_pack_sync, root_res, sources, tmp_out, norm_level)
+            await asyncio.to_thread(_zip_pack_sync, root_res, sources, tmp_base_out, norm_level)
 
-        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
-            raise RuntimeError(f"El paquete {out_path.name} resultó vacío o no se pudo crear.")
+        generated = sorted(
+            (p for p in tmp_dir.iterdir() if p.is_file() and not p.is_symlink()),
+            key=_natural_part_sort_key,
+        )
+        if not generated or any(p.stat().st_size == 0 for p in generated):
+            raise RuntimeError(f"El paquete {preview_name} resultó vacío o no se pudo crear.")
 
-        tmp_out.replace(out_path)
-        return out_path
-    except Exception:
-        if tmp_out.exists():
-            try:
-                tmp_out.unlink()
-            except OSError as rm_exc:
-                logger.warning("No se pudo limpiar temporal %s: %s", tmp_out, rm_exc)
-        raise
+        targets = _allocate_unique_volume_targets(dest_dir, stem, generated)
+        moved: list[Path] = []
+        try:
+            for src_p, tgt_p in zip(generated, targets):
+                src_p.replace(tgt_p)
+                moved.append(tgt_p)
+        except Exception:
+            for done_p in moved:
+                with contextlib.suppress(OSError):
+                    done_p.unlink(missing_ok=True)
+            raise
+        return moved
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def create_workspace_archive(
+    workspace_root: Path,
+    rel_paths: list[str],
+    output_rel_dir: str,
+    archive_name: str,
+    bin_dir: Path,
+    *,
+    fmt: str = "zip",
+    level: str = "store",
+    password: str | None = None,
+    split_mb: int = 0,
+    timeout_sec: float = 900.0,
+    min_free_reserve_bytes: int = 256 * 1024 * 1024,
+) -> Path:
+    """Envoltorio retrocompatible que devuelve el primer archivo generado al empaquetar."""
+    parts = await create_workspace_archive_parts(
+        workspace_root,
+        rel_paths,
+        output_rel_dir,
+        archive_name,
+        bin_dir,
+        fmt=fmt,
+        level=level,
+        password=password,
+        split_mb=split_mb,
+        timeout_sec=timeout_sec,
+        min_free_reserve_bytes=min_free_reserve_bytes,
+    )
+    return parts[0]
 

@@ -474,8 +474,9 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
             "`DesiUpload` · `Bowfile` · `FileTransfer.io` · `Fastupload.io` · `Ufile.io` · `GigaFile` · `UploadHaven` · "
             "`Catbox` · `TmpFiles` · `Filebin` · `0x0.st` · `Uguu` · `Pomf2` · `Archive.org` · `SourceForge` · `HuggingFace` · `GitHub Raw`\n\n"
             "▶️ **Video, Streaming y Redes:**\n"
-            "`YouTube` · `Streamtape` · `MixDrop` · `Voe.sx` · `Filemoon` · `Doodstream` · `StreamWish` · `VidHide` · "
-            "`Vidoza` · `LuluStream` · `VideoApp` · `HLS/M3U8` · `Magnets/Torrents` · sitios de `yt-dlp` y detección web automática"
+            "`YouTube` · `Spotify` · `SoundCloud` · `TikTok (sin marca)` · `Instagram` · `X/Twitter` · `Facebook` · "
+            "`Pinterest` · `Reddit` · `Streamtape` · `MixDrop` · `Voe.sx` · `Filemoon` · `Doodstream` · `StreamWish` · "
+            "`VidHide` · `Vidoza` · `LuluStream` · `VideoApp` · `HLS/M3U8` · `Magnets/Torrents` · sitios de `yt-dlp` y detección web automática"
         )
     if cat == "search":
         return (
@@ -486,6 +487,8 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
             "├ `/gaton <texto|url>` · `/estrenos` · `/ranking`\n"
             "├ `/anime <nombre>` · `/manga <nombre>` (descarga `.cbz`/`.zip`)\n"
             "├ `/youtube <texto>` (o `@bot <texto>` en cualquier chat)\n"
+            "├ `/musica <canción|url>` · `/letra <canción>` (con carátula y `.lrc`)\n"
+            "├ `/social <url>` — TikTok sin marca, Instagram, X, Facebook, Pinterest, Reddit\n"
             "└ `/apk <app>` · `/pcgames <juego>` · `/libros <título|autor>`"
         )
     if cat == "files":
@@ -496,6 +499,7 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
             "├ **Archivo o enlace no-video** — Descarga directa y guardado en `/ls`\n"
             "├ `/leech <url|magnet>` — Descarga sin recomprimir\n"
             "├ `/ls` — Explorador del servidor (enlaces HTTP directos y TTL 48h)\n"
+            "├ `/pack [ruta]` — Comprime en `.zip`, `.7z` o `.rar` (con clave y partes)\n"
             "├ `/unzip <ruta|url> [clave]` — Extrae `.zip`, `.rar`, `.7z` y multipartes\n"
             "└ `/mediainfo` y `/ss [hd]` — Ficha técnica y capturas (responde a un video)"
         )
@@ -526,7 +530,7 @@ def format_help_card(category: str = "main", is_owner: bool = False) -> str:
         f"`{DIVIDER}`\n"
         "Envía directamente cualquier **video**, **archivo comprimido**, **enlace web** o **magnet**.\n\n"
         "├ **Cola y Estado:** `/queue` · `/stats` · `/cancel` · `/id`\n"
-        "├ **Explorador Servidor:** `/ls` · `/unzip` · `/leech`\n"
+        "├ **Explorador Servidor:** `/ls` · `/pack` · `/unzip` · `/leech`\n"
         "├ **Páginas Compatibles:** pulsa **🌐 Páginas** o envía `/help paginas`\n"
         "└ **Menú Principal:** `/start`\n\n"
         "👇 *Elige una categoría para ver los detalles:*"
@@ -711,6 +715,9 @@ def build_compress_options_keyboard(
             [
                 InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
                 InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("📦 Empaquetar tal cual (ZIP/7z/RAR)", callback_data=f"opt:pack:{job_id}"),
             ],
             [
                 InlineKeyboardButton("💾 Guardar como Preset", callback_data=f"opt:save:{job_id}"),
@@ -1328,6 +1335,7 @@ def build_workspace_saved_keyboard(
     download_url: str = "",
     is_video: bool = True,
     include_ls_btn: bool = True,
+    include_pack_btn: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     url_row: list[InlineKeyboardButton] = []
@@ -1343,6 +1351,11 @@ def build_workspace_saved_keyboard(
     if url_row:
         rows.append(url_row)
 
+    if include_pack_btn and token:
+        rows.append(
+            [InlineKeyboardButton("📦 Comprimir (ZIP / 7z / RAR)", callback_data=f"ls:tokpack:{token}")]
+        )
+
     act_row: list[InlineKeyboardButton] = []
     if token:
         act_row.append(InlineKeyboardButton("🗑️ Borrar ahora", callback_data=f"ls:tokdel:{token}"))
@@ -1350,6 +1363,40 @@ def build_workspace_saved_keyboard(
         act_row.append(InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:"))
     if act_row:
         rows.append(act_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def build_chat_archive_keyboard(
+    token: str,
+    *,
+    is_secondary_part: bool = False,
+    stream_url: str = "",
+    show_link_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo para archivos comprimidos (.zip/.rar/.7z/.tar) enviados al chat."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if not is_secondary_part:
+        rows.append(
+            [InlineKeyboardButton("🗜️ Descomprimir en /ls", callback_data=f"chatarc:ext:{token}")]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton("📤 Extraer y enviar", callback_data=f"chatarc:extsend:{token}"),
+                InlineKeyboardButton("🔐 Con clave", callback_data=f"chatarc:extpwd:{token}"),
+            ]
+        )
+    pack_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton("📦 Reempaquetar", callback_data=f"ls:tokpack:{token}"),
+    ]
+    if show_link_btn and _is_telegram_button_url(stream_url):
+        pack_row.append(InlineKeyboardButton("📥 Descargar", url=stream_url))
+    rows.append(pack_row)
+    rows.append(
+        [
+            InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:"),
+            InlineKeyboardButton("🗑️ Borrar", callback_data=f"ls:tokdel:{token}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -1519,12 +1566,13 @@ def build_ls_keyboard(
         elif entry.is_archive:
             row = [
                 InlineKeyboardButton(
-                    f"🗜️ {entry.name[:20]} ({human_size(entry.size)}{ttl_tag})",
+                    f"🗜️ {entry.name[:18]} ({human_size(entry.size)}{ttl_tag})",
                     callback_data=f"ls:extract:{idx}",
                 ),
+                InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
             ]
             if show_link_btn:
-                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+                row.append(InlineKeyboardButton("🔗", callback_data=f"ls:link:{idx}"))
             row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
             rows.append(row)
         elif entry.is_video:
@@ -1545,12 +1593,13 @@ def build_ls_keyboard(
         else:
             row = [
                 InlineKeyboardButton(
-                    f"📄 {entry.name[:18]} ({human_size(entry.size)}{ttl_tag})",
+                    f"📄 {entry.name[:16]} ({human_size(entry.size)}{ttl_tag})",
                     callback_data=f"ls:send:{idx}",
                 ),
+                InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
             ]
             if show_link_btn:
-                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+                row.append(InlineKeyboardButton("🔗", callback_data=f"ls:link:{idx}"))
             row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
             rows.append(row)
 
@@ -1583,26 +1632,58 @@ def build_ls_pack_config_keyboard(
     fmt: str,
     level: str,
     has_password: bool,
+    split_mb: int = 0,
+    *,
+    back_to_ls: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Teclado interactivo para configurar formato, compresión, nombre y clave del paquete /ls."""
-    norm_fmt = "7z" if fmt == "7z" else "zip"
+    """Teclado interactivo para configurar formato (ZIP/7z/RAR), compresión, partes, nombre y clave."""
+    norm_fmt = (fmt or "zip").strip().lower()
+    if norm_fmt not in {"zip", "7z", "rar"}:
+        norm_fmt = "zip"
     norm_lvl = level if level in {"store", "normal", "max"} else "store"
+    cur_split = max(0, int(split_mb or 0))
     zip_lbl = "✅ ZIP" if norm_fmt == "zip" else "ZIP"
     z7_lbl = "✅ 7z" if norm_fmt == "7z" else "7z"
+    rar_lbl = "✅ RAR" if norm_fmt == "rar" else "RAR"
     st_lbl = "✅ Rápido" if norm_lvl == "store" else "Rápido"
     nm_lbl = "✅ Normal" if norm_lvl == "normal" else "Normal"
     mx_lbl = "✅ Máximo" if norm_lvl == "max" else "Máximo"
     pwd_lbl = "🔐 Cambiar/quitar clave" if has_password else "🔓 Poner clave"
+
+    preset_vals = {0, 100, 500, 1024, 1900, 3900}
+    def _sp(mb: int, label: str) -> InlineKeyboardButton:
+        txt = f"✅ {label}" if cur_split == mb else label
+        return InlineKeyboardButton(txt, callback_data=f"ls:pksplit:{mb}")
+
+    custom_lbl = f"✅ {cur_split} MB" if (cur_split > 0 and cur_split not in preset_vals) else "Otro MB"
+    back_btn = (
+        InlineKeyboardButton("📁 Ir a /ls", callback_data="ls:open:")
+        if back_to_ls
+        else InlineKeyboardButton("⬅️ Volver a selección", callback_data="ls:selmode:1")
+    )
+
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(zip_lbl, callback_data="ls:pkfmt:zip"),
                 InlineKeyboardButton(z7_lbl, callback_data="ls:pkfmt:7z"),
+                InlineKeyboardButton(rar_lbl, callback_data="ls:pkfmt:rar"),
             ],
             [
                 InlineKeyboardButton(st_lbl, callback_data="ls:pklvl:store"),
                 InlineKeyboardButton(nm_lbl, callback_data="ls:pklvl:normal"),
                 InlineKeyboardButton(mx_lbl, callback_data="ls:pklvl:max"),
+            ],
+            [
+                _sp(0, "Sin dividir"),
+                _sp(100, "100 MB"),
+                _sp(500, "500 MB"),
+                _sp(1024, "1 GB"),
+            ],
+            [
+                _sp(1900, "1.9 GB"),
+                _sp(3900, "3.9 GB"),
+                InlineKeyboardButton(custom_lbl, callback_data="ls:pksplit:custom"),
             ],
             [
                 InlineKeyboardButton("✏️ Renombrar", callback_data="ls:pkname"),
@@ -1611,9 +1692,7 @@ def build_ls_pack_config_keyboard(
             [
                 InlineKeyboardButton("🚀 Crear paquete", callback_data="ls:pkgo"),
             ],
-            [
-                InlineKeyboardButton("⬅️ Volver a selección", callback_data="ls:selmode:1"),
-            ],
+            [back_btn],
         ]
     )
 
@@ -1625,8 +1704,9 @@ def build_ls_pack_done_keyboard(
     *,
     show_originals_actions: bool = True,
     show_link_btn: bool = True,
+    part_count: int = 1,
 ) -> InlineKeyboardMarkup:
-    """Botones post-empaque en /ls: mantener o borrar originales, enviar o generar enlace."""
+    """Botones post-empaque en /ls: mantener o borrar originales, enviar o generar enlace(s)."""
     rows: list[list[InlineKeyboardButton]] = []
     if show_originals_actions and orig_count > 0:
         freed_lbl = human_size(orig_size_bytes) if orig_size_bytes > 0 else f"{orig_count} ítem(s)"
@@ -1643,9 +1723,12 @@ def build_ls_pack_done_keyboard(
                 ),
             ]
         )
-    act_row = [InlineKeyboardButton("📤 Enviar paquete", callback_data=f"ls:pksend:{pack_tok}")]
+    parts_n = max(1, int(part_count or 1))
+    send_lbl = f"📤 Enviar ({parts_n} partes)" if parts_n > 1 else "📤 Enviar paquete"
+    link_lbl = f"🔗 Links ({parts_n})" if parts_n > 1 else "🔗 Link"
+    act_row = [InlineKeyboardButton(send_lbl, callback_data=f"ls:pksend:{pack_tok}")]
     if show_link_btn:
-        act_row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:pklink:{pack_tok}"))
+        act_row.append(InlineKeyboardButton(link_lbl, callback_data=f"ls:pklink:{pack_tok}"))
     rows.append(act_row)
     rows.append([InlineKeyboardButton("📁 Ir a /ls", callback_data="ls:open:")])
     return InlineKeyboardMarkup(rows)

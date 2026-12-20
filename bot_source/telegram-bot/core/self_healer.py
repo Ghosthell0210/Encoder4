@@ -499,28 +499,39 @@ class SelfHealingSupervisor:
                 f"└ **Detalle:** `{reason}`"
             )
 
-        from core.git_updater import build_git_range_summary, get_current_git_sha
+        from core.git_updater import (
+            format_bundled_release_announcement,
+            get_current_git_sha,
+            load_bundled_release_notes,
+        )
 
         pending_update = await self.db.get_setting("pending_post_update_audit", "")
         pending_chan_note = await self.db.get_setting("pending_update_channel_notice", "")
         prev_sha = await self.db.get_setting("last_announced_git_sha", "")
+        last_rel_id = await self.db.get_setting("last_announced_release_id", "")
         cur_sha = await get_current_git_sha(self.config.base_dir)
+        bundled_note = load_bundled_release_notes(self.config.base_dir)
+        cur_rel_id = str((bundled_note or {}).get("release_id") or "").strip()
+        has_new_bundled_release = bool(cur_rel_id and cur_rel_id != last_rel_id)
         external_git_update = bool(pending_update != "1" and not pending_chan_note and prev_sha and cur_sha and prev_sha != cur_sha)
 
         if cur_sha and callable(getattr(self.db, "set_setting", None)):
             await self.db.set_setting("last_announced_git_sha", cur_sha)
 
-        if pending_update == "1" or pending_chan_note or external_git_update:
+        if pending_update == "1" or pending_chan_note or external_git_update or has_new_bundled_release:
             await self.db.set_setting("pending_post_update_audit", "")
             await self.db.set_setting("pending_update_channel_notice", "")
 
-            chan_summary = pending_chan_note.strip()
-            if not chan_summary:
-                chan_summary = await build_git_range_summary(
-                    self.config.base_dir,
-                    before_sha=prev_sha,
-                    after_sha=cur_sha or "HEAD",
-                )
+            if pending_chan_note.strip():
+                chan_summary = pending_chan_note.strip()
+            elif bundled_note is not None:
+                chan_summary = format_bundled_release_announcement(bundled_note)
+            else:
+                chan_summary = "• ⚡ **Mejorado:** Actualización de mantenimiento y mejoras generales del bot."
+
+            if cur_rel_id and callable(getattr(self.db, "set_setting", None)):
+                await self.db.set_setting("last_announced_release_id", cur_rel_id)
+
             await self._post_update_to_results_channel(chan_summary)
 
             report = await auditor.run_full_audit(trigger="post_update")

@@ -29,10 +29,15 @@ from config import BotConfig
 from core.archive_tools import (
     WorkspaceEntry,
     create_workspace_archive,
+    create_workspace_archive_parts,
     extract_archive,
+    format_archive_preview_name,
+    format_archive_split_label,
     is_archive_file,
+    is_secondary_multipart_member,
     list_workspace_dir,
     measure_workspace_items,
+    probe_archive_status,
     register_workspace_ttl,
     remove_workspace_ttl,
     resolve_workspace_path,
@@ -232,6 +237,7 @@ from core.ui_helpers import (
     build_apk_details_keyboard,
     build_apk_search_keyboard,
     build_apk_versions_keyboard,
+    build_chat_archive_keyboard,
     build_compucali_catalog_keyboard,
     build_compucali_search_keyboard,
     build_compress_options_keyboard,
@@ -329,8 +335,11 @@ def register_user_handlers(
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
     pending_ls_select: dict[int, dict[str, Any]] = {}
     pending_ls_pack_results: dict[str, dict[str, Any]] = {}
+    pending_ls_extract: dict[str, dict[str, Any]] = {}
     awaiting_ls_pack_name: set[int] = set()
     awaiting_ls_pack_pwd: set[int] = set()
+    awaiting_ls_pack_split: set[int] = set()
+    awaiting_ls_extract_pwd: dict[int, str] = {}
     ls_capture_cache: dict[int, bool] = {}
     bot_username_cache: dict[str, str] = {"val": ""}
 
@@ -387,10 +396,17 @@ def register_user_handlers(
         awaiting_apk_search_users.discard(uid)
         awaiting_youtube_search_users.discard(uid)
         awaiting_series_selection.pop(uid, None)
-        if uid in awaiting_ls_pack_name or uid in awaiting_ls_pack_pwd:
+        if (
+            uid in awaiting_ls_pack_name
+            or uid in awaiting_ls_pack_pwd
+            or uid in awaiting_ls_pack_split
+            or uid in awaiting_ls_extract_pwd
+        ):
             had_state = True
         awaiting_ls_pack_name.discard(uid)
         awaiting_ls_pack_pwd.discard(uid)
+        awaiting_ls_pack_split.discard(uid)
+        awaiting_ls_extract_pwd.pop(uid, None)
         try:
             from handlers.books_handlers import awaiting_books_search_users
 
@@ -1130,8 +1146,10 @@ def register_user_handlers(
                 "selected": set(),
                 "fmt": "zip",
                 "level": "store",
+                "split_mb": 0,
                 "name": "",
                 "password": "",
+                "back_to_ls": False,
             }
             pending_ls_select[user_id] = ctx
         return ctx
@@ -1151,29 +1169,205 @@ def register_user_handlers(
             await _show_ls(chat_target, user_id, rel_path=str(ctx.get("rel_path") or ""), edit=edit)
             return
         total_b, total_f = measure_workspace_items(config.workspace_dir, sorted(sel_rels))
-        fmt = "7z" if ctx.get("fmt") == "7z" else "zip"
+        raw_fmt = str(ctx.get("fmt") or "zip").strip().lower()
+        fmt = raw_fmt if raw_fmt in {"zip", "7z", "rar"} else "zip"
+        ctx["fmt"] = fmt
         lvl = str(ctx.get("level") or "store")
         lvl_lbl = {"store": "Rápido (sin compresión)", "normal": "Normal", "max": "Máximo"}.get(lvl, lvl)
+        split_mb = max(0, int(ctx.get("split_mb") or 0))
+        split_lbl = format_archive_split_label(split_mb)
+        if split_mb > 0 and total_b > 0:
+            est_parts = max(1, (total_b + (split_mb * 1024 * 1024) - 1) // (split_mb * 1024 * 1024))
+            split_lbl += f" (~{est_parts} parte(s))"
         name_stem = sanitize_archive_stem(
             str(ctx.get("name") or _default_pack_name(str(ctx.get("rel_path") or ""), sel_rels))
         )
         ctx["name"] = name_stem
+        preview_name = format_archive_preview_name(name_stem, fmt, split_mb)
         pwd_lbl = "Sí (oculta)" if ctx.get("password") else "Sin clave"
+        rar_note = "\n⚠️ *RAR usa el binario oficial de RARLab en `bin/` (Linux x64).*" if fmt == "rar" else ""
         text = (
-            f"📦 **Encapsular elementos de `/ls`**\n"
+            f"📦 **Empaquetar archivos (`{fmt.upper()}`)**\n"
             f"`{DIVIDER}`\n"
             f"├ **Seleccionados:** `{len(sel_rels)}` elemento(s) (`{total_f}` archivo(s))\n"
             f"├ **Peso aprox.:** `{human_size(total_b)}`\n"
-            f"├ **Archivo salida:** `{safe_code(f'{name_stem}.{fmt}', 72)}`\n"
+            f"├ **Archivo salida:** `{safe_code(preview_name, 72)}`\n"
             f"├ **Formato:** `{fmt.upper()}` · **Nivel:** `{lvl_lbl}`\n"
-            f"└ **Contraseña:** `{pwd_lbl}`"
+            f"├ **División:** `{split_lbl}`\n"
+            f"└ **Contraseña:** `{pwd_lbl}`{rar_note}"
         )
-        kb = build_ls_pack_config_keyboard(fmt, lvl, bool(ctx.get("password")))
+        kb = build_ls_pack_config_keyboard(
+            fmt,
+            lvl,
+            bool(ctx.get("password")),
+            split_mb=split_mb,
+            back_to_ls=bool(ctx.get("back_to_ls")),
+        )
         if edit:
             with contextlib.suppress(Exception):
                 await safe_edit_text(chat_target, text, reply_markup=kb)
         else:
             await safe_reply_text(chat_target, text, reply_markup=kb)
+
+    def _register_extract_ctx(user_id: int, archive_path: Path, *, send_after: bool = False) -> str:
+        if len(pending_ls_extract) > 80:
+            for old_k in list(pending_ls_extract.keys())[:20]:
+                pending_ls_extract.pop(old_k, None)
+        tok = secrets.token_hex(4)
+        ws_res = config.workspace_dir.resolve()
+        rel_p = archive_path.resolve().relative_to(ws_res).as_posix()
+        pending_ls_extract[tok] = {
+            "owner_id": user_id,
+            "rel_path": rel_p,
+            "archive_name": archive_path.name,
+            "send_after": bool(send_after),
+        }
+        return tok
+
+    async def _execute_extract_flow(
+        chat_target: Message,
+        user_id: int,
+        archive_path: Path,
+        *,
+        password: str | None = None,
+        send_after: bool = False,
+        edit: bool = True,
+        tok: str | None = None,
+    ) -> None:
+        ext_tok = tok or _register_extract_ctx(user_id, archive_path, send_after=send_after)
+        if password is None:
+            probe = await probe_archive_status(archive_path, config.bin_dir)
+            if probe.status == "needs_password":
+                awaiting_ls_extract_pwd[user_id] = ext_tok
+                msg_pwd = (
+                    f"🔐 **Este archivo requiere contraseña**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(archive_path.name, 68)}`\n"
+                    f"└ Envía la **contraseña** ahora (borraré tu mensaje por seguridad) o escribe `cancelar`."
+                )
+                kb_pwd = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]
+                )
+                if edit:
+                    await safe_edit_text(chat_target, msg_pwd, reply_markup=kb_pwd)
+                else:
+                    await safe_reply_text(chat_target, msg_pwd, reply_markup=kb_pwd)
+                return
+            if probe.status == "missing_volume":
+                err_txt = f"⚠️ **Falta una parte del archivo multiparte**\n`{safe_code(probe.detail, 220)}`"
+                if edit:
+                    await safe_edit_text(chat_target, err_txt)
+                else:
+                    await safe_reply_text(chat_target, err_txt)
+                return
+
+        wait_txt = f"🗜️ **Descomprimiendo `{safe_code(archive_path.name, 48)}`...**"
+        if edit:
+            await safe_edit_text(chat_target, wait_txt)
+        else:
+            chat_target = await safe_reply_text(chat_target, wait_txt)
+
+        dest = unique_workspace_path(archive_path.parent, sanitize_archive_stem(archive_path.stem, fallback="extraido"))
+        try:
+            extracted = await extract_archive(
+                archive_path,
+                dest,
+                config.bin_dir,
+                password=password,
+                max_extract_gb=config.max_extract_gb,
+            )
+        except Exception as exc:
+            err_msg = str(exc)
+            low_e = err_msg.lower()
+            if "contraseña" in low_e or "password" in low_e:
+                awaiting_ls_extract_pwd[user_id] = ext_tok
+                msg_retry = (
+                    f"🔐 **Contraseña requerida o incorrecta**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(archive_path.name, 68)}`\n"
+                    f"└ Envía la contraseña correcta (borraré tu mensaje) o escribe `cancelar`."
+                )
+                await safe_edit_text(
+                    chat_target,
+                    msg_retry,
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                )
+                return
+            await safe_edit_text(
+                chat_target,
+                f"❌ **Error descomprimiendo `{safe_code(archive_path.name, 48)}`:**\n`{safe_code(err_msg, 240)}`",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+            )
+            return
+
+        awaiting_ls_extract_pwd.pop(user_id, None)
+        total_ext_bytes = 0
+        for p in extracted:
+            with contextlib.suppress(OSError):
+                total_ext_bytes += p.stat().st_size
+            register_workspace_ttl(config.workspace_dir, config.data_dir, p)
+        if dest.is_dir():
+            register_workspace_ttl(config.workspace_dir, config.data_dir, dest)
+
+        queued_cnt = 0
+        skip_reason = ""
+        if send_after:
+            max_tg_bytes = int(getattr(config, "max_telegram_upload_bytes", 0) or (2000 * 1024 * 1024))
+            if not extracted:
+                skip_reason = "El archivo no contenía ficheros."
+            elif len(extracted) > 15:
+                skip_reason = f"Se extrajeron {len(extracted)} archivos (>15); quedan en `/ls` para que elijas o los empaquetes."
+            else:
+                opts = await _load_user_opts(user_id)
+                for p in extracted:
+                    p_sz = p.stat().st_size if p.is_file() else 0
+                    if p_sz <= 0 or p_sz > max_tg_bytes:
+                        skip_reason = "Uno o más archivos superan el límite de envío de Telegram; quedan guardados en `/ls`."
+                        continue
+                    job_id = secrets.token_hex(4)
+                    st_msg = await safe_reply_text(chat_target, f"⏳ Encolando `{safe_code(p.name, 40)}`...")
+                    await queue_mgr.enqueue(
+                        CompressionJob(
+                            job_id=job_id,
+                            user_id=user_id,
+                            user_label=str(user_id),
+                            chat_id=chat_target.chat.id,
+                            status_message=st_msg,
+                            filename=p.name,
+                            options=opts,
+                            local_input_path=p,
+                            expected_size=p_sz,
+                            action_kind="leech",
+                        )
+                    )
+                    queued_cnt += 1
+
+        extra_line = ""
+        if send_after:
+            if queued_cnt > 0:
+                extra_line = f"\n├ **Envío a Telegram:** `{queued_cnt}` archivo(s) en cola"
+            if skip_reason:
+                extra_line += f"\n├ **Nota:** {skip_reason}"
+        dest_rel = dest.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
+        open_dest_cb = f"ls:open:{dest_rel}"
+        if len(open_dest_cb.encode("utf-8")) > 64:
+            open_dest_cb = "ls:open:"
+        await safe_edit_text(
+            chat_target,
+            f"✅ **Archivo descomprimido en `/ls`**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Carpeta:** `{safe_code(dest.name, 64)}`\n"
+            f"├ **Extraídos:** `{len(extracted)}` archivo(s) (`{human_size(total_ext_bytes)}`){extra_line}\n"
+            f"└ Usa `/ls` para explorarlos, comprimirlos o enviarlos.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("📂 Abrir carpeta", callback_data=open_dest_cb),
+                        InlineKeyboardButton("📁 Ir a /ls", callback_data="ls:open:"),
+                    ]
+                ]
+            ),
+        )
 
     async def _show_ls(
         chat_target: Message,
@@ -1280,17 +1474,109 @@ def register_user_handlers(
                 ),
             )
 
+    @app.on_message(filters.command(["pack", "zip", "rar", "7z"]))
+    async def cmd_pack(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        uid = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        cmd_word = (parts[0].lstrip("/").split("@")[0]).lower() if parts else "pack"
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        pref_fmt = cmd_word if cmd_word in {"zip", "7z", "rar"} else "zip"
+
+        target_file: Path | None = None
+        if arg:
+            try:
+                cand = resolve_workspace_path(config.workspace_dir, arg)
+                if cand.exists():
+                    target_file = cand
+            except PermissionError as exc:
+                await safe_reply_text(message, f"⛔ {safe_code(exc, 180)}")
+                return
+
+        if target_file is None and message.reply_to_message:
+            rep = message.reply_to_message
+            rep_media = rep.document or rep.video or rep.animation
+            if rep_media:
+                rfname = getattr(rep_media, "file_name", None) or "archivo.bin"
+                wait = await safe_reply_text(message, f"📥 **Preparando `{safe_code(rfname, 42)}` para empaquetar...**")
+                dest_file = unique_workspace_path(config.workspace_dir, rfname)
+                dl_res = await app.download_media(rep, file_name=str(dest_file))
+                if not dl_res or not dest_file.exists():
+                    await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(rfname, 42)}` desde Telegram.")
+                    return
+                register_workspace_ttl(config.workspace_dir, config.data_dir, dest_file)
+                rel_f = dest_file.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
+                ctx_sel = _get_ls_sel_ctx(uid, str(Path(rel_f).parent) if "/" in rel_f else "")
+                ctx_sel["select_mode"] = True
+                ctx_sel["selected"] = {rel_f}
+                ctx_sel["fmt"] = pref_fmt
+                ctx_sel["name"] = sanitize_archive_stem(dest_file.name)
+                ctx_sel["back_to_ls"] = True
+                await _show_ls_pack_config(wait, uid, edit=True)
+                return
+
+        if target_file is None:
+            await safe_reply_text(
+                message,
+                "📦 **Uso:**\n"
+                "├ Responde a un archivo/video enviado al chat con `/pack` (o `/rar`, `/7z`, `/zip`)\n"
+                "└ O indica una ruta de `/ls`: `/pack <ruta_en_ls>`",
+            )
+            return
+
+        ws_res = config.workspace_dir.resolve()
+        if target_file.resolve() == ws_res:
+            await safe_reply_text(message, "⚠️ Indica una carpeta o archivo específico dentro de `/ls`.")
+            return
+        rel_t = target_file.resolve().relative_to(ws_res).as_posix()
+        parent_rel = Path(rel_t).parent.as_posix()
+        ctx_sel = _get_ls_sel_ctx(uid, "" if parent_rel == "." else parent_rel)
+        ctx_sel["rel_path"] = "" if parent_rel == "." else parent_rel
+        ctx_sel["select_mode"] = True
+        ctx_sel["selected"] = {rel_t}
+        ctx_sel["fmt"] = pref_fmt
+        ctx_sel["name"] = sanitize_archive_stem(target_file.name)
+        ctx_sel["back_to_ls"] = True
+        await _show_ls_pack_config(message, uid, edit=False)
+
     @app.on_message(filters.command(["unzip", "extract"]))
     async def cmd_extract(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
         assert message.from_user is not None
+        uid = message.from_user.id
         parts = (message.text or "").split(maxsplit=2)
         arg = parts[1].strip() if len(parts) > 1 else ""
         password = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+
+        rep = message.reply_to_message
+        rep_doc = rep.document if rep else None
+        if rep_doc and not arg.startswith(("http://", "https://")):
+            existing_ws = False
+            if arg:
+                with contextlib.suppress(PermissionError):
+                    existing_ws = resolve_workspace_path(config.workspace_dir, arg).is_file()
+            if not existing_ws:
+                # Si responde a un documento y pasó un texto que no es ruta en /ls, tomarlo como contraseña
+                if arg and password is None:
+                    password = arg
+                rfname = getattr(rep_doc, "file_name", None) or "archivo.zip"
+                wait = await safe_reply_text(message, f"📥 **Descargando `{safe_code(rfname, 42)}` en `/ls`...**")
+                dest_arc = unique_workspace_path(config.workspace_dir, rfname)
+                dl_res = await app.download_media(rep, file_name=str(dest_arc))
+                if not dl_res or not dest_arc.exists():
+                    await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(rfname, 42)}` desde Telegram.")
+                    return
+                register_workspace_ttl(config.workspace_dir, config.data_dir, dest_arc)
+                await _execute_extract_flow(wait, uid, dest_arc, password=password, edit=True)
+                return
+
         if not arg:
             await message.reply_text(
                 "Uso: `/unzip <ruta_en_ls | url_zip_rar_7z> [contraseña]`\n"
+                "También puedes responder a un `.zip`, `.rar` o `.7z` en el chat con `/unzip [contraseña]`.\n"
                 f"*(Límite de extracción configurado: `{config.max_extract_gb:.1f} GB`)*"
             )
             return
@@ -1299,25 +1585,16 @@ def register_user_handlers(
         try:
             if arg.startswith(("http://", "https://")):
                 cancel_ev = asyncio.Event()
-                archive_path = await download_from_url(arg, tmp_dl, config.bin_dir, cancel_ev)
+                dl_path = await download_from_url(arg, tmp_dl, config.bin_dir, cancel_ev)
+                archive_path = unique_workspace_path(config.workspace_dir, dl_path.name)
+                shutil.move(str(dl_path), str(archive_path))
+                register_workspace_ttl(config.workspace_dir, config.data_dir, archive_path)
             else:
                 archive_path = resolve_workspace_path(config.workspace_dir, arg)
             if not archive_path.is_file():
                 await safe_edit_text(wait, "⚠️ Archivo no encontrado en `/ls`.")
                 return
-            dest = config.workspace_dir / archive_path.stem
-            extracted = await extract_archive(
-                archive_path,
-                dest,
-                config.bin_dir,
-                password=password,
-                max_extract_gb=config.max_extract_gb,
-            )
-            await safe_edit_text(
-                wait,
-                f"✅ **Extraídos `{len(extracted)}` archivos en `/ls`:** `{safe_code(dest.name, 48)}`\n"
-                "Usa `/ls` para verlos, comprimirlos o enviarlos.",
-            )
+            await _execute_extract_flow(wait, uid, archive_path, password=password, edit=True)
         except Exception as exc:
             await safe_edit_text(wait, f"❌ Error extrayendo archivo: `{safe_code(exc, 240)}`")
         finally:
@@ -1519,25 +1796,64 @@ def register_user_handlers(
 
         if message.document and is_archive_file(Path(fname)):
             assert message.from_user is not None
-            wait = await safe_reply_text(message, f"🗜️ **Guardando y extrayendo `{safe_code(fname, 40)}` en `/ls`...**")
+            wait = await safe_reply_text(message, f"🗜️ **Guardando paquete `{safe_code(fname, 40)}` en `/ls`...**")
             dest_arc = unique_workspace_path(config.workspace_dir, fname)
             dl_res = await app.download_media(message, file_name=str(dest_arc))
             if not dl_res or not dest_arc.exists():
                 await safe_edit_text(wait, f"❌ No se pudo descargar `{safe_code(fname, 40)}` desde Telegram.")
                 return
-            try:
-                extracted = await extract_archive(
-                    dest_arc,
-                    unique_workspace_path(config.workspace_dir, dest_arc.stem),
-                    config.bin_dir,
-                    max_extract_gb=config.max_extract_gb,
+            expires_at = register_workspace_ttl(config.workspace_dir, config.data_dir, dest_arc)
+            ws_tok, st_u = "", ""
+            if direct_store is not None and hasattr(direct_store, "register_workspace_file"):
+                try:
+                    if not direct_store.get_effective_base_url():
+                        await direct_store.auto_detect_public_url()
+                    rel_f = dest_arc.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
+                    ws_tok, st_u, _dl_u, _ = direct_store.register_workspace_file(
+                        rel_f,
+                        owner_id=message.from_user.id,
+                        expires_at=expires_at,
+                    )
+                except Exception as dl_exc:
+                    logger.warning("No se pudo registrar enlace directo para %s: %s", dest_arc.name, dl_exc)
+            ext_tok = _register_extract_ctx(message.from_user.id, dest_arc, send_after=False)
+            if not ws_tok:
+                # Si direct_store no está activo, usar un token temporal para borrar/reempaquetar vía chatarc o /ls
+                ws_tok = ext_tok
+            is_sec = is_secondary_multipart_member(dest_arc)
+            saved_sz = dest_arc.stat().st_size or fsize
+            if is_sec:
+                card = (
+                    f"🧩 **Parte secundaria guardada en `/ls`**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(dest_arc.name, 64)}`\n"
+                    f"├ **Tamaño:** `{human_size(saved_sz)}`\n"
+                    f"└ Envía también la **parte 1** (`.part1.rar`, `.001`, etc.) y extrae desde `/ls`."
                 )
-                await safe_edit_text(
-                    wait,
-                    f"✅ **Archivo descomprimido en `/ls`:** `{len(extracted)}` elementos.\nUsa `/ls` para gestionarlos.",
+            else:
+                card = (
+                    f"🗜️ **Archivo comprimido guardado en `/ls`**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(dest_arc.name, 64)}`\n"
+                    f"├ **Tamaño:** `{human_size(saved_sz)}`\n"
+                    f"└ **Elige qué hacer:** extraer (con o sin clave), enviar o reempaquetar."
                 )
-            except Exception as exc:
-                await safe_edit_text(wait, f"❌ Error descomprimiendo `{safe_code(fname, 40)}`: `{safe_code(exc, 220)}`")
+            kb_arc = build_chat_archive_keyboard(
+                ext_tok,
+                is_secondary_part=is_sec,
+                stream_url=st_u,
+                show_link_btn=bool(st_u),
+            )
+            # Reemplazar tokpack/tokdel por el token real de workspace si direct_store registró uno distinto
+            if ws_tok != ext_tok:
+                for row in kb_arc.inline_keyboard:
+                    for btn in row:
+                        cb_d = getattr(btn, "callback_data", None) or ""
+                        if cb_d == f"ls:tokpack:{ext_tok}":
+                            btn.callback_data = f"ls:tokpack:{ws_tok}"
+                        elif cb_d == f"ls:tokdel:{ext_tok}":
+                            btn.callback_data = f"ls:tokdel:{ws_tok}"
+            await safe_edit_text(wait, card, reply_markup=kb_arc)
             return
 
         if message.document and not is_video_file(Path(fname)):
@@ -1564,6 +1880,7 @@ def register_user_handlers(
                     srv_p = int(direct_store.status_summary().get("port") or srv_p)
                 except Exception as dl_exc:
                     logger.warning("No se pudo registrar enlace directo para %s: %s", dest_file.name, dl_exc)
+            pack_tok = ws_tok or _register_extract_ctx(message.from_user.id, dest_file, send_after=False)
             saved_msg = format_workspace_saved_card(
                 filename=dest_file.name,
                 size_bytes=fsize or dest_file.stat().st_size,
@@ -1573,10 +1890,12 @@ def register_user_handlers(
                 port=srv_p,
                 is_video=False,
             )
-            saved_kb = (
-                build_workspace_saved_keyboard(ws_tok, st_u, dl_u, is_video=False)
-                if ws_tok
-                else None
+            saved_kb = build_workspace_saved_keyboard(
+                pack_tok,
+                st_u,
+                dl_u,
+                is_video=False,
+                include_pack_btn=True,
             )
             await safe_edit_text(wait, saved_msg, reply_markup=saved_kb)
             return
@@ -3501,6 +3820,66 @@ def register_user_handlers(
             await _show_ls_pack_config(message, message.from_user.id, edit=False)
             return
 
+        if message.from_user.id in awaiting_ls_pack_split:
+            awaiting_ls_pack_split.discard(message.from_user.id)
+            low_sp = text.lower().replace("mb", "").strip()
+            if low_sp in {"cancel", "cancelar", "salir"}:
+                await _show_ls_pack_config(message, message.from_user.id, edit=False)
+                return
+            ctx_pk = _get_ls_sel_ctx(message.from_user.id)
+            if low_sp in {"0", "sin", "none", "no", "quitar"}:
+                ctx_pk["split_mb"] = 0
+                await _show_ls_pack_config(message, message.from_user.id, edit=False)
+                return
+            if not low_sp.isdigit():
+                await safe_reply_text(message, "⚠️ Envía un número entero en **MB** (ej. `250`, `700`, `1900`), o `0` para sin dividir.")
+                awaiting_ls_pack_split.add(message.from_user.id)
+                return
+            mb_val = int(low_sp)
+            if mb_val < 5 or mb_val > 50000:
+                await safe_reply_text(message, "⚠️ El tamaño por parte debe estar entre **`5 MB`** y **`50000 MB`** (o `0` para sin dividir).")
+                awaiting_ls_pack_split.add(message.from_user.id)
+                return
+            ctx_pk["split_mb"] = mb_val
+            if mb_val > 2000:
+                await safe_reply_text(
+                    message,
+                    f"ℹ️ Partes de `{mb_val} MB` configuradas *(nota: Telegram estándar limita envíos directos a ~2 GB por archivo).*",
+                )
+            await _show_ls_pack_config(message, message.from_user.id, edit=False)
+            return
+
+        if message.from_user.id in awaiting_ls_extract_pwd:
+            ext_tok = awaiting_ls_extract_pwd.pop(message.from_user.id)
+            with contextlib.suppress(Exception):
+                await message.delete()
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await safe_reply_text(message, "❌ Extracción cancelada. El archivo sigue guardado en `/ls`.")
+                return
+            ext_ctx = pending_ls_extract.get(ext_tok)
+            if not ext_ctx:
+                await safe_reply_text(message, "⚠️ La sesión de extracción expiró. Abre `/ls` e inténtalo de nuevo.")
+                return
+            try:
+                arc_p = resolve_workspace_path(config.workspace_dir, str(ext_ctx.get("rel_path") or ""))
+            except PermissionError:
+                await safe_reply_text(message, "⛔ Ruta no permitida.")
+                return
+            if not arc_p.is_file():
+                await safe_reply_text(message, "⚠️ El archivo ya no existe en `/ls`.")
+                return
+            pwd_in = text.splitlines()[0].strip()
+            await _execute_extract_flow(
+                message,
+                message.from_user.id,
+                arc_p,
+                password=pwd_in,
+                send_after=bool(ext_ctx.get("send_after")),
+                edit=False,
+                tok=ext_tok,
+            )
+            return
+
         if (
             text
             and callable(getattr(queue_mgr, "has_pending_password_prompt", None))
@@ -3616,6 +3995,26 @@ def register_user_handlers(
         awaiting_youtube_search_users.discard(message.from_user.id)
         awaiting_series_selection.pop(message.from_user.id, None)
         url = m_url.group(0)
+        try:
+            from core.music_tools import is_music_platform_url
+            from handlers.music_handlers import _present_music_query
+
+            if is_music_platform_url(url):
+                await _present_music_query(_client, message, url, config, message.from_user.id)
+                return
+        except Exception as exc:
+            logger.debug("Auto-detección musical falló para %s: %s", url, exc)
+
+        try:
+            from core.social_downloader import is_social_url
+            from handlers.social_handlers import _present_social_url
+
+            if is_social_url(url) and "/intent/" not in url.lower():
+                await _present_social_url(_client, message, url, config, message.from_user.id)
+                return
+        except Exception as exc:
+            logger.debug("Auto-detección social falló para %s: %s", url, exc)
+
         opts = await _load_user_opts(message.from_user.id)
         await _analyze_and_present_url(
             message,
@@ -4428,6 +4827,44 @@ def register_user_handlers(
         elif action == "save":
             await db.save_default_options(ctx["user_id"], opts.to_dict())
             await query.answer("✅ Preset guardado como predeterminado.", show_alert=True)
+            return
+        elif action == "pack":
+            pending_compress.pop(job_id, None)
+            uid = int(ctx["user_id"])
+            local_p: Path | None = ctx.get("local_input_path")
+            src_msg: Message | None = ctx.get("source_message")
+            fname_v = str(ctx.get("filename") or "video.mp4")
+            if local_p is not None and local_p.is_file():
+                target_p = local_p
+            elif src_msg is not None:
+                await safe_edit_text(query.message, f"📥 **Guardando `{safe_code(fname_v, 42)}` en `/ls` para empaquetar...**")
+                dest_v = unique_workspace_path(config.workspace_dir, fname_v)
+                dl_res = await app.download_media(src_msg, file_name=str(dest_v))
+                if not dl_res or not dest_v.exists():
+                    await safe_edit_text(query.message, f"❌ No se pudo descargar `{safe_code(fname_v, 42)}` desde Telegram.")
+                    return
+                register_workspace_ttl(config.workspace_dir, config.data_dir, dest_v)
+                target_p = dest_v
+            else:
+                await query.answer("No se encontró el archivo de origen.", show_alert=True)
+                return
+            ws_res = config.workspace_dir.resolve()
+            try:
+                rel_v = target_p.resolve().relative_to(ws_res).as_posix()
+            except ValueError:
+                dest_v = unique_workspace_path(config.workspace_dir, target_p.name)
+                shutil.copy2(target_p, dest_v)
+                register_workspace_ttl(config.workspace_dir, config.data_dir, dest_v)
+                rel_v = dest_v.resolve().relative_to(ws_res).as_posix()
+            parent_rel = Path(rel_v).parent.as_posix()
+            ctx_sel = _get_ls_sel_ctx(uid, "" if parent_rel == "." else parent_rel)
+            ctx_sel["rel_path"] = "" if parent_rel == "." else parent_rel
+            ctx_sel["select_mode"] = True
+            ctx_sel["selected"] = {rel_v}
+            ctx_sel["name"] = sanitize_archive_stem(target_p.name)
+            ctx_sel["back_to_ls"] = True
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer()
             return
         elif action in {"go", "sample", "remux_mp4", "audio_mp3"}:
             pending_compress.pop(job_id, None)
@@ -5681,7 +6118,7 @@ def register_user_handlers(
 
         if act == "pkfmt":
             ctx_sel = _get_ls_sel_ctx(uid)
-            ctx_sel["fmt"] = "7z" if arg == "7z" else "zip"
+            ctx_sel["fmt"] = arg if arg in {"zip", "7z", "rar"} else "zip"
             await _show_ls_pack_config(query.message, uid, edit=True)
             await query.answer(f"Formato: {ctx_sel['fmt'].upper()}")
             return
@@ -5693,8 +6130,27 @@ def register_user_handlers(
             await query.answer(f"Nivel: {ctx_sel['level']}")
             return
 
+        if act == "pksplit":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            if arg == "custom":
+                awaiting_ls_pack_name.discard(uid)
+                awaiting_ls_pack_pwd.discard(uid)
+                awaiting_ls_pack_split.add(uid)
+                await safe_reply_text(
+                    query.message,
+                    "🧩 Envía el tamaño de cada parte en **MB** (ej. `250`, `700`, `1900`), "
+                    "`0` para sin dividir, o `cancelar`.",
+                )
+                await query.answer()
+                return
+            ctx_sel["split_mb"] = int(arg) if arg.isdigit() else 0
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer(f"División: {format_archive_split_label(ctx_sel['split_mb'])}")
+            return
+
         if act == "pkname":
             awaiting_ls_pack_pwd.discard(uid)
+            awaiting_ls_pack_split.discard(uid)
             awaiting_ls_pack_name.add(uid)
             await safe_reply_text(
                 query.message,
@@ -5705,6 +6161,7 @@ def register_user_handlers(
 
         if act == "pkpwd":
             awaiting_ls_pack_name.discard(uid)
+            awaiting_ls_pack_split.discard(uid)
             awaiting_ls_pack_pwd.add(uid)
             await safe_reply_text(
                 query.message,
@@ -5721,20 +6178,23 @@ def register_user_handlers(
                 await query.answer("No hay elementos seleccionados.", show_alert=True)
                 await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
                 return
-            fmt = "7z" if ctx_sel.get("fmt") == "7z" else "zip"
+            raw_fmt = str(ctx_sel.get("fmt") or "zip").strip().lower()
+            fmt = raw_fmt if raw_fmt in {"zip", "7z", "rar"} else "zip"
             lvl = str(ctx_sel.get("level") or "store")
+            split_mb = max(0, int(ctx_sel.get("split_mb") or 0))
             out_rel_dir = str(ctx_sel.get("rel_path") or "")
             arch_name = str(ctx_sel.get("name") or _default_pack_name(out_rel_dir, set(sel_rels)))
             pwd_val = str(ctx_sel.get("password") or "") or None
             orig_bytes, orig_files = measure_workspace_items(config.workspace_dir, sel_rels)
+            split_txt = f" · **Partes:** `{format_archive_split_label(split_mb)}`" if split_mb > 0 else ""
             await safe_edit_text(
                 query.message,
-                f"📦 **Encapsulando `{len(sel_rels)}` elemento(s) (`{orig_files}` archivo(s))...**\n"
-                f"├ **Formato:** `{fmt.upper()}` · **Nivel:** `{lvl}`\n"
+                f"📦 **Empaquetando `{len(sel_rels)}` elemento(s) (`{orig_files}` archivo(s))...**\n"
+                f"├ **Formato:** `{fmt.upper()}` · **Nivel:** `{lvl}`{split_txt}\n"
                 f"└ **Tamaño origen:** `{human_size(orig_bytes)}`",
             )
             try:
-                packed_path = await create_workspace_archive(
+                packed_paths = await create_workspace_archive_parts(
                     config.workspace_dir,
                     sel_rels,
                     out_rel_dir,
@@ -5743,28 +6203,43 @@ def register_user_handlers(
                     fmt=fmt,
                     level=lvl,
                     password=pwd_val,
+                    split_mb=split_mb,
                 )
             except Exception as exc:
                 await safe_edit_text(
                     query.message,
                     f"❌ **No se pudo crear el paquete:**\n`{safe_code(exc, 240)}`\n\n"
                     "Tus archivos originales siguen intactos en `/ls`.",
-                    reply_markup=build_ls_pack_config_keyboard(fmt, lvl, bool(pwd_val)),
+                    reply_markup=build_ls_pack_config_keyboard(
+                        fmt,
+                        lvl,
+                        bool(pwd_val),
+                        split_mb=split_mb,
+                        back_to_ls=bool(ctx_sel.get("back_to_ls")),
+                    ),
                 )
                 return
 
-            exp_at = register_workspace_ttl(config.workspace_dir, config.data_dir, packed_path)
-            pack_rel = packed_path.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
-            pack_sz = packed_path.stat().st_size
+            ws_res = config.workspace_dir.resolve()
+            pack_rels: list[str] = []
+            pack_sizes: list[int] = []
+            exp_at = 0.0
+            for pp in packed_paths:
+                exp_at = register_workspace_ttl(config.workspace_dir, config.data_dir, pp)
+                pack_rels.append(pp.resolve().relative_to(ws_res).as_posix())
+                pack_sizes.append(pp.stat().st_size)
+            total_pack_sz = sum(pack_sizes)
             pack_tok = secrets.token_hex(4)
             if len(pending_ls_pack_results) > 80:
                 for old_k in list(pending_ls_pack_results.keys())[:20]:
                     pending_ls_pack_results.pop(old_k, None)
             pending_ls_pack_results[pack_tok] = {
                 "owner_id": uid,
-                "pack_rel": pack_rel,
-                "pack_name": packed_path.name,
-                "pack_size": pack_sz,
+                "pack_rel": pack_rels[0],
+                "pack_rels": pack_rels,
+                "pack_name": packed_paths[0].name,
+                "pack_size": total_pack_sz,
+                "pack_sizes": pack_sizes,
                 "orig_rels": sel_rels,
                 "orig_bytes": orig_bytes,
                 "expires_at": exp_at,
@@ -5774,13 +6249,24 @@ def register_user_handlers(
             ctx_sel["selected"] = set()
             ctx_sel["password"] = ""
             ctx_sel["name"] = ""
-            ratio_txt = f"{(pack_sz / orig_bytes * 100.0):.1f}%" if orig_bytes > 0 else "N/D"
+            ctx_sel["back_to_ls"] = False
+            ratio_txt = f"{(total_pack_sz / orig_bytes * 100.0):.1f}%" if orig_bytes > 0 else "N/D"
+            if len(packed_paths) == 1:
+                files_line = f"├ **Archivo:** `{safe_code(packed_paths[0].name, 72)}`\n"
+            else:
+                preview_names = ", ".join(p.name for p in packed_paths[:3])
+                if len(packed_paths) > 3:
+                    preview_names += f", ... (+{len(packed_paths) - 3})"
+                files_line = (
+                    f"├ **Partes generadas:** `{len(packed_paths)}` volumen(es)\n"
+                    f"├ **Archivos:** `{safe_code(preview_names, 110)}`\n"
+                )
             await safe_edit_text(
                 query.message,
                 f"✅ **Paquete creado en `/ls`**\n"
                 f"`{DIVIDER}`\n"
-                f"├ **Archivo:** `{safe_code(packed_path.name, 72)}`\n"
-                f"├ **Tamaño final:** `{human_size(pack_sz)}` (`{ratio_txt}` del original)\n"
+                f"{files_line}"
+                f"├ **Tamaño final:** `{human_size(total_pack_sz)}` (`{ratio_txt}` del original)\n"
                 f"├ **Empaquetados:** `{len(sel_rels)}` ítem(s) (`{human_size(orig_bytes)}`)\n"
                 f"└ **¿Qué hacemos con los archivos originales?**",
                 reply_markup=build_ls_pack_done_keyboard(
@@ -5788,6 +6274,7 @@ def register_user_handlers(
                     len(sel_rels),
                     orig_bytes,
                     show_originals_actions=True,
+                    part_count=len(packed_paths),
                 ),
             )
             await query.answer("Paquete creado.")
@@ -5801,20 +6288,23 @@ def register_user_handlers(
             if uid != config.owner_id and uid != int(res_ctx.get("owner_id") or 0):
                 await query.answer("Solo quien creó este paquete o el dueño puede gestionarlo.", show_alert=True)
                 return
-            pack_rel = str(res_ctx.get("pack_rel") or "")
-            pack_target = resolve_workspace_path(config.workspace_dir, pack_rel)
+            pack_rels = list(res_ctx.get("pack_rels") or [str(res_ctx.get("pack_rel") or "")])
+            pack_rels_set = {r for r in pack_rels if r}
+            part_count = max(1, len(pack_rels))
             if act == "pkkeep":
                 res_ctx["resolved"] = True
                 await safe_edit_text(
                     query.message,
                     f"✅ **Paquete listo y originales conservados**\n"
                     f"`{DIVIDER}`\n"
-                    f"└ **Archivo:** `{safe_code(res_ctx['pack_name'], 72)}` (`{human_size(res_ctx['pack_size'])}`)",
+                    f"└ **Archivo:** `{safe_code(res_ctx['pack_name'], 72)}` "
+                    f"(`{part_count}` parte(s) · `{human_size(res_ctx['pack_size'])}`)",
                     reply_markup=build_ls_pack_done_keyboard(
                         arg,
                         0,
                         0,
                         show_originals_actions=False,
+                        part_count=part_count,
                     ),
                 )
                 await query.answer("Originales conservados.")
@@ -5823,13 +6313,17 @@ def register_user_handlers(
                 if res_ctx.get("resolved"):
                     await query.answer("Ya se aplicó una acción sobre los originales.")
                     return
+                pack_targets_res = set()
+                for pr in pack_rels_set:
+                    with contextlib.suppress(PermissionError):
+                        pack_targets_res.add(resolve_workspace_path(config.workspace_dir, pr).resolve())
                 deleted_cnt = 0
                 for o_rel in list(res_ctx.get("orig_rels") or []):
-                    if o_rel == pack_rel:
+                    if o_rel in pack_rels_set:
                         continue
                     try:
                         o_tgt = resolve_workspace_path(config.workspace_dir, o_rel)
-                        if o_tgt.resolve() == pack_target.resolve():
+                        if o_tgt.resolve() in pack_targets_res:
                             continue
                         if o_tgt.is_dir():
                             shutil.rmtree(o_tgt, ignore_errors=True)
@@ -5847,68 +6341,102 @@ def register_user_handlers(
                     query.message,
                     f"🗑️ **Originales eliminados (`{deleted_cnt}`) y espacio liberado (`{human_size(res_ctx['orig_bytes'])}`)**\n"
                     f"`{DIVIDER}`\n"
-                    f"└ **Paquete conservado:** `{safe_code(res_ctx['pack_name'], 72)}` (`{human_size(res_ctx['pack_size'])}`)",
+                    f"└ **Paquete conservado:** `{safe_code(res_ctx['pack_name'], 72)}` "
+                    f"(`{part_count}` parte(s) · `{human_size(res_ctx['pack_size'])}`)",
                     reply_markup=build_ls_pack_done_keyboard(
                         arg,
                         0,
                         0,
                         show_originals_actions=False,
+                        part_count=part_count,
                     ),
                 )
                 await query.answer(f"Eliminados {deleted_cnt} originales.")
                 return
             if act == "pksend":
-                if not pack_target.is_file():
+                existing_targets: list[Path] = []
+                for pr in pack_rels:
+                    with contextlib.suppress(PermissionError):
+                        pt = resolve_workspace_path(config.workspace_dir, pr)
+                        if pt.is_file():
+                            existing_targets.append(pt)
+                if not existing_targets:
                     await query.answer("El paquete ya no existe en /ls.", show_alert=True)
                     return
                 opts = await _load_user_opts(uid)
-                job_id = secrets.token_hex(4)
-                st_msg = await safe_reply_text(query.message, f"⏳ Encolando `{safe_code(pack_target.name, 40)}`...")
-                await queue_mgr.enqueue(
-                    CompressionJob(
-                        job_id=job_id,
-                        user_id=uid,
-                        user_label=query.from_user.first_name or str(uid),
-                        chat_id=query.message.chat.id,
-                        status_message=st_msg,
-                        filename=pack_target.name,
-                        options=opts,
-                        local_input_path=pack_target,
-                        expected_size=pack_target.stat().st_size,
-                        action_kind="leech",
+                for idx_p, pt in enumerate(existing_targets, start=1):
+                    job_id = secrets.token_hex(4)
+                    part_tag = f" ({idx_p}/{len(existing_targets)})" if len(existing_targets) > 1 else ""
+                    st_msg = await safe_reply_text(
+                        query.message, f"⏳ Encolando `{safe_code(pt.name, 40)}`{part_tag}..."
                     )
-                )
-                await query.answer("Paquete añadido a la cola.")
+                    await queue_mgr.enqueue(
+                        CompressionJob(
+                            job_id=job_id,
+                            user_id=uid,
+                            user_label=query.from_user.first_name or str(uid),
+                            chat_id=query.message.chat.id,
+                            status_message=st_msg,
+                            filename=pt.name,
+                            options=opts,
+                            local_input_path=pt,
+                            expected_size=pt.stat().st_size,
+                            action_kind="leech",
+                        )
+                    )
+                await query.answer(f"{len(existing_targets)} archivo(s) añadidos a la cola.")
                 return
             if act == "pklink":
-                if not pack_target.is_file():
-                    await query.answer("El paquete ya no existe en /ls.", show_alert=True)
-                    return
                 if direct_store is None or not hasattr(direct_store, "register_workspace_file"):
                     await query.answer("Servidor HTTP directo no disponible.", show_alert=True)
                     return
                 if not direct_store.get_effective_base_url():
                     await direct_store.auto_detect_public_url()
-                tok, stream_url, dl_url, eff_exp = direct_store.register_workspace_file(
-                    pack_rel,
-                    owner_id=uid,
-                    expires_at=res_ctx.get("expires_at"),
-                )
-                rem_h = max(1.0, (eff_exp - time.time()) / 3600.0) if eff_exp else DEFAULT_WORKSPACE_TTL_HOURS
                 st = direct_store.status_summary()
-                card_txt = format_workspace_saved_card(
-                    filename=pack_target.name,
-                    size_bytes=pack_target.stat().st_size,
-                    stream_url=stream_url,
-                    download_url=dl_url,
-                    ttl_hours=rem_h,
-                    port=int(st.get("port") or 8080),
-                    is_video=False,
-                    title_prefix="🔗 **Enlace HTTP Directo (`/ls`)**",
-                )
-                kb = build_workspace_saved_keyboard(tok, stream_url, dl_url, is_video=False, include_ls_btn=True)
-                await safe_reply_text(query.message, card_txt, reply_markup=kb, disable_web_page_preview=True)
-                await query.answer("Enlace HTTP generado.")
+                registered_links: list[tuple[str, int, str, str, str, float]] = []
+                for pr in pack_rels:
+                    with contextlib.suppress(PermissionError):
+                        pt = resolve_workspace_path(config.workspace_dir, pr)
+                        if not pt.is_file():
+                            continue
+                        tok, stream_url, dl_url, eff_exp = direct_store.register_workspace_file(
+                            pr,
+                            owner_id=uid,
+                            expires_at=res_ctx.get("expires_at"),
+                        )
+                        rem_h = max(1.0, (eff_exp - time.time()) / 3600.0) if eff_exp else DEFAULT_WORKSPACE_TTL_HOURS
+                        registered_links.append((pt.name, pt.stat().st_size, tok, stream_url, dl_url, rem_h))
+                if not registered_links:
+                    await query.answer("El paquete ya no existe en /ls.", show_alert=True)
+                    return
+                if len(registered_links) == 1:
+                    fn, fsz, tok, stream_url, dl_url, rem_h = registered_links[0]
+                    card_txt = format_workspace_saved_card(
+                        filename=fn,
+                        size_bytes=fsz,
+                        stream_url=stream_url,
+                        download_url=dl_url,
+                        ttl_hours=rem_h,
+                        port=int(st.get("port") or 8080),
+                        is_video=False,
+                        title_prefix="🔗 **Enlace HTTP Directo (`/ls`)**",
+                    )
+                    kb = build_workspace_saved_keyboard(tok, stream_url, dl_url, is_video=False, include_ls_btn=True)
+                    await safe_reply_text(query.message, card_txt, reply_markup=kb, disable_web_page_preview=True)
+                else:
+                    lines = [
+                        f"🔗 **Enlaces HTTP Directos ({len(registered_links)} partes)**",
+                        f"`{DIVIDER}`",
+                    ]
+                    for idx_l, (fn, fsz, _tok, _su, du, _rh) in enumerate(registered_links, start=1):
+                        lines.append(f"{idx_l}. `{safe_code(fn, 48)}` ({human_size(fsz)})\n{du}")
+                    await safe_reply_text(
+                        query.message,
+                        "\n".join(lines),
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                        disable_web_page_preview=True,
+                    )
+                await query.answer(f"{len(registered_links)} enlace(s) generado(s).")
                 return
 
         if act == "open":
@@ -5916,22 +6444,72 @@ def register_user_handlers(
             await query.answer()
             return
 
+        if act == "tokpack":
+            token = arg.strip()
+            rel = ""
+            if direct_store is not None and hasattr(direct_store, "get_workspace_entry_by_token"):
+                meta = direct_store.get_workspace_entry_by_token(token)
+                if meta:
+                    owner_meta = int(meta.get("owner_id") or 0)
+                    if uid != config.owner_id and owner_meta and uid != owner_meta:
+                        await query.answer("Solo quien guardó este archivo o el dueño puede empaquetarlo.", show_alert=True)
+                        return
+                    rel = str(meta.get("rel_path") or "")
+            if not rel:
+                ext_ctx = pending_ls_extract.get(token)
+                if ext_ctx:
+                    owner_meta = int(ext_ctx.get("owner_id") or 0)
+                    if uid != config.owner_id and owner_meta and uid != owner_meta:
+                        await query.answer("Solo quien guardó este archivo o el dueño puede empaquetarlo.", show_alert=True)
+                        return
+                    rel = str(ext_ctx.get("rel_path") or "")
+            if not rel:
+                await query.answer("Este archivo ya no está en /ls o expiró el botón.", show_alert=True)
+                return
+            try:
+                tgt = resolve_workspace_path(config.workspace_dir, rel)
+            except PermissionError:
+                await query.answer("Ruta no permitida.", show_alert=True)
+                return
+            if not tgt.exists():
+                await query.answer("El archivo ya no existe en /ls.", show_alert=True)
+                return
+            parent_rel = Path(rel).parent.as_posix()
+            ctx_sel = _get_ls_sel_ctx(uid, "" if parent_rel == "." else parent_rel)
+            ctx_sel["rel_path"] = "" if parent_rel == "." else parent_rel
+            ctx_sel["select_mode"] = True
+            ctx_sel["selected"] = {rel}
+            ctx_sel["name"] = sanitize_archive_stem(tgt.name)
+            ctx_sel["back_to_ls"] = True
+            await _show_ls_pack_config(query.message, uid, edit=True)
+            await query.answer()
+            return
+
         if act == "tokdel":
             token = arg.strip()
-            if direct_store is None or not hasattr(direct_store, "get_workspace_entry_by_token"):
-                await query.answer("Almacén de enlaces no disponible.", show_alert=True)
-                return
-            meta = direct_store.get_workspace_entry_by_token(token)
-            if not meta:
+            meta = (
+                direct_store.get_workspace_entry_by_token(token)
+                if (direct_store is not None and hasattr(direct_store, "get_workspace_entry_by_token"))
+                else None
+            )
+            rel = ""
+            owner_meta = 0
+            if meta:
+                rel = str(meta.get("rel_path") or "")
+                owner_meta = int(meta.get("owner_id") or 0)
+            else:
+                ext_ctx = pending_ls_extract.get(token)
+                if ext_ctx:
+                    rel = str(ext_ctx.get("rel_path") or "")
+                    owner_meta = int(ext_ctx.get("owner_id") or 0)
+            if not rel:
                 await query.answer("El archivo ya fue eliminado o expiró.", show_alert=False)
                 with contextlib.suppress(Exception):
                     await safe_edit_text(query.message, "🗑️ **Este archivo ya no está en el servidor (`/ls`).**")
                 return
-            owner_meta = int(meta.get("owner_id") or 0)
             if uid != config.owner_id and owner_meta and uid != owner_meta:
                 await query.answer("Solo quien guardó este archivo o el dueño puede borrarlo.", show_alert=True)
                 return
-            rel = str(meta.get("rel_path") or "")
             try:
                 target = resolve_workspace_path(config.workspace_dir, rel)
             except PermissionError:
@@ -5943,8 +6521,12 @@ def register_user_handlers(
             else:
                 target.unlink(missing_ok=True)
             remove_workspace_ttl(config.data_dir, rel)
-            direct_store.revoke_token(token)
-            direct_store.revoke_workspace_path(rel)
+            if direct_store is not None:
+                with contextlib.suppress(Exception):
+                    direct_store.revoke_token(token)
+                with contextlib.suppress(Exception):
+                    direct_store.revoke_workspace_path(rel)
+            pending_ls_extract.pop(token, None)
             freed_txt = f" · Espacio liberado: `{human_size(freed)}`" if freed > 0 else ""
             await query.answer("Archivo eliminado y link revocado.")
             with contextlib.suppress(Exception):
@@ -5984,9 +6566,11 @@ def register_user_handlers(
 
         if act == "packdir":
             ctx_sel = _get_ls_sel_ctx(uid, rel_path)
+            ctx_sel["rel_path"] = rel_path
             ctx_sel["select_mode"] = True
             ctx_sel["selected"] = {entry.rel_path}
             ctx_sel["name"] = sanitize_archive_stem(entry.name)
+            ctx_sel["back_to_ls"] = True
             await _show_ls_pack_config(query.message, uid, edit=True)
             await query.answer()
             return
@@ -6026,6 +6610,7 @@ def register_user_handlers(
                 dl_url,
                 is_video=vid_flag,
                 include_ls_btn=True,
+                include_pack_btn=True,
             )
             await safe_reply_text(query.message, card_txt, reply_markup=kb, disable_web_page_preview=True)
             await query.answer("Enlace HTTP generado.")
@@ -6042,18 +6627,8 @@ def register_user_handlers(
             await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
             await query.answer("Eliminado.")
         elif act == "extract":
-            dest = target.parent / target.stem
-            try:
-                extracted = await extract_archive(
-                    target,
-                    dest,
-                    config.bin_dir,
-                    max_extract_gb=config.max_extract_gb,
-                )
-                await query.answer(f"Extraídos {len(extracted)} archivos.", show_alert=True)
-            except Exception as exc:
-                await query.answer(f"Error: {safe_code(exc, 150)}", show_alert=True)
-            await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
+            await query.answer("Preparando extracción...")
+            await _execute_extract_flow(query.message, uid, target, password=None, send_after=False, edit=True)
         elif act in {"comp", "send"}:
             opts = await _load_user_opts(uid)
             job_id = secrets.token_hex(4)
@@ -6073,6 +6648,59 @@ def register_user_handlers(
                 )
             )
             await query.answer("Añadido a la cola.")
+
+    @app.on_callback_query(filters.regex(r"^chatarc:"))
+    async def cb_chat_archive(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":", 2)
+        if len(parts) < 3:
+            return
+        _, action, tok = parts
+        uid = query.from_user.id
+        ext_ctx = pending_ls_extract.get(tok)
+        if not ext_ctx:
+            await query.answer("Esta sesión expiró. Abre /ls para gestionar el archivo.", show_alert=True)
+            return
+        owner_meta = int(ext_ctx.get("owner_id") or 0)
+        if uid != config.owner_id and owner_meta and uid != owner_meta:
+            await query.answer("Solo quien envió este archivo o el dueño puede gestionarlo.", show_alert=True)
+            return
+        try:
+            arc_p = resolve_workspace_path(config.workspace_dir, str(ext_ctx.get("rel_path") or ""))
+        except PermissionError:
+            await query.answer("Ruta no permitida.", show_alert=True)
+            return
+        if not arc_p.is_file():
+            await query.answer("El archivo ya no existe en /ls.", show_alert=True)
+            return
+
+        if action == "extpwd":
+            ext_ctx["send_after"] = False
+            awaiting_ls_extract_pwd[uid] = tok
+            await safe_reply_text(
+                query.message,
+                f"🔐 Envía la **contraseña** para descomprimir `{safe_code(arc_p.name, 56)}` "
+                "(borraré tu mensaje por seguridad), o escribe `cancelar`.",
+            )
+            await query.answer()
+            return
+
+        if action in {"ext", "extsend"}:
+            send_flag = action == "extsend"
+            ext_ctx["send_after"] = send_flag
+            await query.answer("Descomprimiendo...")
+            await _execute_extract_flow(
+                query.message,
+                uid,
+                arc_p,
+                password=None,
+                send_after=send_flag,
+                edit=True,
+                tok=tok,
+            )
+            return
 
     @app.on_callback_query(filters.regex(r"^fld:"))
     async def cb_host_folder(_client: Client, query: CallbackQuery) -> None:

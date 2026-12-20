@@ -115,7 +115,9 @@ from handlers.admin_handlers import register_admin_handlers
 from handlers.books_handlers import register_books_handlers
 from handlers.futbol_handlers import register_futbol_handlers
 from handlers.manga_handlers import register_manga_handlers
+from handlers.music_handlers import register_music_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
+from handlers.social_handlers import register_social_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
@@ -140,6 +142,9 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("buscar", "Buscador unificado (Cine, Series, Anime, Manga)"),
     BotCommand("futbol", "Partidos de Fútbol Libre en vivo (RTMP / DVR)"),
     BotCommand("youtube", "Buscar en YouTube (video o MP3)"),
+    BotCommand("musica", "Buscar y descargar música con carátula"),
+    BotCommand("letra", "Buscar letras y archivos sincronizados .lrc"),
+    BotCommand("social", "Descargar TikTok sin marca, IG, X, FB, Reddit"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("manga", "Buscar manga/manhwa en SubManhwa y Olympus"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
@@ -453,6 +458,8 @@ async def main() -> None:
     register_pcgames_handlers(app, config, db, queue_mgr)
     register_books_handlers(app, config, db, queue_mgr)
     register_manga_handlers(app, config, db, queue_mgr)
+    register_music_handlers(app, config, db, queue_mgr, direct_store=direct_store)
+    register_social_handlers(app, config, db, queue_mgr, direct_store=direct_store)
     register_futbol_handlers(
         app,
         config,

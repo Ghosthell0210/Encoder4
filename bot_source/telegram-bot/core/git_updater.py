@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
 logger = logging.getLogger("hydrocompress.git_updater")
@@ -509,19 +511,73 @@ def summarize_update_changes(
 
     files_clean = sorted({f.replace("\\", "/").strip().lstrip("./") for f in (changed_files or []) if f and f.strip()})
     if files_clean or commit_sha:
-        prod_files = [f for f in files_clean if not f.startswith("tests/") and "/tests/" not in f]
-        sample_names = [Path(f).name for f in (prod_files or files_clean)[:3]]
-        extra_cnt = max(0, len(files_clean) - len(sample_names))
-        more = f" +{extra_cnt}" if extra_cnt > 0 else ""
-        names_part = f" ({', '.join(sample_names)}{more})" if sample_names else ""
         sha_part = f" `{commit_sha[:7]}` ·" if commit_sha else ""
         count_part = f" {len(files_clean)} archivo(s)" if files_clean else ""
-        _add_bullet(f"📌 Versión{sha_part}{count_part}{names_part}".strip())
+        _add_bullet(f"📌 Versión{sha_part}{count_part}".strip())
 
     if not lines:
-        _add_bullet("🔧 **Corregido:** Ajustes generales y sincronización desde GitHub")
+        _add_bullet("🔧 **Corregido:** Ajustes generales y sincronización de mantenimiento")
 
     return "\n".join(lines[:7])
+
+
+_VERSION_META_LINE_RE = re.compile(
+    r"^(?:📌\s*)?(?:\*\*)?versi[oó]n(?:\*\*)?\s*(?:`[0-9a-f]{7,40}`|\S+)?\s*(?:·\s*\d+\s*archivo\(s\).*)?$",
+    re.IGNORECASE,
+)
+_PY_PARENS_RE = re.compile(r"\s*\([^)]*\.py[^)]*\)", re.IGNORECASE)
+_ENGLISH_COMMIT_WORDS = frozenset({
+    "the", "and", "for", "with", "from", "into", "when", "that", "this", "fix", "fixes", "fixed",
+    "add", "adds", "added", "update", "updates", "updated", "improve", "improves", "improved",
+    "remove", "removes", "removed", "refactor", "refactored", "cleanup", "clean", "bump", "merge",
+    "support", "handle", "handling", "parsing", "caching", "extraction", "file", "files", "host",
+    "hosts", "error", "errors", "issue", "issues", "bug", "bugs", "retry", "retries", "timeout",
+    "helper", "helpers", "logic", "code", "minor", "misc", "tweaks", "patch", "patches",
+})
+_SPANISH_HINT_CHARS_RE = re.compile(r"[áéíóúüñ¿¡]", re.IGNORECASE)
+_SPANISH_COMMON_WORDS = frozenset({
+    "el", "la", "los", "las", "de", "del", "en", "para", "con", "por", "sin", "una", "uno", "unos",
+    "unas", "que", "como", "más", "sobre", "desde", "hasta", "nuevo", "nueva", "nuevos", "nuevas",
+    "soporte", "mejora", "mejoras", "mejorado", "error", "errores", "corregido", "corrección",
+    "arreglado", "solucionado", "añadido", "quitado", "eliminado", "descarga", "descargas",
+    "subida", "subidas", "archivo", "archivos", "bot", "canal", "canales", "servidor", "servidores",
+    "juegos", "películas", "series", "capítulos", "botón", "botones", "buscador", "comandos",
+    "enlace", "enlaces", "video", "videos", "audio", "música", "letra", "letras", "compresión",
+})
+
+
+def _is_metadata_version_line(clean: str) -> bool:
+    txt = clean.lstrip("•-* ").strip()
+    if not txt:
+        return False
+    low = txt.lower()
+    if _VERSION_META_LINE_RE.match(txt):
+        return True
+    if "versión" in low and "archivo(s)" in low:
+        return True
+    if low.startswith("version ") and "archivo" in low:
+        return True
+    return False
+
+
+def _strip_filename_parens(text: str) -> str:
+    cleaned = _PY_PARENS_RE.sub("", text).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ·-,;")
+    return cleaned
+
+
+def _is_raw_english_commit(text: str) -> bool:
+    clean = _strip_filename_parens(text).strip()
+    if not clean:
+        return True
+    if _SPANISH_HINT_CHARS_RE.search(clean):
+        return False
+    words = re.findall(r"[a-zA-Z]{2,}", clean.lower())
+    if len(words) < 3:
+        return False
+    en_hits = sum(1 for w in words if w in _ENGLISH_COMMIT_WORDS)
+    es_hits = sum(1 for w in words if w in _SPANISH_COMMON_WORDS)
+    return en_hits >= 2 and es_hits == 0 and (en_hits / len(words)) >= 0.35
 
 
 def _strip_bullet_tag(line: str, pattern: re.Pattern[str]) -> str:
@@ -530,17 +586,100 @@ def _strip_bullet_tag(line: str, pattern: re.Pattern[str]) -> str:
     return txt
 
 
+def load_bundled_release_notes(app_dir: Path | None = None) -> dict[str, Any] | None:
+    """Carga las notas de versión en español empaquetadas en release_notes.json."""
+    candidates: list[Path] = []
+    if app_dir is not None:
+        candidates.append(Path(app_dir) / "release_notes.json")
+    else:
+        candidates.append(Path(__file__).resolve().parent.parent / "release_notes.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("No se pudo leer %s: %s", path, exc)
+            continue
+        if not isinstance(raw, dict):
+            continue
+        latest = raw.get("latest") if isinstance(raw.get("latest"), dict) else raw
+        if not isinstance(latest, dict):
+            continue
+        release_id = str(latest.get("release_id") or latest.get("version") or "").strip()
+        if not release_id:
+            continue
+        return {
+            "release_id": release_id,
+            "date": str(latest.get("date") or "").strip(),
+            "title": str(latest.get("title") or "").strip(),
+            "novedades": [str(x).strip() for x in (latest.get("novedades") or []) if str(x).strip()],
+            "mejoras": [str(x).strip() for x in (latest.get("mejoras") or []) if str(x).strip()],
+            "correcciones": [str(x).strip() for x in (latest.get("correcciones") or []) if str(x).strip()],
+            "eliminaciones": [str(x).strip() for x in (latest.get("eliminaciones") or []) if str(x).strip()],
+        }
+    return None
+
+
+def format_bundled_release_announcement(note: dict[str, Any]) -> str:
+    """Formatea un anuncio de actualización claro en español a partir de release_notes.json."""
+    release_id = str(note.get("release_id") or "latest").strip()[:32]
+    novelties = [str(x).strip() for x in (note.get("novedades") or []) if str(x).strip()]
+    improvements = [str(x).strip() for x in (note.get("mejoras") or []) if str(x).strip()]
+    fixes = [str(x).strip() for x in (note.get("correcciones") or []) if str(x).strip()]
+    removals = [str(x).strip() for x in (note.get("eliminaciones") or []) if str(x).strip()]
+
+    if not novelties and not improvements and not fixes and not removals:
+        improvements.append("Mantenimiento general y mejoras de estabilidad del bot.")
+
+    blocks = ["🚀 Actualización del bot", "━━━━━━━━━━━━━━━━━━━━"]
+    if novelties:
+        blocks.append("✨ Novedades")
+        for item in novelties[:6]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+    if improvements:
+        blocks.append("⚡ Mejoras")
+        for item in improvements[:6]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+    if fixes:
+        blocks.append("🛠 Correcciones")
+        for item in fixes[:6]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+    if removals:
+        blocks.append("🗑 Eliminaciones")
+        for item in removals[:4]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+
+    while blocks and blocks[-1] == "":
+        blocks.pop()
+
+    blocks.append("━━━━━━━━━━━━━━━━━━━━")
+    blocks.append(f'📦 Versión: "{release_id}"')
+    blocks.append("")
+    blocks.append("🟢 Bot actualizado y operativo.")
+    return "\n".join(blocks)[:3950]
+
+
 def format_update_channel_announcement(summary_text: str) -> str:
     """Genera un changelog profesional, claro y orientado al usuario siguiendo la plantilla requerida."""
-    raw_lines = [ln.strip() for ln in (summary_text or "").splitlines() if ln.strip()]
+    raw_full = (summary_text or "").strip()
+    if raw_full.startswith("🚀 Actualización del bot"):
+        return raw_full[:3950]
+
+    raw_lines = [ln.strip() for ln in raw_full.splitlines() if ln.strip()]
     if not raw_lines:
-        raw_lines = ["• 🔧 **Corregido:** Sincronización de mantenimiento desde GitHub"]
+        raw_lines = ["• 🔧 **Corregido:** Ajustes generales y mejoras de estabilidad del bot"]
 
     novelties: list[str] = []
     improvements: list[str] = []
     fixes: list[str] = []
     removals: list[str] = []
-    
+
     detected_sha = ""
     detected_files_count = 0
 
@@ -559,29 +698,38 @@ def format_update_channel_announcement(summary_text: str) -> str:
             if m_fc and detected_files_count == 0:
                 detected_files_count = int(m_fc.group(1))
 
+        # No mostrar nunca la línea técnica de versión/archivos dentro de "Mejoras".
+        if _is_metadata_version_line(clean):
+            continue
+
         if clean.startswith("✨") or "añadido:" in low or "nuevo:" in low or "soporte" in low:
             text = _strip_bullet_tag(clean, re.compile(r"^(?:✨\s*)?(?:\*\*)?(?:Añadido|Nuevo):?(?:\*\*)?\s*", re.IGNORECASE))
-            if text and text not in novelties:
+            text = _strip_filename_parens(text)
+            if text and not _is_raw_english_commit(text) and text not in novelties:
                 novelties.append(text)
         elif clean.startswith("🗑️") or "quitado:" in low or "eliminado:" in low or "retirado:" in low:
             text = _strip_bullet_tag(clean, re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE))
-            if text and text not in removals:
+            text = _strip_filename_parens(text)
+            if text and not _is_raw_english_commit(text) and text not in removals:
                 removals.append(text)
         elif clean.startswith("🔧") or "corregido:" in low or "arreglado:" in low or "reparado:" in low or "solucionado:" in low:
             text = _strip_bullet_tag(clean, re.compile(r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido|Arreglado|Reparado|Solucionado):?(?:\*\*)?\s*", re.IGNORECASE))
-            if text and text not in fixes:
+            text = _strip_filename_parens(text)
+            if text and not _is_raw_english_commit(text) and text not in fixes:
                 fixes.append(text)
         elif clean.startswith(("♻️", "⚡", "📌", "📝", "💬")) or "mejorado:" in low or "optimizado:" in low or "actualizado:" in low:
             text = _strip_bullet_tag(clean, re.compile(r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Actualizado|Nota):?(?:\*\*)?\s*", re.IGNORECASE))
-            if text and text not in improvements:
+            text = _strip_filename_parens(text)
+            if text and not _is_raw_english_commit(text) and text not in improvements:
                 improvements.append(text)
         else:
-            if clean and not clean.startswith("📌") and len(clean) > 5:
-                if clean not in improvements:
-                    improvements.append(clean)
+            text = _strip_filename_parens(clean)
+            if text and not clean.startswith("📌") and len(text) > 5 and not _is_raw_english_commit(text):
+                if text not in improvements:
+                    improvements.append(text)
 
     if not novelties and not improvements and not fixes and not removals:
-        improvements.append("Sincronización de mejoras y optimizaciones generales del sistema.")
+        improvements.append("Mejoras de estabilidad, rendimiento y funcionamiento general del bot.")
 
     blocks = ["🚀 Actualización del bot", "━━━━━━━━━━━━━━━━━━━━"]
 

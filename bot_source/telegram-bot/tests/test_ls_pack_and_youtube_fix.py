@@ -273,5 +273,279 @@ class TestYouTubeFix(unittest.IsolatedAsyncioTestCase):
             sniff_mock.assert_not_awaited()
 
 
+class TestArchiveRarAndSplitting(unittest.IsolatedAsyncioTestCase):
+    def test_detect_7zz_excludes_unrar_and_rar_urls(self) -> None:
+        from core import ffmpeg_bootstrap
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_d = Path(td)
+            fake_which = lambda name: "/usr/bin/unrar" if name == "unrar" else None
+            with patch.object(ffmpeg_bootstrap.shutil, "which", side_effect=fake_which):
+                self.assertIsNone(ffmpeg_bootstrap._detect_7zz(bin_d))
+                self.assertEqual(ffmpeg_bootstrap._detect_unrar(bin_d), "/usr/bin/unrar")
+                self.assertIsNone(ffmpeg_bootstrap._detect_rar(bin_d))
+
+            urls = ffmpeg_bootstrap._resolve_rar_urls()
+            self.assertTrue(len(urls) >= 2)
+            self.assertTrue(all(u.startswith("https://www.rarlab.com/rar/rarlinux-x64-") for u in urls))
+
+            with (
+                patch.object(ffmpeg_bootstrap.sys, "platform", "linux"),
+                patch.object(ffmpeg_bootstrap.platform, "machine", return_value="aarch64"),
+                patch.object(ffmpeg_bootstrap, "_detect_rar", return_value=None),
+                patch.object(ffmpeg_bootstrap, "_download_file") as dl_mock,
+            ):
+                self.assertIsNone(ffmpeg_bootstrap.ensure_rar(bin_d))
+                dl_mock.assert_not_called()
+
+    def test_multipart_and_preview_helpers(self) -> None:
+        self.assertFalse(archive_tools.is_secondary_multipart_member(Path("juego.rar")))
+        self.assertFalse(archive_tools.is_secondary_multipart_member(Path("juego.part1.rar")))
+        self.assertTrue(archive_tools.is_secondary_multipart_member(Path("juego.part2.rar")))
+        self.assertFalse(archive_tools.is_secondary_multipart_member(Path("juego.7z.001")))
+        self.assertTrue(archive_tools.is_secondary_multipart_member(Path("juego.7z.002")))
+        self.assertTrue(archive_tools.is_secondary_multipart_member(Path("juego.r00")))
+        self.assertTrue(archive_tools.is_secondary_multipart_member(Path("juego.z01")))
+
+        self.assertEqual(archive_tools.format_archive_split_label(0), "Sin dividir")
+        self.assertEqual(archive_tools.format_archive_split_label(1024), "1 GB")
+        self.assertEqual(archive_tools.format_archive_split_label(1900), "1.9 GB")
+        self.assertEqual(archive_tools.format_archive_split_label(250), "250 MB")
+
+        self.assertEqual(archive_tools.format_archive_preview_name("pack", "rar", 0), "pack.rar")
+        self.assertEqual(archive_tools.format_archive_preview_name("pack", "rar", 500), "pack.part1.rar")
+        self.assertEqual(archive_tools.format_archive_preview_name("pack", "7z", 1900), "pack.7z.001")
+        self.assertEqual(archive_tools.format_archive_preview_name("pack", "zip", 100), "pack.zip.001")
+
+    async def test_create_workspace_archive_parts_rar_split_and_password_masking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            bin_d = Path(td) / "bin"
+            ws.mkdir()
+            bin_d.mkdir()
+            (ws / "datos.bin").write_bytes(b"A" * 2048)
+
+            # Sin binario rar debe dar mensaje claro sugiriendo 7z/ZIP
+            with patch.object(archive_tools, "ensure_rar", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    await archive_tools.create_workspace_archive_parts(
+                        ws, ["datos.bin"], "", "mi_rar", bin_d, fmt="rar", min_free_reserve_bytes=0
+                    )
+                self.assertIn("RARLab", str(ctx.exception))
+                self.assertIn("7z", str(ctx.exception))
+
+            # Simular rar generando 3 volúmenes (orden natural part1, part2, part10)
+            captured_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                def __init__(self, rc: int = 0, err: bytes = b"") -> None:
+                    self.returncode = rc
+                    self._err = err
+
+                async def communicate(self):
+                    return b"", self._err
+
+            async def _fake_rar_ok(*cmd, **_kw):
+                argv = [str(c) for c in cmd]
+                captured_cmds.append(argv)
+                out_arg = Path(argv[argv.index("-v500m") + 1])
+                out_arg.with_name("mi_rar.part10.rar").write_bytes(b"p10")
+                out_arg.with_name("mi_rar.part2.rar").write_bytes(b"p2")
+                out_arg.with_name("mi_rar.part1.rar").write_bytes(b"p1")
+                return _FakeProc(0)
+
+            # Pre-crear mi_rar.part1.rar para comprobar evasión de colisiones
+            (ws / "mi_rar.part1.rar").write_bytes(b"existing")
+            with (
+                patch.object(archive_tools, "ensure_rar", return_value=str(bin_d / "rar")),
+                patch.object(archive_tools.asyncio, "create_subprocess_exec", side_effect=_fake_rar_ok),
+            ):
+                parts = await archive_tools.create_workspace_archive_parts(
+                    ws,
+                    ["datos.bin"],
+                    "",
+                    "mi_rar",
+                    bin_d,
+                    fmt="rar",
+                    level="max",
+                    password="miClaveSecreta",
+                    split_mb=500,
+                    min_free_reserve_bytes=0,
+                )
+            self.assertEqual([p.name for p in parts], ["mi_rar_1.part1.rar", "mi_rar_1.part2.rar", "mi_rar_1.part10.rar"])
+            self.assertIn("-m5", captured_cmds[0])
+            self.assertIn("-hpmiClaveSecreta", captured_cmds[0])
+            self.assertIn("-v500m", captured_cmds[0])
+            # Ninguna carpeta temporal .pack_* debe quedar en ws
+            self.assertFalse(any(p.name.startswith(".pack_") for p in ws.iterdir()))
+
+            # Error debe enmascarar contraseña y limpiar temporales
+            async def _fake_rar_fail(*_cmd, **_kw):
+                return _FakeProc(1, b"Error with password miClaveSecreta invalid")
+
+            with (
+                patch.object(archive_tools, "ensure_rar", return_value=str(bin_d / "rar")),
+                patch.object(archive_tools.asyncio, "create_subprocess_exec", side_effect=_fake_rar_fail),
+            ):
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    await archive_tools.create_workspace_archive_parts(
+                        ws,
+                        ["datos.bin"],
+                        "",
+                        "fail_rar",
+                        bin_d,
+                        fmt="rar",
+                        password="miClaveSecreta",
+                        min_free_reserve_bytes=0,
+                    )
+            self.assertNotIn("miClaveSecreta", str(err_ctx.exception))
+            self.assertIn("***", str(err_ctx.exception))
+            self.assertFalse(any(p.name.startswith(".pack_") for p in ws.iterdir()))
+
+    async def test_create_workspace_archive_parts_zip_and_7z_split_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            bin_d = Path(td) / "bin"
+            ws.mkdir()
+            bin_d.mkdir()
+            (ws / "file.dat").write_bytes(b"Z" * 1024)
+
+            # ZIP dividido sin 7zz debe fallar con mensaje claro
+            with patch.object(archive_tools, "ensure_7zz", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    await archive_tools.create_workspace_archive_parts(
+                        ws, ["file.dat"], "", "splitzip", bin_d, fmt="zip", split_mb=100, min_free_reserve_bytes=0
+                    )
+                self.assertIn("7zz", str(ctx.exception))
+
+            seen_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                returncode = 0
+
+                async def communicate(self):
+                    return b"", b""
+
+            async def _fake_7zz(*cmd, **_kw):
+                argv = [str(c) for c in cmd]
+                seen_cmds.append(argv)
+                out_arg = Path(argv[-2])
+                out_arg.with_name(out_arg.name + ".001").write_bytes(b"111")
+                out_arg.with_name(out_arg.name + ".002").write_bytes(b"222")
+                return _FakeProc()
+
+            with (
+                patch.object(archive_tools, "ensure_7zz", return_value=str(bin_d / "7zz")),
+                patch.object(archive_tools.asyncio, "create_subprocess_exec", side_effect=_fake_7zz),
+            ):
+                p7z = await archive_tools.create_workspace_archive_parts(
+                    ws,
+                    ["file.dat"],
+                    "",
+                    "pack7",
+                    bin_d,
+                    fmt="7z",
+                    level="normal",
+                    password="pw7",
+                    split_mb=100,
+                    min_free_reserve_bytes=0,
+                )
+                pzip = await archive_tools.create_workspace_archive_parts(
+                    ws,
+                    ["file.dat"],
+                    "",
+                    "packz",
+                    bin_d,
+                    fmt="zip",
+                    level="store",
+                    split_mb=100,
+                    min_free_reserve_bytes=0,
+                )
+
+            self.assertEqual([p.name for p in p7z], ["pack7.7z.001", "pack7.7z.002"])
+            self.assertIn("-t7z", seen_cmds[0])
+            self.assertIn("-mhe=on", seen_cmds[0])
+            self.assertIn("-v100m", seen_cmds[0])
+            self.assertEqual([p.name for p in pzip], ["packz.zip.001", "packz.zip.002"])
+            self.assertIn("-tzip", seen_cmds[1])
+            self.assertIn("-v100m", seen_cmds[1])
+
+    async def test_extract_archive_rar_falls_back_from_7zz_to_unrar(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_d = root / "bin"
+            bin_d.mkdir()
+            rar_p = root / "demo.rar"
+            rar_p.write_bytes(b"Rar!\x1a\x07\x01\x00dummy")
+            dest = root / "out"
+            called_tools: list[str] = []
+
+            class _Proc:
+                def __init__(self, rc: int, err: bytes = b"") -> None:
+                    self.returncode = rc
+                    self._err = err
+
+                async def communicate(self):
+                    return b"", self._err
+
+            async def _fake_exec(*cmd, **_kw):
+                tool = Path(str(cmd[0])).name
+                called_tools.append(tool)
+                if tool == "7zz":
+                    return _Proc(2, b"Unsupported Method")
+                (dest / "hello.txt").write_text("ok", encoding="utf-8")
+                return _Proc(0)
+
+            with (
+                patch.object(archive_tools, "_detect_unrar", return_value=None),
+                patch.object(archive_tools, "ensure_7zz", return_value=str(bin_d / "7zz")),
+                patch.object(archive_tools, "ensure_unrar", return_value=str(bin_d / "unrar")),
+                patch.object(archive_tools.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            ):
+                extracted = await archive_tools.extract_archive(rar_p, dest, bin_d)
+
+            self.assertEqual(called_tools, ["7zz", "unrar"])
+            self.assertEqual([p.name for p in extracted], ["hello.txt"])
+
+    def test_rar_split_and_chat_archive_keyboards(self) -> None:
+        kb_cfg = ui_helpers.build_ls_pack_config_keyboard("rar", "max", has_password=True, split_mb=1900)
+        cb_cfg = [b.callback_data for row in kb_cfg.inline_keyboard for b in row]
+        lbl_cfg = [b.text for row in kb_cfg.inline_keyboard for b in row]
+        self.assertIn("ls:pkfmt:rar", cb_cfg)
+        self.assertIn("ls:pksplit:1900", cb_cfg)
+        self.assertIn("ls:pksplit:custom", cb_cfg)
+        self.assertIn("✅ RAR", lbl_cfg)
+        self.assertIn("✅ 1.9 GB", lbl_cfg)
+
+        kb_custom = ui_helpers.build_ls_pack_config_keyboard(
+            "zip", "store", has_password=False, split_mb=250, back_to_ls=True
+        )
+        lbl_custom = [b.text for row in kb_custom.inline_keyboard for b in row]
+        cb_custom = [b.callback_data for row in kb_custom.inline_keyboard for b in row]
+        self.assertIn("✅ 250 MB", lbl_custom)
+        self.assertIn("ls:open:", cb_custom)
+
+        kb_done = ui_helpers.build_ls_pack_done_keyboard("tok1", 2, 4096, part_count=3)
+        lbl_done = [b.text for row in kb_done.inline_keyboard for b in row]
+        self.assertTrue(any("3 partes" in t for t in lbl_done))
+        self.assertTrue(any("Links (3)" in t for t in lbl_done))
+
+        kb_saved = ui_helpers.build_workspace_saved_keyboard("tok1", include_pack_btn=True)
+        cb_saved = [b.callback_data for row in kb_saved.inline_keyboard for b in row]
+        self.assertIn("ls:tokpack:tok1", cb_saved)
+
+        kb_arc = ui_helpers.build_chat_archive_keyboard("tok1", is_secondary_part=False)
+        cb_arc = [b.callback_data for row in kb_arc.inline_keyboard for b in row]
+        self.assertIn("chatarc:ext:tok1", cb_arc)
+        self.assertIn("chatarc:extsend:tok1", cb_arc)
+        self.assertIn("chatarc:extpwd:tok1", cb_arc)
+        self.assertIn("ls:tokpack:tok1", cb_arc)
+
+        kb_sec = ui_helpers.build_chat_archive_keyboard("tok1", is_secondary_part=True)
+        cb_sec = [b.callback_data for row in kb_sec.inline_keyboard for b in row]
+        self.assertNotIn("chatarc:ext:tok1", cb_sec)
+        self.assertIn("ls:tokpack:tok1", cb_sec)
+
+
 if __name__ == "__main__":
     unittest.main()

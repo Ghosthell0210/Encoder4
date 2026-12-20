@@ -299,11 +299,99 @@ def _detect_7zz(bin_dir: Path) -> str | None:
     for candidate in (bin_dir / "7zz", bin_dir / "7z"):
         if candidate.is_file():
             return str(candidate)
-    for name in ("7zz", "7z", "7za", "unrar"):
+    for name in ("7zz", "7z", "7za"):
         found = shutil.which(name)
         if found:
             return found
     return None
+
+
+def _detect_rar(bin_dir: Path) -> str | None:
+    """Detecta el binario oficial rar de RARLab (capaz de crear y extraer archivos .rar)."""
+    _prepend_bin_to_path(bin_dir)
+    candidate = bin_dir / "rar"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("rar")
+
+
+def _detect_unrar(bin_dir: Path) -> str | None:
+    """Detecta unrar o rar de RARLab para extracción de archivos .rar/.rar5."""
+    _prepend_bin_to_path(bin_dir)
+    for candidate in (bin_dir / "unrar", bin_dir / "rar"):
+        if candidate.is_file():
+            return str(candidate)
+    for name in ("unrar", "rar"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _resolve_rar_urls() -> list[str]:
+    """Devuelve URLs oficiales de RARLab Linux x64 (rar + unrar) con versiones de respaldo."""
+    versions = ("730", "720", "713", "712", "701", "624")
+    return [f"https://www.rarlab.com/rar/rarlinux-x64-{ver}.tar.gz" for ver in versions]
+
+
+def ensure_rar(bin_dir: Path) -> str | None:
+    """Garantiza el binario oficial rar (y unrar) de RARLab en ./bin/ para crear archivos .rar en Linux x64."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    found = _detect_rar(bin_dir)
+    if found:
+        return found
+    if sys.platform != "linux":
+        return None
+
+    arch = platform.machine().lower()
+    if arch not in {"x86_64", "amd64"}:
+        logger.warning(
+            "RARLab no ofrece binario oficial rar CLI para arquitectura %s (solo Linux x86_64).",
+            arch,
+        )
+        return None
+
+    disk_tmp = Path(build_disk_safe_env(bin_dir)["TMPDIR"]) / "rar_dl"
+    disk_tmp.mkdir(parents=True, exist_ok=True)
+    archive_path = disk_tmp / "rarlinux.tar.gz"
+    try:
+        for url in _resolve_rar_urls():
+            try:
+                _download_file(url, archive_path, timeout=120)
+                extracted_any = False
+                with tarfile.open(archive_path, mode="r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        bname = Path(member.name).name
+                        if bname not in {"rar", "unrar"}:
+                            continue
+                        src = tf.extractfile(member)
+                        if src is None:
+                            continue
+                        target = bin_dir / bname
+                        with src, target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        _make_executable(target)
+                        extracted_any = True
+                if extracted_any and (bin_dir / "rar").is_file():
+                    logger.info("RARLab rar/unrar instalados correctamente en %s (desde %s)", bin_dir, url)
+                    return str(bin_dir / "rar")
+            except Exception as exc:
+                logger.warning("Fallo descargando rar de RARLab desde %s: %s", url, exc)
+    finally:
+        shutil.rmtree(disk_tmp, ignore_errors=True)
+    return _detect_rar(bin_dir)
+
+
+def ensure_unrar(bin_dir: Path) -> str | None:
+    """Garantiza unrar o rar en ./bin/ para extraer archivos .rar/.rar5."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    found = _detect_unrar(bin_dir)
+    if found:
+        return found
+    ensure_rar(bin_dir)
+    return _detect_unrar(bin_dir)
 
 
 def _resolve_7zz_urls(arch_suffix: str) -> list[str]:
@@ -338,7 +426,7 @@ def _resolve_7zz_urls(arch_suffix: str) -> list[str]:
 
 
 def ensure_7zz(bin_dir: Path) -> str | None:
-    """Garantiza 7zz estático en ./bin/ para descomprimir .rar, .7z, .zip y .tar sin root."""
+    """Garantiza 7zz estático en ./bin/ para comprimir y descomprimir .7z, .zip, .rar y .tar sin root."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     found = _detect_7zz(bin_dir)
     if found:

@@ -426,8 +426,10 @@ def register_admin_handlers(
             return
 
         await db.set_setting("pending_post_update_audit", "1")
-        if summary:
-            await db.set_setting("pending_update_channel_notice", summary)
+        if custom_note:
+            await db.set_setting("pending_update_channel_notice", custom_note)
+        else:
+            await db.set_setting("pending_update_channel_notice", "")
         await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
         if on_restart_requested is not None:
             if hasattr(db, "checkpoint"):

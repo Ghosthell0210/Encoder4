@@ -450,6 +450,16 @@ class SelfHealingSupervisor:
         """Envía avisos tras caída previa del proceso o tras /update, y audita al inicio."""
         await asyncio.sleep(2.0)
 
+        db_rec = str(getattr(self.db, "last_recovery_note", "") or "").strip()
+        if db_rec:
+            self.db.last_recovery_note = ""
+            await self._notify_owner(
+                "🛠️ **Auto-Reparación · Base de Datos Recuperada**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Acción:** `{safe_code(db_rec, 260)}`\n"
+                "└ **Estado:** `Bot operativo automáticamente`"
+            )
+
         crash_info = read_and_clear_crash_marker(self.config.data_dir)
         if crash_info:
             restarts = int(crash_info.get("process_restarts", 1) or 1)

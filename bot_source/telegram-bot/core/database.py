@@ -6,7 +6,14 @@ favorito, marca de agua por usuario, ajustes del panel /admin y estadísticas.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +21,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiosqlite
+
+logger = logging.getLogger("hydrocompress.database")
 
 
 _TRACKING_QUERY_PARAMS = {
@@ -223,13 +232,518 @@ class AgentDiagnosticRecord:
     created_at: int
 
 
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    added_by INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL,
+    custom_thumb_file_id TEXT,
+    send_as_document INTEGER NOT NULL DEFAULT 0,
+    auto_mode INTEGER NOT NULL DEFAULT 0,
+    default_options_json TEXT,
+    watermark_text TEXT NOT NULL DEFAULT '',
+    watermark_pos TEXT NOT NULL DEFAULT 'br',
+    output_channel_id INTEGER,
+    output_channel_title TEXT NOT NULL DEFAULT '',
+    futbol_rtmp_url TEXT NOT NULL DEFAULT '',
+    futbol_rtmp_key TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    total_jobs INTEGER NOT NULL DEFAULT 0,
+    total_link_deliveries INTEGER NOT NULL DEFAULT 0,
+    total_input_bytes INTEGER NOT NULL DEFAULT 0,
+    total_output_bytes INTEGER NOT NULL DEFAULT 0,
+    total_saved_bytes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS job_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    codec TEXT NOT NULL,
+    resolution TEXT NOT NULL,
+    input_bytes INTEGER NOT NULL,
+    output_bytes INTEGER NOT NULL,
+    duration_sec REAL NOT NULL,
+    elapsed_sec REAL NOT NULL,
+    peak_ram_bytes INTEGER NOT NULL,
+    avg_ram_bytes INTEGER NOT NULL,
+    peak_cpu_pct REAL NOT NULL,
+    avg_cpu_pct REAL NOT NULL,
+    peak_disk_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_metrics_created
+    ON job_metrics(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS watched_channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    channel_url TEXT NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    post_action TEXT NOT NULL DEFAULT 'raw',
+    max_height INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_live_id TEXT NOT NULL DEFAULT '',
+    last_checked_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    watch_kind TEXT NOT NULL DEFAULT 'live',
+    last_episode_num INTEGER NOT NULL DEFAULT 0,
+    audio_lang TEXT NOT NULL DEFAULT ''
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_watched_channels_user_url
+    ON watched_channels(user_id, channel_url);
+
+CREATE TABLE IF NOT EXISTS processed_history (
+    item_key TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    action_kind TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    dest_kind TEXT NOT NULL DEFAULT '',
+    source_site TEXT NOT NULL DEFAULT '',
+    delivery_url TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_processed_history_created
+    ON processed_history(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS queue_jobs (
+    job_id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_queue_jobs_status
+    ON queue_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS agent_incidents (
+    incident_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'error',
+    source TEXT NOT NULL DEFAULT 'bot',
+    module TEXT NOT NULL DEFAULT '',
+    exception_type TEXT NOT NULL DEFAULT '',
+    exit_code INTEGER,
+    summary TEXT NOT NULL DEFAULT '',
+    traceback_text TEXT NOT NULL DEFAULT '',
+    context_json TEXT NOT NULL DEFAULT '{}',
+    sent_status TEXT NOT NULL DEFAULT 'local_only',
+    repeat_count INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_incidents_created
+    ON agent_incidents(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_diagnostics (
+    diagnostic_id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT 'external-agent',
+    severity TEXT NOT NULL DEFAULT 'medium',
+    affected_module TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    root_cause TEXT NOT NULL DEFAULT '',
+    recommended_fix TEXT NOT NULL DEFAULT '',
+    verification_steps TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_diagnostics_created
+    ON agent_diagnostics(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS futbol_favorites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    keyword TEXT NOT NULL,
+    keyword_norm TEXT NOT NULL,
+    lead_minutes INTEGER NOT NULL DEFAULT 10,
+    action TEXT NOT NULL DEFAULT 'alert',
+    target_height INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_event_key TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_fav_user_kw
+    ON futbol_favorites(user_id, keyword_norm);
+
+CREATE TABLE IF NOT EXISTS futbol_schedules (
+    schedule_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    event_key TEXT NOT NULL,
+    match_title TEXT NOT NULL,
+    sport TEXT NOT NULL DEFAULT '',
+    time_str TEXT NOT NULL DEFAULT '',
+    start_ts INTEGER NOT NULL,
+    lead_minutes INTEGER NOT NULL DEFAULT 10,
+    action TEXT NOT NULL DEFAULT 'alert',
+    target_height INTEGER,
+    channel_hint TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_sched_user_ev
+    ON futbol_schedules(user_id, event_key);
+
+CREATE INDEX IF NOT EXISTS idx_futbol_sched_due
+    ON futbol_schedules(status, start_ts);
+"""
+
+_SALVAGE_TABLES = (
+    "settings",
+    "users",
+    "stats",
+    "watched_channels",
+    "processed_history",
+    "queue_jobs",
+    "futbol_favorites",
+    "futbol_schedules",
+    "job_metrics",
+    "agent_incidents",
+    "agent_diagnostics",
+)
+
+
+def _is_sqlite_corruption_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.DatabaseError):
+        return True
+    low = str(exc).lower()
+    return any(
+        tok in low
+        for tok in (
+            "malformed",
+            "not a database",
+            "corrupt",
+            "disk image",
+            "file is encrypted",
+            "quick_check failed",
+        )
+    )
+
+
+def _sqlite_sidecars(db_path: Path) -> tuple[Path, Path, Path]:
+    return (
+        db_path.with_name(f"{db_path.name}-wal"),
+        db_path.with_name(f"{db_path.name}-shm"),
+        db_path.with_name(f"{db_path.name}-journal"),
+    )
+
+
+def _remove_sqlite_sidecars(db_path: Path) -> None:
+    for sc in _sqlite_sidecars(db_path):
+        with contextlib.suppress(OSError):
+            sc.unlink(missing_ok=True)
+
+
+def _prune_corrupt_archives(db_path: Path, keep: int = 2) -> None:
+    try:
+        candidates = sorted(
+            db_path.parent.glob(f"{db_path.name}.corrupt.*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in candidates[keep:]:
+            with contextlib.suppress(OSError):
+                old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _check_sqlite_integrity(path: Path, *, quick: bool = False) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=3.0)
+        pragma = "PRAGMA quick_check(1);" if quick else "PRAGMA integrity_check;"
+        rows = conn.execute(pragma).fetchall()
+        return len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok"
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _snapshot_sqlite_backup(db_path: Path) -> bool:
+    if str(db_path) == ":memory:" or not db_path.is_file():
+        return False
+    bak_path = db_path.with_name(f"{db_path.name}.bak")
+    tmp_bak = db_path.with_name(f"{db_path.name}.bak.tmp")
+    src: sqlite3.Connection | None = None
+    dst: sqlite3.Connection | None = None
+    try:
+        src = sqlite3.connect(str(db_path), timeout=5.0)
+        chk = src.execute("PRAGMA quick_check(1);").fetchone()
+        if not chk or str(chk[0]).strip().lower() != "ok":
+            return False
+        with contextlib.suppress(OSError):
+            tmp_bak.unlink(missing_ok=True)
+        dst = sqlite3.connect(str(tmp_bak), timeout=5.0)
+        src.backup(dst)
+        dst.commit()
+        dst.close()
+        dst = None
+        src.close()
+        src = None
+        os.replace(tmp_bak, bak_path)
+        return True
+    except Exception as exc:
+        logger.debug("No se pudo generar snapshot %s: %s", bak_path.name, exc)
+        with contextlib.suppress(OSError):
+            tmp_bak.unlink(missing_ok=True)
+        return False
+    finally:
+        for conn in (dst, src):
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+
+def _salvage_table_from_conn(
+    src_conn: sqlite3.Connection,
+    dst_conn: sqlite3.Connection,
+    table_name: str,
+) -> int:
+    try:
+        dst_cols = [str(r[1]) for r in dst_conn.execute(f"PRAGMA table_info({table_name});").fetchall()]
+        src_cols = [str(r[1]) for r in src_conn.execute(f"PRAGMA table_info({table_name});").fetchall()]
+    except sqlite3.Error:
+        return 0
+    common = [c for c in src_cols if c in dst_cols]
+    if not common:
+        return 0
+
+    col_sql = ", ".join(common)
+    ph_sql = ", ".join("?" for _ in common)
+    insert_sql = f"INSERT OR REPLACE INTO {table_name} ({col_sql}) VALUES ({ph_sql});"
+    saved = 0
+    try:
+        rows = src_conn.execute(f"SELECT {col_sql} FROM {table_name};").fetchall()
+        for row in rows:
+            try:
+                dst_conn.execute(insert_sql, tuple(row))
+                saved += 1
+            except sqlite3.Error:
+                pass
+        return saved
+    except sqlite3.Error:
+        # Intento fila por fila usando rowid para saltar páginas dañadas
+        last_rid = 0
+        for _ in range(50_000):
+            try:
+                row = src_conn.execute(
+                    f"SELECT rowid, {col_sql} FROM {table_name} WHERE rowid > ? ORDER BY rowid ASC LIMIT 1;",
+                    (last_rid,),
+                ).fetchone()
+            except sqlite3.Error:
+                break
+            if not row:
+                break
+            last_rid = int(row[0])
+            try:
+                dst_conn.execute(insert_sql, tuple(row[1:]))
+                saved += 1
+            except sqlite3.Error:
+                pass
+        return saved
+
+
+def _try_sqlite_cli_recover(corrupt_path: Path, scratch_db: Path) -> bool:
+    cli = shutil.which("sqlite3")
+    if not cli or not corrupt_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [cli, str(corrupt_path), ".recover"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        sql_dump = (proc.stdout or "").strip()
+        if not sql_dump:
+            return False
+        with contextlib.suppress(OSError):
+            scratch_db.unlink(missing_ok=True)
+        conn = sqlite3.connect(str(scratch_db), timeout=5.0)
+        try:
+            conn.executescript(sql_dump)
+            conn.commit()
+        finally:
+            conn.close()
+        return _check_sqlite_integrity(scratch_db, quick=True)
+    except Exception:
+        return False
+
+
+def _recover_malformed_sqlite(db_path: Path) -> str:
+    """Repara automáticamente una BD SQLite dañada preservando la mayor cantidad de datos posible."""
+    ts = int(time.time())
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_copy = db_path.with_name(f"{db_path.name}.corrupt.{ts}")
+    bak_path = db_path.with_name(f"{db_path.name}.bak")
+    repaired_tmp = db_path.with_name(f"{db_path.name}.repaired.{ts}")
+    cli_scratch = db_path.with_name(f"{db_path.name}.cli.{ts}")
+
+    if db_path.is_file():
+        with contextlib.suppress(OSError):
+            shutil.copy2(db_path, corrupt_copy)
+
+    # Paso 1: probar descartando -wal/-shm/-journal si fueron la causa de la corrupción
+    for sc in _sqlite_sidecars(db_path):
+        if sc.is_file():
+            with contextlib.suppress(OSError):
+                shutil.move(str(sc), str(db_path.with_name(f"{sc.name}.corrupt.{ts}")))
+
+    if _check_sqlite_integrity(db_path, quick=False):
+        _prune_corrupt_archives(db_path)
+        _snapshot_sqlite_backup(db_path)
+        return "WAL/SHM corrupto descartado; base principal íntegra."
+
+    # Paso 2: reconstruir base limpia desde snapshot .bak + rescate fila a fila del archivo dañado
+    seeded_from_bak = False
+    if _check_sqlite_integrity(bak_path, quick=True):
+        with contextlib.suppress(OSError):
+            shutil.copy2(bak_path, repaired_tmp)
+            seeded_from_bak = True
+
+    dst_conn: sqlite3.Connection | None = None
+    src_conn: sqlite3.Connection | None = None
+    cli_conn: sqlite3.Connection | None = None
+    rescued_rows = 0
+    cli_rows = 0
+    try:
+        dst_conn = sqlite3.connect(str(repaired_tmp), timeout=5.0)
+        dst_conn.executescript(_SCHEMA_SQL)
+        dst_conn.commit()
+
+        # Si existe la herramienta sqlite3 CLI, intentar `.recover` primero sobre copia dañada
+        if corrupt_copy.is_file() and _try_sqlite_cli_recover(corrupt_copy, cli_scratch):
+            with contextlib.suppress(Exception):
+                cli_conn = sqlite3.connect(str(cli_scratch), timeout=5.0)
+                for tbl in _SALVAGE_TABLES:
+                    cli_rows += _salvage_table_from_conn(cli_conn, dst_conn, tbl)
+                dst_conn.commit()
+
+        # Rescate directo desde el archivo corrupto en modo solo lectura / immutable
+        if corrupt_copy.is_file():
+            for open_arg, uri_flag in (
+                (f"file:{corrupt_copy}?mode=ro&immutable=1", True),
+                (str(corrupt_copy), False),
+            ):
+                try:
+                    src_conn = sqlite3.connect(open_arg, uri=uri_flag, timeout=5.0)
+                    for tbl in _SALVAGE_TABLES:
+                        rescued_rows += _salvage_table_from_conn(src_conn, dst_conn, tbl)
+                    dst_conn.commit()
+                    break
+                except sqlite3.Error:
+                    if src_conn is not None:
+                        with contextlib.suppress(Exception):
+                            src_conn.close()
+                        src_conn = None
+
+        dst_conn.execute("PRAGMA journal_mode=DELETE;")
+        dst_conn.commit()
+    except Exception as exc:
+        logger.warning("Reconstrucción parcial SQLite falló: %s", exc)
+    finally:
+        for conn in (src_conn, cli_conn, dst_conn):
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        with contextlib.suppress(OSError):
+            cli_scratch.unlink(missing_ok=True)
+
+    _remove_sqlite_sidecars(db_path)
+    if _check_sqlite_integrity(repaired_tmp, quick=False):
+        os.replace(repaired_tmp, db_path)
+        _prune_corrupt_archives(db_path)
+        _snapshot_sqlite_backup(db_path)
+        total_rescued = max(rescued_rows, cli_rows)
+        if seeded_from_bak and total_rescued > 0:
+            return f"BD reparada combinando respaldo .bak y {total_rescued} filas rescatadas."
+        if seeded_from_bak:
+            return "BD restaurada desde snapshot automático .bak."
+        if total_rescued > 0:
+            return f"BD reconstruida rescatando {total_rescued} filas intactas."
+        return "BD dañada reemplazada por una base limpia (sin filas recuperables)."
+
+    with contextlib.suppress(OSError):
+        repaired_tmp.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        db_path.unlink(missing_ok=True)
+    _prune_corrupt_archives(db_path)
+    return "BD dañada archivada y reinicializada desde cero."
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self.last_recovery_note: str = ""
 
     async def init(
         self,
+        owner_id: int,
+        default_access_mode: str,
+        default_concurrent_jobs: int,
+        default_max_threads: int,
+        default_uploader: str,
+    ) -> None:
+        self.last_recovery_note = ""
+        try:
+            await self._open_and_initialize(
+                owner_id=owner_id,
+                default_access_mode=default_access_mode,
+                default_concurrent_jobs=default_concurrent_jobs,
+                default_max_threads=default_max_threads,
+                default_uploader=default_uploader,
+            )
+        except Exception as exc:
+            if not _is_sqlite_corruption_error(exc):
+                raise
+            logger.error("Corrupción SQLite detectada al iniciar (%s): %s. Auto-reparando...", self.db_path, exc)
+            await self.close()
+            note = await asyncio.to_thread(_recover_malformed_sqlite, Path(self.db_path))
+            self.last_recovery_note = note
+            logger.warning("Recuperación SQLite completada: %s", note)
+            await self._open_and_initialize(
+                owner_id=owner_id,
+                default_access_mode=default_access_mode,
+                default_concurrent_jobs=default_concurrent_jobs,
+                default_max_threads=default_max_threads,
+                default_uploader=default_uploader,
+            )
+
+    async def _open_and_initialize(
+        self,
+        *,
         owner_id: int,
         default_access_mode: str,
         default_concurrent_jobs: int,
@@ -241,186 +755,18 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA wal_autocheckpoint=100;")
         await self._conn.execute("PRAGMA temp_store=MEMORY;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.execute("PRAGMA cache_size=-4000;")
-        await self._conn.execute("PRAGMA mmap_size=67108864;")
+        await self._conn.execute("PRAGMA mmap_size=0;")
 
-        await self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT NOT NULL DEFAULT '',
-                added_by INTEGER NOT NULL DEFAULT 0,
-                added_at INTEGER NOT NULL,
-                custom_thumb_file_id TEXT,
-                send_as_document INTEGER NOT NULL DEFAULT 0,
-                auto_mode INTEGER NOT NULL DEFAULT 0,
-                default_options_json TEXT,
-                watermark_text TEXT NOT NULL DEFAULT '',
-                watermark_pos TEXT NOT NULL DEFAULT 'br',
-                output_channel_id INTEGER,
-                output_channel_title TEXT NOT NULL DEFAULT ''
-            );
+        async with self._conn.execute("PRAGMA quick_check(1);") as cur:
+            row = await cur.fetchone()
+            if row and isinstance(row[0], str) and row[0].strip().lower() != "ok":
+                raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {row[0]}")
 
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS stats (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                total_jobs INTEGER NOT NULL DEFAULT 0,
-                total_link_deliveries INTEGER NOT NULL DEFAULT 0,
-                total_input_bytes INTEGER NOT NULL DEFAULT 0,
-                total_output_bytes INTEGER NOT NULL DEFAULT 0,
-                total_saved_bytes INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS job_metrics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                codec TEXT NOT NULL,
-                resolution TEXT NOT NULL,
-                input_bytes INTEGER NOT NULL,
-                output_bytes INTEGER NOT NULL,
-                duration_sec REAL NOT NULL,
-                elapsed_sec REAL NOT NULL,
-                peak_ram_bytes INTEGER NOT NULL,
-                avg_ram_bytes INTEGER NOT NULL,
-                peak_cpu_pct REAL NOT NULL,
-                avg_cpu_pct REAL NOT NULL,
-                peak_disk_bytes INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_job_metrics_created
-                ON job_metrics(created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS watched_channels (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                channel_url TEXT NOT NULL,
-                channel_name TEXT NOT NULL DEFAULT '',
-                post_action TEXT NOT NULL DEFAULT 'raw',
-                max_height INTEGER,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                last_live_id TEXT NOT NULL DEFAULT '',
-                last_checked_at INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                watch_kind TEXT NOT NULL DEFAULT 'live',
-                last_episode_num INTEGER NOT NULL DEFAULT 0,
-                audio_lang TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_watched_channels_user_url
-                ON watched_channels(user_id, channel_url);
-
-            CREATE TABLE IF NOT EXISTS processed_history (
-                item_key TEXT PRIMARY KEY,
-                title TEXT NOT NULL DEFAULT '',
-                source_url TEXT NOT NULL DEFAULT '',
-                file_size INTEGER NOT NULL DEFAULT 0,
-                action_kind TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_processed_history_created
-                ON processed_history(created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS queue_jobs (
-                job_id TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_queue_jobs_status
-                ON queue_jobs(status, created_at);
-
-            CREATE TABLE IF NOT EXISTS agent_incidents (
-                incident_id TEXT PRIMARY KEY,
-                fingerprint TEXT NOT NULL DEFAULT '',
-                severity TEXT NOT NULL DEFAULT 'error',
-                source TEXT NOT NULL DEFAULT 'bot',
-                module TEXT NOT NULL DEFAULT '',
-                exception_type TEXT NOT NULL DEFAULT '',
-                exit_code INTEGER,
-                summary TEXT NOT NULL DEFAULT '',
-                traceback_text TEXT NOT NULL DEFAULT '',
-                context_json TEXT NOT NULL DEFAULT '{}',
-                sent_status TEXT NOT NULL DEFAULT 'local_only',
-                repeat_count INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_agent_incidents_created
-                ON agent_incidents(created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS agent_diagnostics (
-                diagnostic_id TEXT PRIMARY KEY,
-                incident_id TEXT NOT NULL DEFAULT '',
-                agent_name TEXT NOT NULL DEFAULT 'external-agent',
-                severity TEXT NOT NULL DEFAULT 'medium',
-                affected_module TEXT NOT NULL DEFAULT '',
-                summary TEXT NOT NULL DEFAULT '',
-                root_cause TEXT NOT NULL DEFAULT '',
-                recommended_fix TEXT NOT NULL DEFAULT '',
-                verification_steps TEXT NOT NULL DEFAULT '',
-                confidence REAL NOT NULL DEFAULT 0.0,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_agent_diagnostics_created
-                ON agent_diagnostics(created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS futbol_favorites (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                keyword TEXT NOT NULL,
-                keyword_norm TEXT NOT NULL,
-                lead_minutes INTEGER NOT NULL DEFAULT 10,
-                action TEXT NOT NULL DEFAULT 'alert',
-                target_height INTEGER,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                last_event_key TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_fav_user_kw
-                ON futbol_favorites(user_id, keyword_norm);
-
-            CREATE TABLE IF NOT EXISTS futbol_schedules (
-                schedule_id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                event_key TEXT NOT NULL,
-                match_title TEXT NOT NULL,
-                sport TEXT NOT NULL DEFAULT '',
-                time_str TEXT NOT NULL DEFAULT '',
-                start_ts INTEGER NOT NULL,
-                lead_minutes INTEGER NOT NULL DEFAULT 10,
-                action TEXT NOT NULL DEFAULT 'alert',
-                target_height INTEGER,
-                channel_hint TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending',
-                last_error TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL DEFAULT 'manual',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_futbol_sched_user_ev
-                ON futbol_schedules(user_id, event_key);
-
-            CREATE INDEX IF NOT EXISTS idx_futbol_sched_due
-                ON futbol_schedules(status, start_ts);
-            """
-        )
+        await self._conn.executescript(_SCHEMA_SQL)
 
         await self._migrate_users_table()
         await self._migrate_watched_channels_table()
@@ -463,6 +809,21 @@ class Database:
                 (key, value),
             )
         await self._conn.commit()
+        with contextlib.suppress(Exception):
+            await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        if str(self.db_path) != ":memory:":
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+
+    async def checkpoint(self, backup: bool = True) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                await self._conn.commit()
+            with contextlib.suppress(Exception):
+                await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        if backup and str(self.db_path) != ":memory:":
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
 
     async def _migrate_users_table(self) -> None:
         async with self.conn.execute("PRAGMA table_info(users);") as cursor:
@@ -517,8 +878,16 @@ class Database:
 
     async def close(self) -> None:
         if self._conn is not None:
-            await self._conn.close()
+            with contextlib.suppress(Exception):
+                await self._conn.commit()
+            with contextlib.suppress(Exception):
+                await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            with contextlib.suppress(Exception):
+                await self._conn.close()
             self._conn = None
+        if str(self.db_path) != ":memory:" and Path(self.db_path).is_file():
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
 
     @property
     def conn(self) -> aiosqlite.Connection:

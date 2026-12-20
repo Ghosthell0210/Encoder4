@@ -183,6 +183,9 @@ def register_admin_handlers(
             await safe_edit_text(target_msg, notice)
         else:
             await safe_reply_text(target_msg, notice)
+        if hasattr(db, "checkpoint"):
+            with contextlib.suppress(Exception):
+                await db.checkpoint(backup=True)
         await asyncio.sleep(0.6)
         await on_restart_requested()
 
@@ -427,6 +430,9 @@ def register_admin_handlers(
             await db.set_setting("pending_update_channel_notice", summary)
         await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
         if on_restart_requested is not None:
+            if hasattr(db, "checkpoint"):
+                with contextlib.suppress(Exception):
+                    await db.checkpoint(backup=True)
             await asyncio.sleep(0.8)
             await on_restart_requested()
 

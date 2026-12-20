@@ -794,6 +794,66 @@ class TestHealthBackup(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_sqlite_malformed_auto_recovery_and_wal_snapshot(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = _FakeConfig(root)
+                db = database.Database(cfg.db_path)
+                await db.init(
+                    owner_id=42,
+                    default_access_mode="private",
+                    default_concurrent_jobs=1,
+                    default_max_threads=2,
+                    default_uploader="gofile",
+                )
+                try:
+                    await db.add_user(88, 42, "socio88")
+                    await db.set_setting("custom_marker", "persist_ok")
+                    await db.checkpoint(backup=True)
+                finally:
+                    await db.close()
+
+                bak_path = cfg.db_path.with_name(f"{cfg.db_path.name}.bak")
+                self.assertTrue(bak_path.is_file())
+
+                # Case 1: Malformed -wal sidecar triggers recovery cleanly
+                wal_path = cfg.db_path.with_name(f"{cfg.db_path.name}-wal")
+                wal_path.write_bytes(b"GARBAGE_WAL_HEADER" * 200)
+                db_wal = database.Database(cfg.db_path)
+                await db_wal.init(42, "private", 1, 2, "gofile")
+                try:
+                    self.assertEqual(await db_wal.get_setting("custom_marker", ""), "persist_ok")
+                    self.assertIsNotNone(await db_wal.get_user(88))
+                finally:
+                    await db_wal.close()
+
+                # Case 2: Main bot.db file overwritten with corrupt bytes (database disk image is malformed)
+                cfg.db_path.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4096)
+                db_rec = database.Database(cfg.db_path)
+                await db_rec.init(42, "private", 1, 2, "gofile")
+                try:
+                    self.assertTrue(bool(db_rec.last_recovery_note))
+                    self.assertEqual(await db_rec.get_setting("custom_marker", ""), "persist_ok")
+                    self.assertIsNotNone(await db_rec.get_user(88))
+                finally:
+                    await db_rec.close()
+
+                # Case 3: Corrupt bot.db WITHOUT any .bak snapshot still self-recovers cleanly
+                for f in cfg.db_path.parent.glob(f"{cfg.db_path.name}*"):
+                    f.unlink(missing_ok=True)
+                cfg.db_path.write_bytes(b"NOT_A_VALID_SQLITE_DB_AT_ALL")
+                db_fresh = database.Database(cfg.db_path)
+                await db_fresh.init(42, "private", 1, 2, "gofile")
+                try:
+                    self.assertTrue(bool(db_fresh.last_recovery_note))
+                    await db_fresh.set_setting("post_wipe", "ok")
+                    self.assertEqual(await db_fresh.get_setting("post_wipe", ""), "ok")
+                finally:
+                    await db_fresh.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

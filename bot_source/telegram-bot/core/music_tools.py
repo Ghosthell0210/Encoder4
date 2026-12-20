@@ -339,7 +339,7 @@ async def resolve_spotify_url(
 
 
 async def _run_ytdlp_cmd(args: list[str], bin_dir: Path, timeout: float = 45.0) -> tuple[int, str, str]:
-    ytdlp_bin = await ensure_ytdlp(bin_dir)
+    ytdlp_bin = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if not ytdlp_bin:
         return 1, "", "yt-dlp no está disponible en el servidor."
     env = build_disk_safe_env(bin_dir)
@@ -648,7 +648,7 @@ async def download_and_tag_audio(
         src_audio = downloaded[0]
 
         downloaded_cover = await _download_cover_art(track.thumbnail_url, cover_path)
-        ffmpeg_bin, _ffprobe_bin = await ensure_ffmpeg(bin_dir)
+        ffmpeg_bin, _ffprobe_bin = await asyncio.to_thread(ensure_ffmpeg, bin_dir)
         if not ffmpeg_bin:
             raise RuntimeError("FFmpeg no está disponible para convertir el audio.")
 

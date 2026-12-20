@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 from hydrogram import Client, filters
-from hydrogram.enums import ChatType
+from hydrogram.enums import ChatType, ParseMode
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 try:
     from hydrogram.types import InlineQuery, InlineQueryResultArticle, InputTextMessageContent
@@ -415,6 +415,23 @@ def register_user_handlers(
             awaiting_books_search_users.discard(uid)
         except Exception as exc:
             logger.debug("No se pudo limpiar estado awaiting_books: %s", exc)
+        try:
+            from handlers.music_handlers import awaiting_lyrics_query_users, awaiting_music_search_users
+
+            if uid in awaiting_music_search_users or uid in awaiting_lyrics_query_users:
+                had_state = True
+            awaiting_music_search_users.discard(uid)
+            awaiting_lyrics_query_users.discard(uid)
+        except Exception as exc:
+            logger.debug("No se pudo limpiar estado awaiting_music: %s", exc)
+        try:
+            from handlers.social_handlers import awaiting_social_url_users
+
+            if uid in awaiting_social_url_users:
+                had_state = True
+            awaiting_social_url_users.discard(uid)
+        except Exception as exc:
+            logger.debug("No se pudo limpiar estado awaiting_social: %s", exc)
         try:
             from handlers.manga_handlers import awaiting_manga_range_users, awaiting_manga_search_users
 
@@ -3781,9 +3798,10 @@ def register_user_handlers(
                 "start", "help", "id", "stats", "queue", "cancel", "cancelar", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "gaton", "gatonplay", "gatonplayseries",
                 "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
-                "youtube", "yt", "apk", "apks", "pcgames", "dodi", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
+                "youtube", "yt", "musica", "music", "letra", "lyrics", "social",
+                "apk", "apks", "pcgames", "dodi", "libros", "libro", "manga", "manhwa", "submanhwa", "olympus", "estrenos", "novedades",
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
-                "ls", "lsmodo", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
+                "ls", "lsmodo", "pack", "zip", "rar", "7z", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
                 "seturl", "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
             ]
@@ -3960,6 +3978,42 @@ def register_user_handlers(
                     )
                 return
 
+            try:
+                from handlers.music_handlers import (
+                    _present_lyrics_query,
+                    _present_music_query,
+                    awaiting_lyrics_query_users,
+                    awaiting_music_search_users,
+                )
+
+                if uid in awaiting_music_search_users:
+                    awaiting_music_search_users.discard(uid)
+                    await _present_music_query(_client, message, text, config, uid)
+                    return
+                if uid in awaiting_lyrics_query_users:
+                    awaiting_lyrics_query_users.discard(uid)
+                    from core.music_tools import clean_track_title_and_artist
+
+                    lyr_t, lyr_a = clean_track_title_and_artist(text, "")
+                    await _present_lyrics_query(message, lyr_t or text, lyr_a, uid=uid)
+                    return
+            except Exception as exc:
+                logger.debug("Follow-up de música/letra falló: %s", exc)
+
+            try:
+                from handlers.social_handlers import awaiting_social_url_users
+
+                if uid in awaiting_social_url_users:
+                    awaiting_social_url_users.discard(uid)
+                    await safe_reply_text(
+                        message,
+                        "⚠️ Envía un enlace válido (<code>https://...</code>) de TikTok, Instagram, X, Facebook, Pinterest o Reddit.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+            except Exception:
+                pass
+
             if uid in awaiting_youtube_search_users:
                 awaiting_youtube_search_users.discard(uid)
                 await _run_youtube_search(message, text)
@@ -3997,9 +4051,11 @@ def register_user_handlers(
         url = m_url.group(0)
         try:
             from core.music_tools import is_music_platform_url
-            from handlers.music_handlers import _present_music_query
+            from handlers.music_handlers import _present_music_query, awaiting_lyrics_query_users, awaiting_music_search_users
 
-            if is_music_platform_url(url):
+            awaiting_lyrics_query_users.discard(message.from_user.id)
+            if message.from_user.id in awaiting_music_search_users or is_music_platform_url(url):
+                awaiting_music_search_users.discard(message.from_user.id)
                 await _present_music_query(_client, message, url, config, message.from_user.id)
                 return
         except Exception as exc:
@@ -4007,9 +4063,10 @@ def register_user_handlers(
 
         try:
             from core.social_downloader import is_social_url
-            from handlers.social_handlers import _present_social_url
+            from handlers.social_handlers import _present_social_url, awaiting_social_url_users
 
-            if is_social_url(url) and "/intent/" not in url.lower():
+            if message.from_user.id in awaiting_social_url_users or (is_social_url(url) and "/intent/" not in url.lower()):
+                awaiting_social_url_users.discard(message.from_user.id)
                 await _present_social_url(_client, message, url, config, message.from_user.id)
                 return
         except Exception as exc:

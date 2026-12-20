@@ -1,23 +1,24 @@
 {
   "latest": {
-    "release_id": "2026.12.20-1",
+    "release_id": "2026.12.20-2",
     "date": "2026-12-20",
-    "title": "Música con letras, descargas sociales sin marca y compresión completa",
-    "novedades": [
-      "Nuevo comando /musica para buscar y descargar canciones en MP3 320k, M4A, Opus o FLAC con carátula y datos incluidos.",
-      "Nuevo comando /letra para consultar letras normales o sincronizadas (.lrc), incluso respondiendo a un audio en el chat.",
-      "Nuevo comando /social para descargar videos y galerías de TikTok sin marca de agua, Instagram, X/Twitter, Facebook, Pinterest y Reddit.",
-      "Compresión y descompresión completa en ZIP, 7z y RAR desde /ls o respondiendo a archivos en el chat, con opción de dividir en partes."
-    ],
+    "title": "Correcciones en música, letras y descargas de redes sociales",
+    "novedades": [],
     "mejoras": [
-      "Al pegar un enlace de Spotify, TikTok, Instagram, X, Facebook, Pinterest o Reddit el bot abre directamente sus opciones.",
-      "Los avisos de actualización ahora se escriben en español claro para todos los usuarios, sin mensajes técnicos ni nombres de archivos internos."
+      "Al escribir /musica, /letra o /social sin texto ahora puedes responder directamente con la canción o enlace en el siguiente mensaje sin que se confunda con búsquedas de películas.",
+      "Textos de ayuda y formato corregidos en /musica, /letra y /social para mostrar correctamente las instrucciones."
     ],
     "correcciones": [
-      "Solucionado el fallo que impedía descargar juegos desde Gamezfull aunque ya mostrara los servidores y partes disponibles.",
-      "Mejorada la compatibilidad con archivos RAR y archivos divididos en varias partes al comprimir y descomprimir."
+      "Solucionado el error interno que impedía buscar música en /musica y descargar enlaces en /social (Facebook, Instagram, TikTok, X, Pinterest y Reddit).",
+      "Eliminadas las respuestas duplicadas que aparecían al usar /social con un enlace."
     ],
     "eliminaciones": []
   },
-  "history": []
+  "history": [
+    {
+      "release_id": "2026.12.20-1",
+      "date": "2026-12-20",
+      "title": "Música con letras, descargas sociales sin marca y compresión completa"
+    }
+  ]
 }

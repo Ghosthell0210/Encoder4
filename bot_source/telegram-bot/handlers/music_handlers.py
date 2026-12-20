@@ -36,6 +36,8 @@ logger = logging.getLogger("hydrocompress.music_handlers")
 pending_music_searches: dict[str, dict[str, Any]] = {}
 pending_music_tracks: dict[str, dict[str, Any]] = {}
 pending_lyrics_cache: dict[str, dict[str, Any]] = {}
+awaiting_music_search_users: set[int] = set()
+awaiting_lyrics_query_users: set[int] = set()
 
 _MUSIC_CACHE_TTL = 900.0
 _MAX_SEARCHES = 60
@@ -293,6 +295,36 @@ async def _handle_track_lyrics(client: Client, chat_id: int, track: MusicTrack, 
     )
 
 
+async def _present_lyrics_query(
+    message: Message,
+    title: str,
+    artist: str = "",
+    duration_sec: int = 0,
+    uid: int = 0,
+) -> None:
+    wait = await safe_reply_text(
+        message,
+        f"📝 Buscando letra de <b>{html.escape(title[:80])}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    lyr = await fetch_lrclib_lyrics(title, artist, duration_sec=duration_sec)
+    if lyr is None:
+        await safe_edit_text(
+            wait,
+            "⚠️ No encontré la letra en LRCLIB. Intenta especificar <code>artista - canción</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    lid = _store_lyrics(lyr, uid)
+    await safe_edit_text(
+        wait,
+        _format_lyrics_text(lyr),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_lyrics_keyboard(lid, bool(lyr.synced_lyrics)),
+        disable_web_page_preview=True,
+    )
+
+
 def register_music_handlers(
     app: Client,
     config: Any,
@@ -317,24 +349,32 @@ def register_music_handlers(
         if not await _authorized(message):
             return
         assert message.from_user is not None
+        uid = message.from_user.id
         parts = (message.text or "").split(None, 1)
         query = parts[1].strip() if len(parts) >= 2 else ""
         if not query:
+            awaiting_music_search_users.add(uid)
+            awaiting_lyrics_query_users.discard(uid)
             await safe_reply_text(
                 message,
-                "🎵 **Uso de `/musica`:**\n"
-                "├ `/musica artista - canción`\n"
-                "├ `/musica <enlace de Spotify / SoundCloud / YouTube Music>`\n"
-                "└ `/letra artista - canción` *(o responde a un audio)*",
+                "🎵 <b>Buscador de Música</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Envíame ahora el nombre de la canción, artista o un enlace de <b>Spotify</b>, <b>SoundCloud</b> o <b>YouTube Music</b>.\n\n"
+                "├ <code>/musica artista - canción</code>\n"
+                "├ <code>/musica &lt;enlace&gt;</code>\n"
+                "└ <code>/letra artista - canción</code> <i>(o responde a un audio · /cancel para salir)</i>",
+                parse_mode=ParseMode.HTML,
             )
             return
-        await _present_music_query(app, message, query, config, message.from_user.id)
+        awaiting_music_search_users.discard(uid)
+        await _present_music_query(app, message, query, config, uid)
 
     @app.on_message(filters.command(["letra", "lyrics"]))
     async def cmd_letra(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
         assert message.from_user is not None
+        uid = message.from_user.id
         parts = (message.text or "").split(None, 1)
         query = parts[1].strip() if len(parts) >= 2 else ""
         title = ""
@@ -357,34 +397,18 @@ def register_music_handlers(
             title, artist = clean_track_title_and_artist(query, "")
 
         if not title:
+            awaiting_lyrics_query_users.add(uid)
+            awaiting_music_search_users.discard(uid)
             await safe_reply_text(
                 message,
-                "📝 **Uso de `/letra`:**\n"
-                "├ `/letra artista - canción`\n"
-                "└ O responde a un archivo de audio en el chat con `/letra`",
+                "📝 <b>Buscador de Letras</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Envíame ahora <code>artista - canción</code> o responde a un archivo de audio con <code>/letra</code> <i>(/cancel para salir)</i>.",
+                parse_mode=ParseMode.HTML,
             )
             return
-
-        wait = await safe_reply_text(
-            message,
-            f"📝 Buscando letra de <b>{html.escape(title[:80])}</b>...",
-            parse_mode=ParseMode.HTML,
-        )
-        lyr = await fetch_lrclib_lyrics(title, artist, duration_sec=dur)
-        if lyr is None:
-            await safe_edit_text(
-                wait,
-                "⚠️ No encontré la letra en LRCLIB. Intenta especificar `artista - canción`.",
-            )
-            return
-        lid = _store_lyrics(lyr, message.from_user.id)
-        await safe_edit_text(
-            wait,
-            _format_lyrics_text(lyr),
-            parse_mode=ParseMode.HTML,
-            reply_markup=build_lyrics_keyboard(lid, bool(lyr.synced_lyrics)),
-            disable_web_page_preview=True,
-        )
+        awaiting_lyrics_query_users.discard(uid)
+        await _present_lyrics_query(message, title, artist, duration_sec=dur, uid=uid)
 
     @app.on_callback_query(filters.regex(r"^mus:"))
     async def cb_music(_client: Client, query: CallbackQuery) -> None:

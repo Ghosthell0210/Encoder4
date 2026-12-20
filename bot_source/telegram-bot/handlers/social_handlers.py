@@ -32,6 +32,7 @@ from core.ui_helpers import safe_code, safe_edit_text, safe_reply_text
 logger = logging.getLogger("hydrocompress.social_handlers")
 
 pending_social_items: dict[str, dict[str, Any]] = {}
+awaiting_social_url_users: set[int] = set()
 _SOCIAL_CACHE_TTL = 900.0
 _MAX_SOCIAL_CACHE = 80
 
@@ -146,19 +147,25 @@ def register_social_handlers(
         if not await _authorized(message):
             return
         assert message.from_user is not None
+        uid = message.from_user.id
         parts = (message.text or "").split(None, 1)
         url = parts[1].strip() if len(parts) >= 2 else ""
         if not url and message.reply_to_message is not None and getattr(message.reply_to_message, "text", None):
             url = message.reply_to_message.text.strip()
         if not url or not url.startswith(("http://", "https://")):
+            awaiting_social_url_users.add(uid)
             await safe_reply_text(
                 message,
-                "📱 **Uso de `/social`:**\n"
-                "└ `/social <enlace>`\n\n"
-                "**Compatible con:** TikTok *(sin marca)*, Instagram, X/Twitter, Facebook, Pinterest y Reddit.",
+                "📱 <b>Descargas de Redes Sociales</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Envíame ahora el enlace que quieres descargar <i>(/cancel para salir)</i>:\n\n"
+                "├ <code>/social &lt;enlace&gt;</code>\n"
+                "└ <b>Compatible con:</b> TikTok <i>(sin marca)</i>, Instagram, X/Twitter, Facebook, Pinterest y Reddit.",
+                parse_mode=ParseMode.HTML,
             )
             return
-        await _present_social_url(app, message, url, config, message.from_user.id)
+        awaiting_social_url_users.discard(uid)
+        await _present_social_url(app, message, url, config, uid)
 
     @app.on_callback_query(filters.regex(r"^soc:"))
     async def cb_social(_client: Client, query: CallbackQuery) -> None:

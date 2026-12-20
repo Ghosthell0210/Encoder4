@@ -59,12 +59,17 @@ class TestBundledSpanishReleaseNotes(unittest.TestCase):
         self.assertIsNotNone(note)
         assert note is not None
         self.assertTrue(note["release_id"])
-        self.assertTrue(note["novedades"])
+        self.assertTrue(note["novedades"] or note["mejoras"] or note["correcciones"] or note["eliminaciones"])
         msg = git_updater.format_bundled_release_announcement(note)
         self.assertIn("🚀 Actualización del bot", msg)
-        self.assertIn("✨ Novedades", msg)
-        self.assertIn("⚡ Mejoras", msg)
-        self.assertIn("🛠 Correcciones", msg)
+        if note["novedades"]:
+            self.assertIn("✨ Novedades", msg)
+        if note["mejoras"]:
+            self.assertIn("⚡ Mejoras", msg)
+        if note["correcciones"]:
+            self.assertIn("🛠 Correcciones", msg)
+        if note["eliminaciones"]:
+            self.assertIn("🗑 Eliminaciones", msg)
         self.assertIn(f'📦 Versión: "{note["release_id"]}"', msg)
         self.assertIn("🟢 Bot actualizado y operativo.", msg)
         self.assertNotIn(".py", msg)
@@ -317,6 +322,33 @@ class TestSocialDownloader(unittest.TestCase):
         self.assertIn("/letra", txt)
         self.assertIn("/social", txt)
         self.assertEqual(sanitize_social_filename("Mi:Video?", "tiktok", "mp4"), "Mi Video.mp4")
+
+    def test_user_handlers_excludes_new_commands_from_on_text_message(self) -> None:
+        src = (BOT_ROOT / "handlers" / "user_handlers.py").read_text(encoding="utf-8")
+        for cmd in ('"musica"', '"music"', '"letra"', '"lyrics"', '"social"', '"pack"', '"zip"', '"rar"', '"7z"'):
+            self.assertIn(cmd, src)
+
+
+class TestSyncBootstrapRegression(unittest.IsolatedAsyncioTestCase):
+    async def test_music_and_social_run_sync_ensure_ytdlp_without_await_error(self) -> None:
+        from core import music_tools, social_downloader
+
+        class _FakeProc:
+            returncode = 0
+
+            async def communicate(self):
+                return (b"", b"")
+
+        with (
+            patch.object(music_tools, "ensure_ytdlp", return_value="/usr/bin/yt-dlp"),
+            patch.object(music_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeProc())),
+            patch.object(social_downloader, "ensure_ytdlp", return_value="/usr/bin/yt-dlp"),
+            patch.object(social_downloader.asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeProc())),
+        ):
+            rc1, _, _ = await music_tools._run_ytdlp_cmd(["--version"], Path("."))
+            rc2, _, _ = await social_downloader._run_ytdlp_social(["--version"], Path("."))
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
 
 
 if __name__ == "__main__":

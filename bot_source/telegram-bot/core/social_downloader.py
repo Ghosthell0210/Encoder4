@@ -218,7 +218,7 @@ def _friendly_social_error(raw_err: str, platform: str) -> str:
 
 
 async def _run_ytdlp_social(args: list[str], bin_dir: Path, timeout: float = 60.0) -> tuple[int, str, str]:
-    ytdlp_bin = await ensure_ytdlp(bin_dir)
+    ytdlp_bin = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if not ytdlp_bin:
         return 1, "", "yt-dlp no está disponible en el servidor."
     env = build_disk_safe_env(bin_dir)
@@ -464,7 +464,7 @@ async def download_social_audio_mp3(result: SocialMediaResult, dest_dir: Path, b
                 raise RuntimeError("No se pudo extraer audio de la publicación.")
             src_path = found[0]
 
-        ffmpeg_bin, _ = await ensure_ffmpeg(bin_dir)
+        ffmpeg_bin, _ = await asyncio.to_thread(ensure_ffmpeg, bin_dir)
         if not ffmpeg_bin:
             raise RuntimeError("FFmpeg no está disponible para convertir a MP3.")
         cmd = [

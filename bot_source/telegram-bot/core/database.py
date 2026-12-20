@@ -24,6 +24,109 @@ import aiosqlite
 
 logger = logging.getLogger("hydrocompress.database")
 
+SAFE_BACKUP_SETTING_KEYS: frozenset[str] = frozenset({
+    "access_mode",
+    "max_concurrent_jobs",
+    "max_user_concurrent_jobs",
+    "max_threads",
+    "max_ram_gb",
+    "max_disk_gb",
+    "disk_reserve_gb",
+    "max_extract_gb",
+    "cpu_limit_mode",
+    "ram_limit_mode",
+    "disk_limit_mode",
+    "large_file_uploader",
+    "error_alerts",
+    "futbol_domain",
+    "futbol_tz",
+    "public_download_base_url",
+    "dump_chat_id",
+})
+
+SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "cookie",
+    "key",
+    "session",
+    "proxy",
+    "auth",
+    "credential",
+    "rtmp",
+    "hash",
+)
+
+
+def is_sensitive_setting_key(key: str) -> bool:
+    """Devuelve True si el nombre de una clave de configuración sugiere datos sensibles."""
+    low = (key or "").strip().lower()
+    if not low:
+        return True
+    return any(tok in low for tok in SENSITIVE_KEY_TOKENS)
+
+
+def _strip_url_creds_and_query(raw_url: str) -> str:
+    raw = (raw_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        if not parsed.hostname:
+            return ""
+        scheme = (parsed.scheme or "https").lower()
+        if scheme not in {"http", "https"}:
+            return ""
+        netloc = parsed.hostname
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        path = (parsed.path or "").rstrip("/")
+        return urlunparse((scheme, netloc, path, "", "", ""))
+    except Exception:
+        return ""
+
+
+def _is_forbidden_mirror_path(path: Path) -> bool:
+    try:
+        parts = [p.lower() for p in path.resolve().parts]
+    except OSError:
+        parts = [p.lower() for p in path.parts]
+    return any(p in {"public", "assets"} for p in parts)
+
+
+def auto_mirror_paths(db_path: Path) -> list[Path]:
+    """Rutas privadas del espejo JSON automático de ajustes y usuarios (nunca public/assets)."""
+    if str(db_path) == ":memory:":
+        return []
+    candidates: list[Path] = []
+    primary = db_path.parent / "settings_mirror.json"
+    if not _is_forbidden_mirror_path(primary):
+        candidates.append(primary)
+    if db_path.parent.name.lower() == "data" and db_path.parent.parent != db_path.parent:
+        parent_low = db_path.parent.parent.name.lower()
+        if parent_low not in {"tmp", "var", "public", "assets", ""}:
+            secondary = db_path.parent.parent / ".hydrocompress_settings_backup.json"
+            if not _is_forbidden_mirror_path(secondary):
+                candidates.append(secondary)
+    return candidates
+
+
+def _write_json_files_atomic(paths: list[Path], payload_text: str) -> None:
+    for dst in paths:
+        if _is_forbidden_mirror_path(dst):
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            tmp.write_text(payload_text, encoding="utf-8")
+            os.replace(tmp, dst)
+        except OSError as exc:
+            logger.warning("No se pudo escribir espejo JSON automático en %s: %s", dst, exc)
+
 
 _TRACKING_QUERY_PARAMS = {
     "utm_source",
@@ -707,6 +810,8 @@ class Database:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self.last_recovery_note: str = ""
+        self.auto_mirror_restored_note: str = ""
+        self._suppress_auto_mirror: bool = False
 
     async def init(
         self,
@@ -796,6 +901,14 @@ class Database:
             (owner_id, owner_id, int(time.time())),
         )
 
+        settings_count = 0
+        async with self._conn.execute("SELECT COUNT(*) AS cnt FROM settings;") as cur:
+            row_cnt = await cur.fetchone()
+            settings_count = int(row_cnt["cnt"]) if row_cnt else 0
+
+        if settings_count == 0 and str(self.db_path) != ":memory:":
+            await self._restore_from_auto_mirror_if_fresh()
+
         defaults = {
             "access_mode": default_access_mode,
             "max_concurrent_jobs": str(default_concurrent_jobs),
@@ -814,6 +927,7 @@ class Database:
         if str(self.db_path) != ":memory:":
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+            await self.save_auto_mirror()
 
     async def checkpoint(self, backup: bool = True) -> None:
         if self._conn is not None:
@@ -821,9 +935,245 @@ class Database:
                 await self._conn.commit()
             with contextlib.suppress(Exception):
                 await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            if backup and str(self.db_path) != ":memory:":
+                await self.save_auto_mirror()
         if backup and str(self.db_path) != ":memory:":
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+
+    async def _build_safe_auto_mirror_payload(self) -> dict[str, Any]:
+        all_settings = await self.get_all_settings()
+        safe_settings: dict[str, str] = {}
+        omitted = 0
+        for k, v in sorted(all_settings.items()):
+            if is_sensitive_setting_key(k):
+                omitted += 1
+                continue
+            if k not in SAFE_BACKUP_SETTING_KEYS:
+                continue
+            sval = str(v)
+            if k in {"futbol_domain", "public_download_base_url"} and sval:
+                sval = _strip_url_creds_and_query(sval)
+            safe_settings[k] = sval
+
+        users = await self.list_users()
+        watched = await self.list_watched_channels()
+        favs = await self.list_futbol_favorites()
+        return {
+            "schema_version": 1,
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "omitted_sensitive_keys_count": omitted,
+            "settings": safe_settings,
+            "users": [
+                {
+                    "user_id": int(u.user_id),
+                    "username": str(u.username or ""),
+                    "added_by": int(u.added_by),
+                    "added_at": int(u.added_at),
+                    "send_as_document": bool(u.send_as_document),
+                    "auto_mode": bool(u.auto_mode),
+                    "watermark_text": str(u.watermark_text or ""),
+                    "watermark_pos": str(u.watermark_pos or "br"),
+                    "output_channel_id": u.output_channel_id,
+                    "output_channel_title": str(u.output_channel_title or ""),
+                }
+                for u in users
+            ],
+            "watched_channels": [
+                {
+                    "user_id": int(w.user_id),
+                    "chat_id": int(w.chat_id),
+                    "channel_url": _strip_url_creds_and_query(w.channel_url),
+                    "channel_name": str(w.channel_name or ""),
+                    "post_action": str(w.post_action or "raw"),
+                    "max_height": w.max_height,
+                    "enabled": bool(w.enabled),
+                    "watch_kind": str(w.watch_kind or "live"),
+                    "last_episode_num": int(w.last_episode_num or 0),
+                    "audio_lang": str(w.audio_lang or ""),
+                }
+                for w in watched
+                if _strip_url_creds_and_query(w.channel_url)
+            ],
+            "futbol_favorites": [
+                {
+                    "user_id": int(f.user_id),
+                    "chat_id": int(f.chat_id),
+                    "keyword": str(f.keyword or ""),
+                    "keyword_norm": str(f.keyword_norm or ""),
+                    "lead_minutes": int(f.lead_minutes),
+                    "action": str(f.action or "alert"),
+                    "target_height": f.target_height,
+                    "enabled": bool(f.enabled),
+                }
+                for f in favs
+            ],
+        }
+
+    async def save_auto_mirror(self) -> None:
+        if self._suppress_auto_mirror or self._conn is None:
+            return
+        targets = auto_mirror_paths(Path(self.db_path))
+        if not targets:
+            return
+        try:
+            payload = await self._build_safe_auto_mirror_payload()
+            txt = json.dumps(payload, ensure_ascii=False, indent=2)
+            await asyncio.to_thread(_write_json_files_atomic, targets, txt)
+        except Exception as exc:
+            logger.warning("No se pudo actualizar espejo automático de ajustes: %s", exc)
+
+    async def _restore_from_auto_mirror_if_fresh(self) -> None:
+        targets = [p for p in auto_mirror_paths(Path(self.db_path)) if p.is_file()]
+        if not targets:
+            return
+        targets.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+        raw_obj: dict[str, Any] | None = None
+        src_used: Path | None = None
+        for cand in targets:
+            try:
+                if cand.stat().st_size > 5 * 1024 * 1024:
+                    continue
+                parsed = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and int(parsed.get("schema_version") or 0) == 1:
+                    raw_obj = parsed
+                    src_used = cand
+                    break
+            except Exception as exc:
+                logger.warning("No se pudo leer espejo JSON %s: %s", cand, exc)
+
+        if not raw_obj or src_used is None:
+            return
+
+        self._suppress_auto_mirror = True
+        restored_settings = 0
+        restored_users = 0
+        restored_channels = 0
+        try:
+            raw_settings = raw_obj.get("settings")
+            if isinstance(raw_settings, dict):
+                for raw_k, raw_v in raw_settings.items():
+                    key = str(raw_k or "").strip()
+                    if is_sensitive_setting_key(key) or key not in SAFE_BACKUP_SETTING_KEYS:
+                        continue
+                    sval = str(raw_v if raw_v is not None else "").strip()
+                    if not sval:
+                        continue
+                    if key in {"futbol_domain", "public_download_base_url"}:
+                        sval = _strip_url_creds_and_query(sval)
+                        if not sval:
+                            continue
+                    await self.conn.execute(
+                        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);",
+                        (key, sval),
+                    )
+                    restored_settings += 1
+
+            raw_users = raw_obj.get("users")
+            if isinstance(raw_users, list):
+                for item in raw_users[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        uid = int(item.get("user_id") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if uid == 0:
+                        continue
+                    out_cid_raw = item.get("output_channel_id")
+                    out_cid: int | None = None
+                    if out_cid_raw is not None and str(out_cid_raw).strip() != "":
+                        try:
+                            out_cid = int(out_cid_raw)
+                        except (TypeError, ValueError):
+                            out_cid = None
+                    inserted = await self.insert_user_if_missing(
+                        uid,
+                        username=str(item.get("username") or ""),
+                        added_by=int(item.get("added_by") or 0),
+                        added_at=int(item.get("added_at") or 0),
+                        send_as_document=bool(item.get("send_as_document", False)),
+                        auto_mode=bool(item.get("auto_mode", False)),
+                        watermark_text=str(item.get("watermark_text") or ""),
+                        watermark_pos=str(item.get("watermark_pos") or "br"),
+                        output_channel_id=out_cid,
+                        output_channel_title=str(item.get("output_channel_title") or ""),
+                    )
+                    if inserted:
+                        restored_users += 1
+
+            raw_channels = raw_obj.get("watched_channels")
+            if isinstance(raw_channels, list):
+                for item in raw_channels[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        uid = int(item.get("user_id") or 0)
+                        cid = int(item.get("chat_id") or uid)
+                    except (TypeError, ValueError):
+                        continue
+                    safe_url = _strip_url_creds_and_query(str(item.get("channel_url") or ""))
+                    if uid == 0 or not safe_url:
+                        continue
+                    max_h_raw = item.get("max_height")
+                    max_h = int(max_h_raw) if isinstance(max_h_raw, int) and max_h_raw > 0 else None
+                    rec = await self.add_watched_channel(
+                        user_id=uid,
+                        chat_id=cid,
+                        channel_url=safe_url,
+                        channel_name=str(item.get("channel_name") or ""),
+                        post_action=str(item.get("post_action") or "raw"),
+                        max_height=max_h,
+                        watch_kind=str(item.get("watch_kind") or "live"),
+                        last_episode_num=max(0, int(item.get("last_episode_num") or 0)),
+                        audio_lang=str(item.get("audio_lang") or ""),
+                    )
+                    if item.get("enabled") is False:
+                        await self.toggle_watched_channel(rec.id)
+                    restored_channels += 1
+
+            raw_favs = raw_obj.get("futbol_favorites")
+            if isinstance(raw_favs, list):
+                existing_favs = await self.list_futbol_favorites()
+                seen_favs = {(int(f.user_id), str(f.keyword_norm or "").strip().lower()) for f in existing_favs}
+                for item in raw_favs[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    kw = str(item.get("keyword") or "").strip()[:60]
+                    kw_norm = str(item.get("keyword_norm") or kw).strip().lower()[:60]
+                    try:
+                        uid = int(item.get("user_id") or 0)
+                        cid = int(item.get("chat_id") or uid)
+                    except (TypeError, ValueError):
+                        continue
+                    if uid == 0 or not kw or not kw_norm or (uid, kw_norm) in seen_favs:
+                        continue
+                    th_raw = item.get("target_height")
+                    th = int(th_raw) if isinstance(th_raw, int) and th_raw > 0 else None
+                    fav = await self.add_futbol_favorite(
+                        user_id=uid,
+                        chat_id=cid,
+                        keyword=kw,
+                        keyword_norm=kw_norm,
+                        lead_minutes=int(item.get("lead_minutes") or 10),
+                        action=str(item.get("action") or "alert"),
+                        target_height=th,
+                    )
+                    if item.get("enabled") is False:
+                        await self.toggle_futbol_favorite(fav.id, user_id=uid)
+                    seen_favs.add((uid, kw_norm))
+
+            await self._conn.commit()
+            if restored_settings or restored_users or restored_channels:
+                self.auto_mirror_restored_note = (
+                    f"Ajustes restaurados automáticamente desde {src_used.name} "
+                    f"({restored_settings} ajustes, {restored_users} usuarios, {restored_channels} canales)."
+                )
+                logger.info(self.auto_mirror_restored_note)
+        except Exception as exc:
+            logger.warning("Fallo restaurando espejo automático %s: %s", src_used, exc)
+        finally:
+            self._suppress_auto_mirror = False
 
     async def _migrate_users_table(self) -> None:
         async with self.conn.execute("PRAGMA table_info(users);") as cursor:
@@ -878,6 +1228,8 @@ class Database:
 
     async def close(self) -> None:
         if self._conn is not None:
+            if str(self.db_path) != ":memory:":
+                await self.save_auto_mirror()
             with contextlib.suppress(Exception):
                 await self._conn.commit()
             with contextlib.suppress(Exception):
@@ -911,6 +1263,8 @@ class Database:
             (key, str(value)),
         )
         await self._conn.commit()
+        if not is_sensitive_setting_key(key):
+            await self.save_auto_mirror()
 
     async def get_all_settings(self) -> dict[str, str]:
         async with self.conn.execute("SELECT key, value FROM settings;") as cursor:
@@ -941,13 +1295,17 @@ class Database:
             (user_id, username.lstrip("@"), added_by, int(time.time())),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def remove_user(self, user_id: int) -> bool:
         cursor = await self.conn.execute(
             "DELETE FROM users WHERE user_id = ?;", (user_id,)
         )
         await self._conn.commit()
-        return cursor.rowcount > 0
+        if cursor.rowcount > 0:
+            await self.save_auto_mirror()
+            return True
+        return False
 
     async def list_users(self) -> list[UserRecord]:
         async with self.conn.execute(
@@ -1124,6 +1482,7 @@ class Database:
                 (int(channel_id), channel_title.strip()[:80], user_id),
             )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def get_output_channel(self, user_id: int) -> tuple[int | None, str]:
         async with self.conn.execute(
@@ -1411,6 +1770,7 @@ class Database:
             ),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
         async with self.conn.execute(
             "SELECT * FROM watched_channels WHERE user_id = ? AND channel_url = ?;",
             (user_id, clean_url),

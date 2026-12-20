@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "exported_at": "2026-12-20T17:01:13Z",
+  "omitted_sensitive_keys_count": 0,
+  "settings": {
+    "access_mode": "public",
+    "error_alerts": "1",
+    "large_file_uploader": "gofile",
+    "max_concurrent_jobs": "1",
+    "max_threads": "2"
+  },
+  "users": [
+    {
+      "user_id": 42,
+      "username": "owner",
+      "added_by": 42,
+      "added_at": 1797726136,
+      "send_as_document": false,
+      "auto_mode": false,
+      "watermark_text": "",
+      "watermark_pos": "br",
+      "output_channel_id": null,
+      "output_channel_title": ""
+    },
+    {
+      "user_id": 99,
+      "username": "member",
+      "added_by": 42,
+      "added_at": 1797726136,
+      "send_as_document": false,
+      "auto_mode": false,
+      "watermark_text": "",
+      "watermark_pos": "br",
+      "output_channel_id": null,
+      "output_channel_title": ""
+    }
+  ],
+  "watched_channels": [],
+  "futbol_favorites": []
+}

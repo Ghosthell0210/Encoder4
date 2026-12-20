@@ -251,9 +251,11 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
 
 def format_antiflood_report(snap: dict[str, Any]) -> str:
     tg_lbl = "ACTIVO (C-ext rápida)" if snap.get("tgcrypto_active") else "INACTIVO (AES Python lento)"
+    conc = int(snap.get("max_concurrent_jobs") or 1)
+    conc_mode = "estricto secuencial" if conc <= 1 else "paralelo multiusuario"
     return (
         "[ANTIFLOOD & VELOCIDAD]\n"
-        f"  Trabajos simultáneos : {snap['max_concurrent_jobs']} (estricto secuencial)\n"
+        f"  Trabajos simultáneos : {conc} ({conc_mode})\n"
         f"  MTProto Telegram     : máx {snap['mtproto_sockets']} sockets / {snap['mtproto_workers']} en vuelo · TgCrypto={tg_lbl}\n"
         f"  Web HTTP / yt-dlp    : {snap['http_workers']} rangos / {snap['ytdlp_fragments']} fragmentos\n"
         "  Torrents P2P         : DESACTIVADOS\n"

@@ -54,7 +54,12 @@ from core.media_tools import (
     split_video_parts,
     verify_video_segment,
 )
-from core.resource_monitor import JobResourceMonitor, OwnerTelemetry, quick_owner_telemetry
+from core.resource_monitor import (
+    JobResourceMonitor,
+    OwnerTelemetry,
+    fast_dir_bytes,
+    quick_owner_telemetry,
+)
 from core.net_guard import TORRENT_DISABLED_MSG, is_magnet_link
 try:
     from core.compucalitv import (
@@ -730,10 +735,12 @@ class QueueManager:
         )
 
         self.bot_start_time = time.time()
-        self.concurrency_limit = 1
-        self._queue: asyncio.Queue[CompressionJob] = asyncio.Queue()
+        self.concurrency_limit = max(1, min(12, int(getattr(config, "max_concurrent_jobs", 3) or 3)))
         self._pending: dict[str, CompressionJob] = {}
         self._active: dict[str, CompressionJob] = {}
+        self._sched_cond = asyncio.Condition()
+        self._user_rr_order: list[int] = []
+        self._last_dispatched_user_id: int | None = None
         self._workers: list[asyncio.Task[None]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._maint_task: asyncio.Task[None] = None  # type: ignore[assignment]
@@ -744,6 +751,23 @@ class QueueManager:
         self.pending_retry_jobs: dict[str, dict[str, Any]] = {}
         self.pending_password_prompts: dict[int, dict[str, Any]] = {}
         self._password_prompts_by_job: dict[str, dict[str, Any]] = {}
+
+        qm_self = self
+
+        class _QueueCompat:
+            async def join(self) -> None:
+                await qm_self.wait_idle()
+
+            def qsize(self) -> int:
+                return len(qm_self._pending)
+
+        self._queue: Any = _QueueCompat()
+
+    async def wait_idle(self) -> None:
+        """Espera hasta que la cola no tenga trabajos pendientes ni activos."""
+        async with self._sched_cond:
+            while self._pending or self._active:
+                await self._sched_cond.wait()
 
     def has_pending_password_prompt(self, user_id: int) -> bool:
         entry = self.pending_password_prompts.get(int(user_id))
@@ -904,7 +928,9 @@ class QueueManager:
         return st
 
     def threads_per_job(self) -> int:
-        return max(1, self.config.max_cpu_threads // max(1, self.concurrency_limit))
+        active_or_pending = max(1, len(self._active) + len(self._pending))
+        eff_parallel = max(1, min(self.concurrency_limit, active_or_pending))
+        return max(1, int(self.config.max_cpu_threads) // eff_parallel)
 
     def active_job_pids(self) -> dict[str, int]:
         return {
@@ -923,12 +949,35 @@ class QueueManager:
     def get_queue_snapshot(self) -> tuple[list[CompressionJob], list[CompressionJob]]:
         return list(self._active.values()), list(self._pending.values())
 
+    async def set_concurrency_limit(self, new_limit: int, *, persist: bool = True) -> int:
+        clamped = max(1, min(12, int(new_limit)))
+        self.concurrency_limit = clamped
+        self.config.max_concurrent_jobs = clamped
+        if persist and callable(getattr(self.db, "set_setting", None)):
+            await self.db.set_setting("max_concurrent_jobs", str(clamped))
+
+        if self._running:
+            self._workers = [t for t in self._workers if not t.done()]
+            cur_workers = len(self._workers)
+            if cur_workers < clamped:
+                for idx in range(cur_workers, clamped):
+                    self._workers.append(asyncio.create_task(self._worker_loop(idx)))
+            async with self._sched_cond:
+                self._sched_cond.notify_all()
+        return clamped
+
     async def start(self) -> None:
         if self._running:
             return
-        if callable(getattr(self.db, "set_setting", None)):
-            await self.db.set_setting("max_concurrent_jobs", "1")
-        self.concurrency_limit = 1
+        resolved_conc = max(1, min(12, int(getattr(self.config, "max_concurrent_jobs", 3) or 3)))
+        if callable(getattr(self.db, "get_setting", None)):
+            try:
+                raw_saved = await self.db.get_setting("max_concurrent_jobs", str(resolved_conc))
+                resolved_conc = max(1, min(12, int(str(raw_saved).strip())))
+            except Exception as exc:
+                logger.warning("No se pudo leer max_concurrent_jobs desde BD (%s); usando %d.", exc, resolved_conc)
+        self.concurrency_limit = resolved_conc
+        self.config.max_concurrent_jobs = resolved_conc
         self._running = True
         self._workers = [
             asyncio.create_task(self._worker_loop(idx))
@@ -941,6 +990,8 @@ class QueueManager:
         self._shutting_down = True
         self._running = False
         await self.cancel_all()
+        async with self._sched_cond:
+            self._sched_cond.notify_all()
         for t in self._workers:
             t.cancel()
         if self._maint_task is not None:
@@ -1101,7 +1152,8 @@ class QueueManager:
         if not self._running:
             return []
         events: list[str] = []
-        for idx in range(len(self._workers)):
+        self._workers = [t for t in self._workers if not (t.done() and len(self._workers) > self.concurrency_limit)]
+        for idx in range(min(len(self._workers), self.concurrency_limit)):
             task = self._workers[idx]
             if task.done():
                 reason = "worker terminado"
@@ -1111,6 +1163,10 @@ class QueueManager:
                         reason = f"{type(exc).__name__}: {exc}"
                 self._workers[idx] = asyncio.create_task(self._worker_loop(idx))
                 events.append(f"Worker #{idx + 1} reiniciado ({reason[:80]})")
+        while len(self._workers) < self.concurrency_limit:
+            idx = len(self._workers)
+            self._workers.append(asyncio.create_task(self._worker_loop(idx)))
+            events.append(f"Worker #{idx + 1} añadido por concurrencia {self.concurrency_limit}")
 
         if self._maint_task is None or self._maint_task.done():
             self._maint_task = asyncio.create_task(self._maintenance_loop())
@@ -1123,10 +1179,18 @@ class QueueManager:
                 job.source_chat_id = int(getattr(job.source_message.chat, "id", 0) or 0)
             if not job.source_message_id:
                 job.source_message_id = int(getattr(job.source_message, "id", 0) or 0)
-        self._pending[job.job_id] = job
+        async with self._sched_cond:
+            self._pending[job.job_id] = job
+            if job.user_id not in self._user_rr_order:
+                self._user_rr_order.append(job.user_id)
+            total = len(self._pending) + len(self._active)
+            self._sched_cond.notify_all()
         await self._persist_job(job, status="pending")
-        await self._queue.put(job)
-        return len(self._pending) + len(self._active)
+        return total
+
+    async def _wake_scheduler(self) -> None:
+        async with self._sched_cond:
+            self._sched_cond.notify_all()
 
     def cancel_job(self, job_id: str) -> bool:
         self.resolve_password_prompt_by_job(job_id, None)
@@ -1145,6 +1209,10 @@ class QueueManager:
                             logger.warning("Error borrando trabajo cancelado %s: %s", job_id, exc)
 
                 t.add_done_callback(_done_del)
+            with contextlib.suppress(RuntimeError):
+                tw = asyncio.create_task(self._wake_scheduler())
+                self._bg_tasks.add(tw)
+                tw.add_done_callback(lambda d: self._bg_tasks.discard(d))
             return True
         for batch in self._batches.values():
             for item in batch.items.values():
@@ -1178,6 +1246,8 @@ class QueueManager:
         if not self._shutting_down:
             for jid in seen_ids:
                 await self._delete_persisted_job(jid)
+        async with self._sched_cond:
+            self._sched_cond.notify_all()
         return count
 
     async def cancel_user_jobs(self, user_id: int) -> int:
@@ -1200,6 +1270,8 @@ class QueueManager:
                     count += 1
         for jid in seen_ids:
             await self._delete_persisted_job(jid)
+        async with self._sched_cond:
+            self._sched_cond.notify_all()
         return count
 
     def purge_temps(self) -> int:
@@ -1228,28 +1300,89 @@ class QueueManager:
         except asyncio.CancelledError:
             return
 
+    def _select_next_fair_job_locked(self) -> CompressionJob | None:
+        if not self._pending:
+            return None
+
+        pending_jobs = list(self._pending.values())
+        active_by_user: dict[int, int] = {}
+        for act_job in self._active.values():
+            active_by_user[act_job.user_id] = active_by_user.get(act_job.user_id, 0) + 1
+
+        per_user_cap = max(1, int(getattr(self.config, "max_user_concurrent_jobs", 1) or 1))
+        queued_users = [uid for uid in self._user_rr_order if any(j.user_id == uid for j in pending_jobs)]
+        for j in pending_jobs:
+            if j.user_id not in queued_users:
+                queued_users.append(j.user_id)
+        self._user_rr_order = list(queued_users)
+
+        if not queued_users:
+            return None
+
+        if self._last_dispatched_user_id in queued_users:
+            start_pos = (queued_users.index(self._last_dispatched_user_id) + 1) % len(queued_users)
+        else:
+            start_pos = 0
+        rotated_users = queued_users[start_pos:] + queued_users[:start_pos]
+
+        # Prioridad justa: usuarios por debajo de su cupo primero, luego menor número de trabajos activos y turno rotativo
+        best_user = min(
+            rotated_users,
+            key=lambda uid: (
+                0 if active_by_user.get(uid, 0) < per_user_cap else 1,
+                active_by_user.get(uid, 0),
+                rotated_users.index(uid),
+            ),
+        )
+        for j in pending_jobs:
+            if j.user_id == best_user:
+                self._last_dispatched_user_id = best_user
+                self._pending.pop(j.job_id, None)
+                return j
+        return None
+
     async def _worker_loop(self, worker_idx: int) -> None:
         while self._running:
+            cancelled_jobs: list[CompressionJob] = []
+            job: CompressionJob | None = None
             try:
-                job = await self._queue.get()
+                async with self._sched_cond:
+                    while self._running:
+                        if worker_idx >= self.concurrency_limit:
+                            return
+                        # Limpiar trabajos cancelados antes de arrancar
+                        for jid in list(self._pending.keys()):
+                            pj = self._pending[jid]
+                            if pj.cancel_event.is_set():
+                                self._pending.pop(jid, None)
+                                cancelled_jobs.append(pj)
+                        if cancelled_jobs:
+                            break
+                        if len(self._active) < self.concurrency_limit and self._pending:
+                            job = self._select_next_fair_job_locked()
+                            if job is not None:
+                                self._active[job.job_id] = job
+                                break
+                        await self._sched_cond.wait()
             except asyncio.CancelledError:
                 return
 
-            self._pending.pop(job.job_id, None)
-            if job.cancel_event.is_set():
-                if not self._shutting_down:
-                    await self._delete_persisted_job(job.job_id)
-                if job.batch_id:
-                    with contextlib.suppress(Exception):
-                        await self._mark_batch_item_terminal(
-                            job,
-                            status="cancelled",
-                            error_summary="Cancelado antes de iniciar.",
-                        )
-                self._queue.task_done()
+            if cancelled_jobs:
+                for cj in cancelled_jobs:
+                    if not self._shutting_down:
+                        await self._delete_persisted_job(cj.job_id)
+                    if cj.batch_id:
+                        with contextlib.suppress(Exception):
+                            await self._mark_batch_item_terminal(
+                                cj,
+                                status="cancelled",
+                                error_summary="Cancelado antes de iniciar.",
+                            )
                 continue
 
-            self._active[job.job_id] = job
+            if job is None:
+                continue
+
             if hasattr(self.db, "mark_queued_job_status"):
                 with contextlib.suppress(Exception):
                     await self.db.mark_queued_job_status(job.job_id, "active")
@@ -1260,19 +1393,27 @@ class QueueManager:
             except Exception as exc:
                 logger.error("Fallo crítico en worker #%d (job %s): %s", worker_idx, job.job_id, exc, exc_info=True)
             finally:
-                self._active.pop(job.job_id, None)
+                async with self._sched_cond:
+                    self._active.pop(job.job_id, None)
+                    self._sched_cond.notify_all()
                 if self._shutting_down:
                     if hasattr(self.db, "mark_queued_job_status"):
                         with contextlib.suppress(Exception):
                             await self.db.mark_queued_job_status(job.job_id, "pending")
                 else:
                     await self._delete_persisted_job(job.job_id)
-                self._queue.task_done()
 
     def _free_disk_bytes(self) -> int:
         usage = shutil.disk_usage(self.config.work_dir)
-        reserve = int(self.config.disk_reserve_gb * (1024**3))
-        return max(0, int(usage.free) - reserve)
+        reserve = int(float(getattr(self.config, "disk_reserve_gb", 2.0) or 0.0) * (1024**3))
+        physical_free = max(0, int(usage.free) - reserve)
+        if str(getattr(self.config, "disk_limit_mode", "auto") or "auto").lower() == "manual":
+            max_disk_gb = float(getattr(self.config, "max_disk_gb", 0.0) or 0.0)
+            if max_disk_gb > 0:
+                used_bot = fast_dir_bytes(self.config.work_dir) + fast_dir_bytes(self.config.links_dir)
+                budget_free = max(0, int(max_disk_gb * (1024**3)) - used_bot - reserve)
+                return min(physical_free, budget_free)
+        return physical_free
 
     async def _resolve_destination_chat(self, job: CompressionJob) -> tuple[int, str]:
         default_cid = int(getattr(self.config, "default_output_channel_id", 0) or 0)

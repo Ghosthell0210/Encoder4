@@ -1013,7 +1013,7 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
                 os.environ.pop("FAST_TRANSFER_SOCKETS", None)
                 cfg = config.BotConfig.from_env()
 
-            self.assertEqual(cfg.max_concurrent_jobs, 1)
+            self.assertEqual(cfg.max_concurrent_jobs, 2)
             self.assertEqual(cfg.fast_transfer_workers, 10)
             self.assertEqual(cfg.fast_transfer_sockets, 4)
 
@@ -1139,7 +1139,7 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
                 workspace_dir=Path(td),
             )
             snap = collect_antiflood_snapshot(cfg)
-            self.assertEqual(snap["max_concurrent_jobs"], 1)
+            self.assertEqual(snap["max_concurrent_jobs"], 3)
             self.assertEqual(snap["mtproto_sockets"], 4)
             self.assertEqual(snap["mtproto_workers"], 10)
             self.assertEqual(snap["http_workers"], 6)

@@ -14,7 +14,12 @@ from urllib.parse import urlparse, urlunparse
 
 from config import BotConfig
 from core import net_guard
-from core.database import Database
+from core.database import (
+    SAFE_BACKUP_SETTING_KEYS,
+    SENSITIVE_KEY_TOKENS,
+    Database,
+    is_sensitive_setting_key,
+)
 from core.futbollibre import DEFAULT_FUTBOL_BASE, FUTBOL_FALLBACK_BASES
 from core.gatonplayseries import GATONPLAY_BASE
 from core.resource_monitor import OwnerTelemetry, quick_owner_telemetry
@@ -33,43 +38,6 @@ DISK_WARN_FREE_PCT = 10.0
 RAM_WARN_USED_PCT = 90.0
 
 BACKUP_SCHEMA_VERSION = 1
-
-# Lista blanca estricta de claves de settings permitidas en el respaldo JSON.
-SAFE_BACKUP_SETTING_KEYS: frozenset[str] = frozenset({
-    "access_mode",
-    "max_concurrent_jobs",
-    "max_threads",
-    "large_file_uploader",
-    "error_alerts",
-    "futbol_domain",
-    "futbol_tz",
-    "public_download_base_url",
-    "dump_chat_id",
-})
-
-# Defensa en profundidad: si una clave contiene cualquiera de estos fragmentos, jamás se exporta.
-SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "cookie",
-    "key",
-    "session",
-    "proxy",
-    "auth",
-    "credential",
-    "rtmp",
-    "hash",
-)
-
-
-def is_sensitive_setting_key(key: str) -> bool:
-    """Devuelve True si el nombre de una clave de configuración sugiere datos sensibles."""
-    low = (key or "").strip().lower()
-    if not low:
-        return True
-    return any(tok in low for tok in SENSITIVE_KEY_TOKENS)
 
 
 def sanitize_url_for_log(url: str) -> str:
@@ -241,13 +209,26 @@ def _clean_safe_setting_value(key: str, raw_val: Any) -> str:
         if val not in {"0", "1"}:
             raise ValueError("error_alerts inválido")
         return val
-    if key in {"max_concurrent_jobs", "max_threads", "dump_chat_id"}:
+    if key in {"cpu_limit_mode", "ram_limit_mode", "disk_limit_mode"}:
+        if val not in {"auto", "manual"}:
+            raise ValueError(f"{key} inválido")
+        return val
+    if key in {"max_concurrent_jobs", "max_user_concurrent_jobs", "max_threads", "dump_chat_id"}:
         num = int(val)
-        if key == "max_concurrent_jobs":
-            return str(max(1, min(8, num)))
+        if key in {"max_concurrent_jobs", "max_user_concurrent_jobs"}:
+            return str(max(1, min(12, num)))
         if key == "max_threads":
             return str(max(1, min(32, num)))
         return str(num)
+    if key in {"max_ram_gb", "max_disk_gb", "disk_reserve_gb", "max_extract_gb"}:
+        fval = float(val)
+        if key == "max_ram_gb":
+            return f"{round(max(0.5, min(512.0, fval)), 2):g}"
+        if key == "max_disk_gb":
+            return f"{round(max(5.0, min(100000.0, fval)), 1):g}"
+        if key == "disk_reserve_gb":
+            return f"{round(max(0.25, min(500.0, fval)), 2):g}"
+        return f"{round(max(1.0, min(1000.0, fval)), 1):g}"
     if key == "large_file_uploader":
         if val not in {"gofile", "buzzheavier", "direct_http", "split"}:
             raise ValueError("large_file_uploader inválido")
@@ -700,12 +681,25 @@ class HealthMonitor:
         telem = self._telemetry_fn(self._config.work_dir, 0)
         results: list[HealthCheckResult] = []
 
-        # Disco
+        # Disco (respeta límite exacto manual si fue fijado por el administrador)
+        disk_mode = str(getattr(self._config, "disk_limit_mode", "auto") or "auto").lower()
+        cfg_disk_gb = float(getattr(self._config, "max_disk_gb", 0.0) or 0.0)
+        cfg_reserve_bytes = int(float(getattr(self._config, "disk_reserve_gb", 2.0) or 2.0) * (1024**3))
+        warn_free_bytes = max(DISK_WARN_FREE_BYTES, cfg_reserve_bytes)
+
         if telem.disk_total_bytes > 0:
-            free_pct = (telem.disk_free_bytes / telem.disk_total_bytes) * 100.0
-            detail = f"{human_size(telem.disk_free_bytes)} libres ({free_pct:.1f}%)"
-            if telem.disk_free_bytes < DISK_WARN_FREE_BYTES or free_pct < DISK_WARN_FREE_PCT:
-                status = "fail" if telem.disk_free_bytes < (DISK_WARN_FREE_BYTES // 2) else "warn"
+            eff_free = telem.disk_free_bytes
+            eff_total = telem.disk_total_bytes
+            if disk_mode == "manual" and cfg_disk_gb > 0:
+                manual_total = int(cfg_disk_gb * (1024**3))
+                if manual_total < eff_total:
+                    eff_total = manual_total
+                    eff_free = min(eff_free, eff_total)
+            free_pct = (eff_free / eff_total) * 100.0 if eff_total > 0 else 0.0
+            budget_tag = f" · tope {cfg_disk_gb:.1f} GiB" if disk_mode == "manual" and cfg_disk_gb > 0 else ""
+            detail = f"{human_size(eff_free)} libres ({free_pct:.1f}%{budget_tag})"
+            if eff_free < warn_free_bytes or free_pct < DISK_WARN_FREE_PCT:
+                status = "fail" if eff_free < max(512 * 1024**2, warn_free_bytes // 2) else "warn"
                 hint = "Ejecuta /purge para limpiar temporales y revisa descargas antiguas."
             else:
                 status = "ok"
@@ -725,8 +719,27 @@ class HealthMonitor:
             )
         )
 
-        # RAM
-        if telem.ram_total_bytes > 0:
+        # RAM (si ram_limit_mode=="manual", evalúa el consumo real del árbol del bot contra el tope exacto asignado)
+        ram_mode = str(getattr(self._config, "ram_limit_mode", "auto") or "auto").lower()
+        cfg_ram_gb = float(getattr(self._config, "max_ram_gb", 0.0) or 0.0)
+        if ram_mode == "manual" and cfg_ram_gb > 0:
+            budget_ram_bytes = int(cfg_ram_gb * (1024**3))
+            bot_used = max(0, int(telem.bot_ram_bytes))
+            used_pct = (bot_used / budget_ram_bytes) * 100.0 if budget_ram_bytes > 0 else 0.0
+            detail = (
+                f"Bot {human_size(bot_used)} / {human_size(budget_ram_bytes)} exactos "
+                f"({used_pct:.1f}% · host {human_size(telem.ram_used_bytes)})"
+            )
+            if used_pct >= 96.0:
+                status = "fail"
+                hint = "RAM del bot crítica respecto al límite exacto. Reduce concurrencia o usa /restart."
+            elif used_pct > RAM_WARN_USED_PCT:
+                status = "warn"
+                hint = "RAM del bot alta (>90% del límite exacto). Revisa trabajos activos con /live."
+            else:
+                status = "ok"
+                hint = ""
+        elif telem.ram_total_bytes > 0:
             used_pct = (telem.ram_used_bytes / telem.ram_total_bytes) * 100.0
             detail = (
                 f"{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)} "

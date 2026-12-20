@@ -127,12 +127,26 @@ def _detect_cgroup_cpu_threads() -> int | None:
                     pass
 
     if detected is None:
+        try:
+            if hasattr(os, "sched_getaffinity"):
+                aff = len(os.sched_getaffinity(0))
+                if aff > 0:
+                    detected = aff
+        except OSError:
+            pass
+
+    if detected is None:
+        host_fallback = os.cpu_count()
+        if host_fallback and host_fallback > 0:
+            detected = host_fallback
+
+    if detected is None:
         return None
 
     host_cpus = os.cpu_count()
     if host_cpus and host_cpus > 0:
         detected = min(detected, host_cpus)
-    return max(1, min(16, detected))
+    return max(1, min(32, detected))
 
 
 def _detect_cgroup_ram_gb() -> float | None:
@@ -223,9 +237,10 @@ def _interactive_setup_env(base_dir: Path) -> None:
             "MAX_RAM_GB=4",
             "MAX_DISK_GB=auto",
             "DISK_RESERVE_GB=2.0",
-            "MAX_CONCURRENT_JOBS=1",
+            "MAX_CONCURRENT_JOBS=3",
+            "MAX_USER_CONCURRENT_JOBS=1",
             "ACCESS_MODE=private",
-            "LARGE_FILE_UPLOADER=gofile",
+            "LARGE_FILE_UPLOADER=split",
             "PROGRESS_INTERVAL_SEC=3.5",
             "",
         ]
@@ -251,16 +266,23 @@ class BotConfig:
     max_disk_gb: float = 30.0
     disk_reserve_gb: float = 2.0
     max_extract_gb: float = 20.0
-    max_concurrent_jobs: int = 1
+    max_concurrent_jobs: int = 3
+    max_user_concurrent_jobs: int = 1
     fast_transfer_workers: int = 10
     fast_transfer_sockets: int = 4
     cpu_auto_detected: bool = False
     ram_auto_detected: bool = False
     disk_auto_detected: bool = False
+    detected_cpu_threads: int = 0
+    detected_ram_gb: float = 0.0
+    detected_disk_gb: float = 0.0
+    cpu_limit_mode: str = "auto"
+    ram_limit_mode: str = "auto"
+    disk_limit_mode: str = "auto"
 
     default_access_mode: str = "private"
 
-    large_file_uploader: str = "gofile"
+    large_file_uploader: str = "split"
     gofile_token: str = ""
     public_download_base_url: str = ""
     direct_link_host: str = "0.0.0.0"
@@ -338,9 +360,9 @@ class BotConfig:
                 "Crea el archivo .env en el Administrador de Archivos de panel.plugged.host."
             )
 
-        uploader = _env_str("LARGE_FILE_UPLOADER", "gofile").lower()
-        if uploader not in {"gofile", "buzzheavier", "direct_http"}:
-            uploader = "gofile"
+        uploader = _env_str("LARGE_FILE_UPLOADER", "split").lower()
+        if uploader not in {"split", "direct_http", "gofile", "buzzheavier"}:
+            uploader = "split"
 
         access_mode = _env_str("ACCESS_MODE", "private").lower()
         if access_mode not in {"private", "public"}:
@@ -354,7 +376,7 @@ class BotConfig:
             max_threads = detected_threads
             cpu_auto = True
         else:
-            max_threads = max(1, min(16, _env_int("MAX_CPU_THREADS", 5)))
+            max_threads = max(1, min(32, _env_int("MAX_CPU_THREADS", 6)))
             cpu_auto = False
 
         if detected_ram is not None:
@@ -374,8 +396,8 @@ class BotConfig:
             max_disk_gb = max(5.0, _env_float("MAX_DISK_GB", 30.0))
             disk_auto = False
 
-        # Ejecución estrictamente secuencial (1 trabajo a la vez) para evitar ráfagas paralelas.
-        max_concurrent = 1
+        max_concurrent = max(1, min(12, _env_int("MAX_CONCURRENT_JOBS", 3)))
+        max_user_concurrent = max(1, min(12, _env_int("MAX_USER_CONCURRENT_JOBS", 1)))
 
         try:
             public_base_url = normalize_public_base_url(_env_str("PUBLIC_DOWNLOAD_BASE_URL"))
@@ -395,14 +417,21 @@ class BotConfig:
             max_cpu_threads=max_threads,
             max_ram_gb=max_ram_gb,
             max_disk_gb=max_disk_gb,
-            disk_reserve_gb=max(0.5, _env_float("DISK_RESERVE_GB", 2.0)),
+            disk_reserve_gb=max(0.25, _env_float("DISK_RESERVE_GB", 2.0)),
             max_extract_gb=max(1.0, _env_float("MAX_EXTRACT_GB", 20.0)),
             max_concurrent_jobs=max_concurrent,
+            max_user_concurrent_jobs=max_user_concurrent,
             fast_transfer_workers=max(2, min(16, _env_int("FAST_TRANSFER_WORKERS", 10))),
             fast_transfer_sockets=max(1, min(5, _env_int("FAST_TRANSFER_SOCKETS", 4))),
             cpu_auto_detected=cpu_auto,
             ram_auto_detected=ram_auto,
             disk_auto_detected=disk_auto,
+            detected_cpu_threads=detected_threads or max_threads,
+            detected_ram_gb=round(detected_ram if detected_ram is not None else max_ram_gb, 2),
+            detected_disk_gb=round(detected_disk if detected_disk is not None else max_disk_gb, 1),
+            cpu_limit_mode="auto" if cpu_auto else "manual",
+            ram_limit_mode="auto" if ram_auto else "manual",
+            disk_limit_mode="auto" if disk_auto else "manual",
             default_access_mode=access_mode,
             large_file_uploader=uploader,
             gofile_token=_env_str("GOFILE_TOKEN"),
@@ -432,3 +461,88 @@ class BotConfig:
             agent_log_max_mb=max(0.25, min(20.0, _env_float("AGENT_LOG_MAX_MB", 2.0))),
             agent_api_enabled=_env_bool("AGENT_API_ENABLED", False),
         )
+
+
+def apply_runtime_settings_to_config(config: BotConfig, settings: dict[str, str]) -> None:
+    """Sincroniza en vivo los ajustes y límites exactos guardados en SQLite sobre BotConfig."""
+    if not settings:
+        return
+
+    cpu_mode = str(settings.get("cpu_limit_mode", config.cpu_limit_mode or "auto")).strip().lower()
+    if cpu_mode in {"auto", "manual"}:
+        config.cpu_limit_mode = cpu_mode
+        config.cpu_auto_detected = cpu_mode == "auto"
+
+    ram_mode = str(settings.get("ram_limit_mode", config.ram_limit_mode or "auto")).strip().lower()
+    if ram_mode in {"auto", "manual"}:
+        config.ram_limit_mode = ram_mode
+        config.ram_auto_detected = ram_mode == "auto"
+
+    disk_mode = str(settings.get("disk_limit_mode", config.disk_limit_mode or "auto")).strip().lower()
+    if disk_mode in {"auto", "manual"}:
+        config.disk_limit_mode = disk_mode
+        config.disk_auto_detected = disk_mode == "auto"
+
+    raw_threads = str(settings.get("max_threads", "") or "").strip()
+    if raw_threads:
+        try:
+            config.max_cpu_threads = max(1, min(32, int(raw_threads)))
+        except ValueError:
+            pass
+
+    raw_jobs = str(settings.get("max_concurrent_jobs", "") or "").strip()
+    if raw_jobs:
+        try:
+            config.max_concurrent_jobs = max(1, min(12, int(raw_jobs)))
+        except ValueError:
+            pass
+
+    raw_user_jobs = str(settings.get("max_user_concurrent_jobs", "") or "").strip()
+    if raw_user_jobs:
+        try:
+            config.max_user_concurrent_jobs = max(1, min(12, int(raw_user_jobs)))
+        except ValueError:
+            pass
+
+    raw_ram = str(settings.get("max_ram_gb", "") or "").strip()
+    if raw_ram:
+        try:
+            config.max_ram_gb = round(max(0.5, min(512.0, float(raw_ram))), 2)
+        except ValueError:
+            pass
+
+    raw_disk = str(settings.get("max_disk_gb", "") or "").strip()
+    if raw_disk:
+        try:
+            config.max_disk_gb = round(max(5.0, min(100000.0, float(raw_disk))), 1)
+        except ValueError:
+            pass
+
+    raw_reserve = str(settings.get("disk_reserve_gb", "") or "").strip()
+    if raw_reserve:
+        try:
+            config.disk_reserve_gb = round(max(0.25, min(500.0, float(raw_reserve))), 2)
+        except ValueError:
+            pass
+
+    raw_extract = str(settings.get("max_extract_gb", "") or "").strip()
+    if raw_extract:
+        try:
+            config.max_extract_gb = round(max(1.0, min(1000.0, float(raw_extract))), 1)
+        except ValueError:
+            pass
+
+    raw_uploader = str(settings.get("large_file_uploader", "") or "").strip().lower()
+    if raw_uploader in {"split", "direct_http", "gofile", "buzzheavier"}:
+        config.large_file_uploader = raw_uploader
+
+    raw_access = str(settings.get("access_mode", "") or "").strip().lower()
+    if raw_access in {"private", "public"}:
+        config.default_access_mode = raw_access
+
+    raw_dump = str(settings.get("dump_chat_id", "") or "").strip()
+    if raw_dump:
+        try:
+            config.dump_chat_id = int(raw_dump)
+        except ValueError:
+            pass

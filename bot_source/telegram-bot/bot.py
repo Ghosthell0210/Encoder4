@@ -73,7 +73,7 @@ asyncio.set_event_loop(_MAIN_LOOP)
 from hydrogram import Client, idle
 from hydrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
-from config import BotConfig
+from config import BotConfig, apply_runtime_settings_to_config
 from core import net_guard
 from core.archive_tools import cleanup_expired_workspace_files
 from core.console_commands import console_command_loop
@@ -163,6 +163,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
 OWNER_BOT_COMMANDS: list[BotCommand] = [
     *USER_BOT_COMMANDS,
     BotCommand("admin", "Centro de administración y servidor"),
+    BotCommand("limites", "Ajustar límites exactos (RAM, CPU, disco, cola)"),
     BotCommand("live", "Monitor de CPU, RAM y trabajos en vivo"),
     BotCommand("usage", "Consumo real de recursos por trabajo"),
     BotCommand("logs", "Ver últimos registros o bot.log"),
@@ -313,6 +314,7 @@ async def main() -> None:
         default_max_threads=config.max_cpu_threads,
         default_uploader=config.large_file_uploader,
     )
+    apply_runtime_settings_to_config(config, await db.get_all_settings())
 
     net_guard.get_net_guard().configure_limits(
         min_delay_sec=config.domain_min_delay_sec,
@@ -514,7 +516,9 @@ async def main() -> None:
         user_session.status_label(),
     )
     logger.info(
-        "Perfil de red: 1 trabajo a la vez | MTProto máx %d socket(s) / %d en vuelo | HTTP máx 6 rangos / 8 fragmentos | Torrents P2P=DESACTIVADOS",
+        "Perfil de red: %d trabajo(s) simultáneos (máx %d/usuario) | MTProto máx %d socket(s) / %d en vuelo | HTTP máx 6 rangos / 8 fragmentos | Torrents P2P=DESACTIVADOS",
+        queue_mgr.concurrency_limit,
+        getattr(config, "max_user_concurrent_jobs", 1),
         config.fast_transfer_sockets,
         config.fast_transfer_workers,
     )

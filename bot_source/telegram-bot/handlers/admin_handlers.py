@@ -7,17 +7,25 @@ import contextlib
 from datetime import datetime, timezone
 import json
 import logging
+import os
+import re
 import secrets
 import shutil
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hydrogram import Client, filters
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from config import BotConfig
+from config import (
+    BotConfig,
+    _detect_cgroup_cpu_threads,
+    _detect_cgroup_ram_gb,
+    _detect_disk_gb,
+    apply_runtime_settings_to_config,
+)
 from core import net_guard
 from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
@@ -44,6 +52,7 @@ from core.resource_monitor import quick_owner_telemetry, recommended_panel_specs
 from core.ui_helpers import (
     DIVIDER,
     build_admin_keyboard,
+    build_admin_limits_keyboard,
     build_restart_confirm_keyboard,
     human_duration,
     human_size,
@@ -60,7 +69,131 @@ if TYPE_CHECKING:
 logger = logging.getLogger("hydrocompress.admin_handlers")
 
 
-from typing import Any
+def parse_exact_limits_text(raw_text: str, *, active_field: str = "") -> dict[str, Any]:
+    """Interpreta entradas exactas del dueño como '10gb ram 6 cpu 50gb disco cola 3' o un número puntual."""
+    txt = (raw_text or "").strip()
+    if not txt:
+        raise ValueError("Envía al menos un valor numérico o 'auto'.")
+
+    low = txt.lower()
+    if re.fullmatch(r"(?:auto|reset|restablecer|automatico|automático)", low):
+        return {"reset_auto": True}
+
+    out: dict[str, Any] = {}
+    bare_num = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:gb|gib|cpu|cpus|hilos?|cores?)?", low)
+    if bare_num and active_field in {"ram", "cpu", "disk", "cola", "usuario", "reserva", "extraccion"}:
+        val = float(bare_num.group(1).replace(",", "."))
+        if active_field == "ram":
+            out["max_ram_gb"] = round(max(0.5, min(512.0, val)), 2)
+        elif active_field == "cpu":
+            out["max_cpu_threads"] = max(1, min(32, int(round(val))))
+        elif active_field == "disk":
+            out["max_disk_gb"] = round(max(5.0, min(100000.0, val)), 1)
+        elif active_field == "cola":
+            out["max_concurrent_jobs"] = max(1, min(12, int(round(val))))
+        elif active_field == "usuario":
+            out["max_user_concurrent_jobs"] = max(1, min(12, int(round(val))))
+        elif active_field == "reserva":
+            out["disk_reserve_gb"] = round(max(0.25, min(500.0, val)), 2)
+        elif active_field == "extraccion":
+            out["max_extract_gb"] = round(max(1.0, min(1000.0, val)), 1)
+        return out
+
+    _SIZE_KEY_MAP = {
+        "ram": "max_ram_gb",
+        "mem": "max_ram_gb",
+        "memoria": "max_ram_gb",
+        "disco": "max_disk_gb",
+        "disk": "max_disk_gb",
+        "hdd": "max_disk_gb",
+        "ssd": "max_disk_gb",
+        "espacio": "max_disk_gb",
+        "reserva": "disk_reserve_gb",
+        "reserve": "disk_reserve_gb",
+        "extraccion": "max_extract_gb",
+        "extracción": "max_extract_gb",
+        "extract": "max_extract_gb",
+    }
+    _COUNT_KEY_MAP = {
+        "cpu": "max_cpu_threads",
+        "cpus": "max_cpu_threads",
+        "hilo": "max_cpu_threads",
+        "hilos": "max_cpu_threads",
+        "thread": "max_cpu_threads",
+        "threads": "max_cpu_threads",
+        "core": "max_cpu_threads",
+        "cores": "max_cpu_threads",
+        "nucleo": "max_cpu_threads",
+        "núcleo": "max_cpu_threads",
+        "nucleos": "max_cpu_threads",
+        "núcleos": "max_cpu_threads",
+        "cola": "max_concurrent_jobs",
+        "concurrencia": "max_concurrent_jobs",
+        "simultaneo": "max_concurrent_jobs",
+        "simultáneo": "max_concurrent_jobs",
+        "simultaneos": "max_concurrent_jobs",
+        "simultáneos": "max_concurrent_jobs",
+        "job": "max_concurrent_jobs",
+        "jobs": "max_concurrent_jobs",
+        "trabajo": "max_concurrent_jobs",
+        "trabajos": "max_concurrent_jobs",
+        "usuario": "max_user_concurrent_jobs",
+        "usuarios": "max_user_concurrent_jobs",
+        "usr": "max_user_concurrent_jobs",
+    }
+
+    def _assign(target: str, num_raw: str) -> None:
+        num = float(num_raw.replace(",", "."))
+        if target == "max_ram_gb":
+            out[target] = round(max(0.5, min(512.0, num)), 2)
+        elif target == "max_cpu_threads":
+            out[target] = max(1, min(32, int(round(num))))
+        elif target == "max_disk_gb":
+            out[target] = round(max(5.0, min(100000.0, num)), 1)
+        elif target == "disk_reserve_gb":
+            out[target] = round(max(0.25, min(500.0, num)), 2)
+        elif target == "max_extract_gb":
+            out[target] = round(max(1.0, min(1000.0, num)), 1)
+        elif target == "max_concurrent_jobs":
+            out[target] = max(1, min(12, int(round(num))))
+        elif target == "max_user_concurrent_jobs":
+            out[target] = max(1, min(12, int(round(num))))
+
+    pair_re = re.compile(
+        r"(?P<val_first>\d+(?:[.,]\d+)?)\s*"
+        r"(?:(?P<unit_first>gb|gib)\s*(?:de\s*)?(?P<key_after_unit>ram|mem(?:oria)?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract)\b"
+        r"|(?:de\s*|en\s*|por\s*)?(?P<key_after_num>cpus?|hilos?|threads?|cores?|n[uú]cleos?|en\s*cola|cola|trabajos?\s*simult[aá]neos?|trabajos?|jobs?|por\s*usuario|usuario|usr|ram|disco|disk)\b)"
+        r"|(?P<key_first>por[_\s-]*usuario|max[_\s-]*(?:user|usr)|usuario|usr|ram|mem(?:oria)?|cpus?|hilos?|threads?|cores?|n[uú]cleos?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract|cola|concurrencia|simult[aá]neos?|jobs?|trabajos?)"
+        r"\s*(?:[:=]|es|de)?\s*(?P<val_after>\d+(?:[.,]\d+)?)\s*(?:gb|gib|cpus?|hilos?|cores?)?",
+        flags=re.IGNORECASE,
+    )
+
+    for m in pair_re.finditer(low):
+        if m.group("val_first") is not None:
+            raw_k = (m.group("key_after_unit") or m.group("key_after_num") or "").strip()
+            raw_v = m.group("val_first")
+        else:
+            raw_k = (m.group("key_first") or "").strip()
+            raw_v = m.group("val_after") or ""
+
+        k_norm = re.sub(r"[\s_-]+", " ", raw_k)
+        if any(tok in k_norm for tok in ("usuario", "max user", "max usr", "usr")):
+            _assign("max_user_concurrent_jobs", raw_v)
+            continue
+        if "en cola" in k_norm:
+            _assign("max_concurrent_jobs", raw_v)
+            continue
+        first_word = k_norm.split()[0] if k_norm else ""
+        target = _SIZE_KEY_MAP.get(first_word) or _COUNT_KEY_MAP.get(first_word)
+        if target:
+            _assign(target, raw_v)
+
+    if not out:
+        raise ValueError(
+            "No entendí los límites. Ejemplo: `10gb ram 6 cpu 50gb disco cola 3 usuario 1` o `auto`."
+        )
+    return out
+
 
 def register_admin_handlers(
     app: Client,
@@ -80,16 +213,33 @@ def register_admin_handlers(
         user = msg_or_cb.from_user
         return bool(user and user.id == config.owner_id)
 
+    initial_cpu_cap = max(
+        int(getattr(config, "detected_cpu_threads", 0) or 0),
+        int(getattr(config, "max_cpu_threads", 1) or 1),
+        min(32, int(os.cpu_count() or 1)),
+        1,
+    )
+
+    def _effective_cpu_cap() -> int:
+        return max(initial_cpu_cap, int(getattr(config, "max_cpu_threads", 1) or 1), 1)
+
     async def _render_admin_panel() -> tuple[str, object]:
         settings = await db.get_all_settings()
+        apply_runtime_settings_to_config(config, settings)
         access_mode = settings.get("access_mode", "private")
         max_jobs = int(settings.get("max_concurrent_jobs", str(queue_mgr.concurrency_limit)))
+        max_user_jobs = int(settings.get("max_user_concurrent_jobs", str(getattr(config, "max_user_concurrent_jobs", 1))))
         threads = int(settings.get("max_threads", str(config.max_cpu_threads)))
         uploader = settings.get("large_file_uploader", config.large_file_uploader)
         alerts = settings.get("error_alerts", "1") == "1"
 
-        active, pending = queue_mgr.get_queue_snapshot()
-        telem = quick_owner_telemetry(config.work_dir, queue_mgr.threads_per_job())
+        active, pending = (
+            queue_mgr.get_queue_snapshot()
+            if hasattr(queue_mgr, "get_queue_snapshot")
+            else ([], [])
+        )
+        t_per_job = queue_mgr.threads_per_job() if hasattr(queue_mgr, "threads_per_job") else threads
+        telem = quick_owner_telemetry(config.work_dir, t_per_job)
         heals = self_healer.stats.internal_restarts if self_healer else 0
         restarts = self_healer.stats.process_restarts if self_healer else 0
         px_summary = net_guard.get_net_guard().proxy_status_summary()
@@ -101,6 +251,17 @@ def register_admin_handlers(
 
         net_snap = await asyncio.to_thread(collect_antiflood_snapshot, config, queue_mgr)
         tg_badge = "TgCrypto OK" if net_snap["tgcrypto_active"] else "TgCrypto FALTA"
+
+        ram_gb = float(getattr(config, "max_ram_gb", 4.0) or 4.0)
+        disk_gb = float(getattr(config, "max_disk_gb", 30.0) or 30.0)
+        res_gb = float(getattr(config, "disk_reserve_gb", 2.0) or 2.0)
+        cpu_mode = "Manual" if str(getattr(config, "cpu_limit_mode", "auto")) == "manual" else "Auto"
+        ram_mode = "Exacto" if str(getattr(config, "ram_limit_mode", "auto")) == "manual" else "Auto"
+        disk_mode = "Exacto" if str(getattr(config, "disk_limit_mode", "auto")) == "manual" else "Auto"
+        ram_budget_bytes = int(ram_gb * (1024**3))
+        ram_pct = (telem.bot_ram_bytes / ram_budget_bytes * 100.0) if ram_budget_bytes > 0 else 0.0
+        active_users = len({getattr(j, "user_id", 0) for j in active})
+        pending_users = len({getattr(j, "user_id", 0) for j in pending})
 
         http_line = "Apagado"
         if direct_store is not None and hasattr(direct_store, "status_summary"):
@@ -119,10 +280,11 @@ def register_admin_handlers(
             "🛠️ **Panel de Administración · HydroCompress**\n"
             f"`{DIVIDER}`\n"
             f"├ **Acceso:** `{'Público' if access_mode == 'public' else 'Privado (lista blanca)'}`\n"
-            f"├ **Cola:** `{len(active)}/{max_jobs} activos` · `{len(pending)} en espera`\n"
-            f"├ **CPU:** `{telem.cpu_pct:.1f}%` (`{threads} hilos`) · **Bot RAM:** `{human_size(telem.bot_ram_bytes)}`\n"
+            f"├ **Cola:** `{len(active)}/{max_jobs} activos` (`{active_users} usr`) · `{len(pending)} en espera` (`{pending_users} usr`) · `Máx/usr: {max_user_jobs}`\n"
+            f"├ **CPU:** `{telem.cpu_pct:.1f}%` · `{threads}/{_effective_cpu_cap()} hilos` (`{cpu_mode}`)\n"
+            f"├ **RAM Bot:** `{human_size(telem.bot_ram_bytes)} / {ram_gb:g} GiB` (`{ram_pct:.1f}%` · `{ram_mode}`)\n"
             f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
-            f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
+            f"├ **Disco:** `{human_size(telem.disk_free_bytes)} libre` · Tope `{disk_gb:g} GiB` (`{disk_mode}` · Reserva `{res_gb:g} GiB`)\n"
             f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · P2P=OFF (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
             f"├ **Servidor HTTP /ls:** `{safe_code(http_line, 64)}`\n"
@@ -132,6 +294,123 @@ def register_admin_handlers(
         )
         kb = build_admin_keyboard(access_mode, max_jobs, threads, uploader, alerts)
         return text, kb
+
+    async def _render_limits_view(note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+        settings = await db.get_all_settings()
+        apply_runtime_settings_to_config(config, settings)
+        ram_gb = float(getattr(config, "max_ram_gb", 4.0) or 4.0)
+        cpu_threads = int(getattr(config, "max_cpu_threads", 1) or 1)
+        disk_gb = float(getattr(config, "max_disk_gb", 30.0) or 30.0)
+        reserve_gb = float(getattr(config, "disk_reserve_gb", 2.0) or 2.0)
+        extract_gb = float(getattr(config, "max_extract_gb", 20.0) or 20.0)
+        max_jobs = int(settings.get("max_concurrent_jobs", str(getattr(queue_mgr, "concurrency_limit", 3))))
+        max_user_jobs = int(settings.get("max_user_concurrent_jobs", str(getattr(config, "max_user_concurrent_jobs", 1))))
+
+        telem = quick_owner_telemetry(config.work_dir, cpu_threads)
+        ram_mode = "EXACTO" if str(getattr(config, "ram_limit_mode", "auto")) == "manual" else "AUTO"
+        cpu_mode = "EXACTO" if str(getattr(config, "cpu_limit_mode", "auto")) == "manual" else "AUTO"
+        disk_mode = "EXACTO" if str(getattr(config, "disk_limit_mode", "auto")) == "manual" else "AUTO"
+        ram_budget_bytes = int(ram_gb * (1024**3))
+        ram_pct = (telem.bot_ram_bytes / ram_budget_bytes * 100.0) if ram_budget_bytes > 0 else 0.0
+
+        lines = [
+            "🎛️ **Límites Exactos & Hardware del Bot**",
+            f"`{DIVIDER}`",
+            f"├ **RAM Asignada (`{ram_mode}`):** `{ram_gb:g} GiB` *(Bot actual: `{human_size(telem.bot_ram_bytes)}` · `{ram_pct:.1f}%`)*",
+            f"├ **CPUs / Hilos (`{cpu_mode}`):** `{cpu_threads}` (`{cpu_threads * 100}%` · Detectados: `{_effective_cpu_cap()}`)",
+            f"├ **Disco Asignado (`{disk_mode}`):** `{disk_gb:g} GiB` *(Reserva segura: `{reserve_gb:g} GiB`)*",
+            f"├ **Máx. Extracción Archivos:** `{extract_gb:g} GiB`",
+            f"├ **Cola Simultánea Global:** `{max_jobs}` trabajo(s) a la vez",
+            f"└ **Máx. Simultáneos por Usuario:** `{max_user_jobs}` *(reparto justo multiusuario)*",
+            "",
+            "💡 _Pulsa un botón o usa `/limites 10gb ram 6 cpu 50gb disco cola 3` para fijar cifras exactas (o `/limites auto`)._",
+        ]
+        if note:
+            lines.append(f"\n✅ {note}")
+        kb = build_admin_limits_keyboard(
+            ram_gb=ram_gb,
+            cpu_threads=cpu_threads,
+            disk_gb=disk_gb,
+            reserve_gb=reserve_gb,
+            extract_gb=extract_gb,
+            max_jobs=max_jobs,
+            max_user_jobs=max_user_jobs,
+        )
+        return "\n".join(lines), kb
+
+    async def _apply_limits_payload(parsed: dict[str, Any]) -> str:
+        nonlocal initial_cpu_cap
+        if parsed.get("reset_auto"):
+            det_cpu = _detect_cgroup_cpu_threads() or initial_cpu_cap or 6
+            det_ram = _detect_cgroup_ram_gb() or float(getattr(config, "detected_ram_gb", 4.0) or 4.0)
+            det_disk = _detect_disk_gb(config.work_dir, config.links_dir) or float(getattr(config, "detected_disk_gb", 30.0) or 30.0)
+            initial_cpu_cap = max(initial_cpu_cap, det_cpu)
+            updates = {
+                "cpu_limit_mode": "auto",
+                "ram_limit_mode": "auto",
+                "disk_limit_mode": "auto",
+                "max_threads": str(det_cpu),
+                "max_ram_gb": f"{round(max(0.5, det_ram), 2):g}",
+                "max_disk_gb": f"{round(max(5.0, det_disk), 1):g}",
+                "disk_reserve_gb": "2",
+                "max_extract_gb": "20",
+                "max_concurrent_jobs": "3",
+                "max_user_concurrent_jobs": "1",
+            }
+            for k, v in updates.items():
+                await db.set_setting(k, v)
+            apply_runtime_settings_to_config(config, updates)
+            if hasattr(queue_mgr, "set_concurrency_limit"):
+                await queue_mgr.set_concurrency_limit(3, persist=False)
+            else:
+                queue_mgr.concurrency_limit = 3
+            return f"Modo automático restaurado ({det_cpu} CPU · {det_ram:g} GiB RAM · {det_disk:g} GiB Disco · Cola 3)."
+
+        changed_parts: list[str] = []
+        updates_map: dict[str, str] = {}
+        if "max_ram_gb" in parsed:
+            v = float(parsed["max_ram_gb"])
+            updates_map["max_ram_gb"] = f"{v:g}"
+            updates_map["ram_limit_mode"] = "manual"
+            changed_parts.append(f"RAM={v:g} GB")
+        if "max_cpu_threads" in parsed:
+            v_int = int(parsed["max_cpu_threads"])
+            initial_cpu_cap = max(initial_cpu_cap, v_int)
+            updates_map["max_threads"] = str(v_int)
+            updates_map["cpu_limit_mode"] = "manual"
+            changed_parts.append(f"CPU={v_int}")
+        if "max_disk_gb" in parsed:
+            v = float(parsed["max_disk_gb"])
+            updates_map["max_disk_gb"] = f"{v:g}"
+            updates_map["disk_limit_mode"] = "manual"
+            changed_parts.append(f"Disco={v:g} GB")
+        if "disk_reserve_gb" in parsed:
+            v = float(parsed["disk_reserve_gb"])
+            updates_map["disk_reserve_gb"] = f"{v:g}"
+            changed_parts.append(f"Reserva={v:g} GB")
+        if "max_extract_gb" in parsed:
+            v = float(parsed["max_extract_gb"])
+            updates_map["max_extract_gb"] = f"{v:g}"
+            changed_parts.append(f"Extracción={v:g} GB")
+        if "max_concurrent_jobs" in parsed:
+            c_int = int(parsed["max_concurrent_jobs"])
+            updates_map["max_concurrent_jobs"] = str(c_int)
+            changed_parts.append(f"Cola={c_int}")
+        if "max_user_concurrent_jobs" in parsed:
+            u_int = int(parsed["max_user_concurrent_jobs"])
+            updates_map["max_user_concurrent_jobs"] = str(u_int)
+            changed_parts.append(f"Máx/Usuario={u_int}")
+
+        for k, v in updates_map.items():
+            await db.set_setting(k, v)
+        apply_runtime_settings_to_config(config, updates_map)
+        if "max_concurrent_jobs" in parsed:
+            c_val = int(parsed["max_concurrent_jobs"])
+            if hasattr(queue_mgr, "set_concurrency_limit"):
+                await queue_mgr.set_concurrency_limit(c_val, persist=False)
+            else:
+                queue_mgr.concurrency_limit = c_val
+        return "Actualizado: " + " · ".join(changed_parts)
 
     pending_restart_tokens: dict[str, float] = {}
 
@@ -204,16 +483,24 @@ def register_admin_handlers(
             bot_start_time=queue_mgr.bot_start_time,
             job_pids=queue_mgr.active_job_pids(),
         )
-        active, pending = queue_mgr.get_queue_snapshot()
+        active, pending = (
+            queue_mgr.get_queue_snapshot()
+            if hasattr(queue_mgr, "get_queue_snapshot")
+            else ([], [])
+        )
+        ram_gb = float(getattr(config, "max_ram_gb", 4.0) or 4.0)
+        ram_budget_bytes = int(ram_gb * (1024**3))
+        ram_pct = (snap.bot_tree_ram_bytes / ram_budget_bytes * 100.0) if ram_budget_bytes > 0 else 0.0
+        cpu_budget_pct = max(1, int(getattr(config, "max_cpu_threads", 1) or 1)) * 100
 
         lines = [
             "📡 **Monitor en Tiempo Real**",
             f"`{DIVIDER}`",
             f"├ **Uptime:** `{human_duration(snap.uptime_sec)}`",
-            f"├ **CPU Bot / Host:** `{snap.bot_tree_cpu_pct:.1f}%` / `{snap.host_cpu_pct:.1f}%`",
-            f"├ **RAM Bot / Host:** `{human_size(snap.bot_tree_ram_bytes)}` / `{human_size(snap.host_ram_used_bytes)} de {human_size(snap.host_ram_total_bytes)}`",
+            f"├ **CPU Bot / Límite:** `{snap.bot_tree_cpu_pct:.1f}% / {cpu_budget_pct}%` *(Host: `{snap.host_cpu_pct:.1f}%`)*",
+            f"├ **RAM Bot / Límite:** `{human_size(snap.bot_tree_ram_bytes)} / {ram_gb:g} GiB` (`{ram_pct:.1f}%` · Host `{human_size(snap.host_ram_used_bytes)}/{human_size(snap.host_ram_total_bytes)}`)",
             f"├ **Disco Temp / Libre:** `{human_size(snap.temp_disk_bytes)}` / `{human_size(snap.disk_free_bytes)}`",
-            f"└ **Cola:** `{len(active)} activos` · `{len(pending)} en espera`",
+            f"└ **Cola:** `{len(active)}/{queue_mgr.concurrency_limit} activos` · `{len(pending)} en espera`",
         ]
         if active:
             lines.append("\n⚙️ **Trabajos Activos:**")
@@ -392,13 +679,8 @@ def register_admin_handlers(
             disable_web_page_preview=True,
         )
 
-    @app.on_message(filters.command("update"))
-    async def cmd_update(_client: Client, message: Message) -> None:
-        if not await _is_owner(message):
-            return
-        raw_parts = (message.text or "").split(None, 1)
-        custom_note = raw_parts[1].strip() if len(raw_parts) >= 2 else ""
-        wait = await message.reply_text("🔄 **Descargando última versión desde GitHub...**")
+    async def _run_update_flow(reply_target: Message, custom_note: str = "") -> None:
+        wait = await safe_reply_text(reply_target, "🔄 **Descargando última versión desde GitHub...**")
         repo_root = Path.cwd()
         ok, msg, changed, summary = await pull_from_github_detailed(
             repo_root,
@@ -437,6 +719,31 @@ def register_admin_handlers(
                     await db.checkpoint(backup=True)
             await asyncio.sleep(0.8)
             await on_restart_requested()
+
+    @app.on_message(filters.command("update"))
+    async def cmd_update(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        raw_parts = (message.text or "").split(None, 1)
+        custom_note = raw_parts[1].strip() if len(raw_parts) >= 2 else ""
+        await _run_update_flow(message, custom_note=custom_note)
+
+    @app.on_message(filters.command(["limites", "limits"]))
+    async def cmd_limites(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        raw_parts = (message.text or "").split(None, 1)
+        if len(raw_parts) >= 2 and raw_parts[1].strip():
+            try:
+                parsed = parse_exact_limits_text(raw_parts[1].strip())
+                note = await _apply_limits_payload(parsed)
+                text, kb = await _render_limits_view(note=note)
+                await safe_reply_text(message, text, reply_markup=kb, disable_web_page_preview=True)
+            except ValueError as exc:
+                await safe_reply_text(message, f"⚠️ {safe_code(exc, 240)}")
+            return
+        text, kb = await _render_limits_view()
+        await safe_reply_text(message, text, reply_markup=kb, disable_web_page_preview=True)
 
     @app.on_message(filters.command(["restart", "reiniciar"]))
     async def cmd_restart(_client: Client, message: Message) -> None:
@@ -821,6 +1128,7 @@ def register_admin_handlers(
     history_state: dict[str, Any] = {"filter": "all", "query": "", "page": 0}
     history_search_until = 0.0
     restore_wait_until = 0.0
+    limits_prompt_state: dict[str, Any] = {"field": "", "until": 0.0}
     _hist_per_page = 6
 
     def _hist_filter_label(fk: str) -> str:
@@ -1025,6 +1333,26 @@ def register_admin_handlers(
         if not await _is_owner(message):
             return
         if not user_session.login_in_progress:
+            if time.monotonic() < float(limits_prompt_state.get("until") or 0.0):
+                raw_in = (message.text or "").strip()
+                if raw_in.lower() in {"cancelar", "cancel", "salir"}:
+                    limits_prompt_state["until"] = 0.0
+                    limits_prompt_state["field"] = ""
+                    await safe_reply_text(message, "❎ Edición de límites cancelada.")
+                    message.stop_propagation()
+                    return
+                active_f = str(limits_prompt_state.get("field") or "")
+                try:
+                    parsed = parse_exact_limits_text(raw_in, active_field=active_f)
+                    limits_prompt_state["until"] = 0.0
+                    limits_prompt_state["field"] = ""
+                    note = await _apply_limits_payload(parsed)
+                    text, kb = await _render_limits_view(note=note)
+                    await safe_reply_text(message, text, reply_markup=kb, disable_web_page_preview=True)
+                except ValueError as exc:
+                    await safe_reply_text(message, f"⚠️ {safe_code(exc, 240)}\n*(O escribe `cancelar`)*")
+                message.stop_propagation()
+                return
             if time.monotonic() < history_search_until:
                 history_search_until = 0.0
                 q_txt = (message.text or "").strip()[:60]
@@ -1068,30 +1396,136 @@ def register_admin_handlers(
             return
 
         action = (query.data or "").split(":", 1)[1]
+        try:
+            await _cb_admin_dispatch(_client, query, action)
+        except Exception as exc:
+            logger.warning("Error ejecutando callback admin '%s': %s", action, exc, exc_info=True)
+            with contextlib.suppress(Exception):
+                await query.answer(f"⚠️ Error en /admin: {str(exc)[:110]}", show_alert=True)
+
+    async def _cb_admin_dispatch(_client: Client, query: CallbackQuery, action: str) -> None:
+        nonlocal history_search_until, restore_wait_until
+        toast_msg = ""
         if action == "access":
             cur = await db.get_setting("access_mode", "private")
             nxt = "public" if cur == "private" else "private"
             await db.set_setting("access_mode", nxt)
+            config.default_access_mode = nxt
+            toast_msg = "Acceso: Público" if nxt == "public" else "Acceso: Privado"
         elif action == "jobs":
-            await db.set_setting("max_concurrent_jobs", "1")
-            queue_mgr.concurrency_limit = 1
-            await query.answer("Modo estricto activo: 1 trabajo a la vez (sin paralelo).", show_alert=False)
+            cur = int(await db.get_setting("max_concurrent_jobs", str(getattr(queue_mgr, "concurrency_limit", 3))))
+            max_cycle = max(6, min(12, _effective_cpu_cap()))
+            nxt = 1 if cur >= max_cycle else cur + 1
+            if hasattr(queue_mgr, "set_concurrency_limit"):
+                await queue_mgr.set_concurrency_limit(nxt)
+            else:
+                await db.set_setting("max_concurrent_jobs", str(nxt))
+                queue_mgr.concurrency_limit = nxt
+            config.max_concurrent_jobs = nxt
+            toast_msg = f"Concurrencia: {nxt} trabajo(s) simultáneos."
         elif action == "threads":
+            cap = _effective_cpu_cap()
             cur = int(await db.get_setting("max_threads", str(config.max_cpu_threads)))
-            nxt = 1 if cur >= config.max_cpu_threads else cur + 1
+            nxt = 1 if cur >= cap else cur + 1
             await db.set_setting("max_threads", str(nxt))
+            await db.set_setting("cpu_limit_mode", "manual")
             config.max_cpu_threads = nxt
+            config.cpu_limit_mode = "manual"
+            config.cpu_auto_detected = False
+            toast_msg = f"Hilos FFmpeg: {nxt}/{cap}"
         elif action == "uploader":
-            order = ["gofile", "buzzheavier", "direct_http", "split"]
+            order = ["split", "direct_http", "gofile", "buzzheavier"]
             cur = await db.get_setting("large_file_uploader", config.large_file_uploader)
             idx = (order.index(cur) + 1) % len(order) if cur in order else 0
-            await db.set_setting("large_file_uploader", order[idx])
+            nxt_up = order[idx]
+            await db.set_setting("large_file_uploader", nxt_up)
+            config.large_file_uploader = nxt_up
+            toast_msg = f"Subida >2GB: {nxt_up}"
         elif action == "alerts":
             cur = await db.get_setting("error_alerts", "1")
-            await db.set_setting("error_alerts", "0" if cur == "1" else "1")
+            nxt_al = "0" if cur == "1" else "1"
+            await db.set_setting("error_alerts", nxt_al)
+            toast_msg = "Alertas activadas." if nxt_al == "1" else "Alertas silenciadas."
+        elif action == "limits":
+            await query.answer()
+            text, kb = await _render_limits_view()
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_ram:"):
+            delta = float(action.split(":", 1)[1])
+            cur_r = float(await db.get_setting("max_ram_gb", str(getattr(config, "max_ram_gb", 4.0))))
+            nxt_r = round(max(0.5, min(512.0, cur_r + delta)), 2)
+            note = await _apply_limits_payload({"max_ram_gb": nxt_r})
+            await query.answer(f"RAM exacta: {nxt_r:g} GiB")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_cpu:"):
+            delta = int(action.split(":", 1)[1])
+            cur_c = int(await db.get_setting("max_threads", str(getattr(config, "max_cpu_threads", 1))))
+            nxt_c = max(1, min(32, cur_c + delta))
+            note = await _apply_limits_payload({"max_cpu_threads": nxt_c})
+            await query.answer(f"CPUs exactos: {nxt_c}")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_disk:"):
+            delta = float(action.split(":", 1)[1])
+            cur_d = float(await db.get_setting("max_disk_gb", str(getattr(config, "max_disk_gb", 30.0))))
+            nxt_d = round(max(5.0, min(100000.0, cur_d + delta)), 1)
+            note = await _apply_limits_payload({"max_disk_gb": nxt_d})
+            await query.answer(f"Disco exacto: {nxt_d:g} GiB")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_jobs:"):
+            delta = int(action.split(":", 1)[1])
+            cur_j = int(await db.get_setting("max_concurrent_jobs", str(getattr(queue_mgr, "concurrency_limit", 3))))
+            nxt_j = max(1, min(12, cur_j + delta))
+            note = await _apply_limits_payload({"max_concurrent_jobs": nxt_j})
+            await query.answer(f"Cola simultánea: {nxt_j}")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_ujobs:"):
+            delta = int(action.split(":", 1)[1])
+            cur_u = int(await db.get_setting("max_user_concurrent_jobs", str(getattr(config, "max_user_concurrent_jobs", 1))))
+            nxt_u = max(1, min(12, cur_u + delta))
+            note = await _apply_limits_payload({"max_user_concurrent_jobs": nxt_u})
+            await query.answer(f"Máx por usuario: {nxt_u}")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action == "lim_auto":
+            note = await _apply_limits_payload({"reset_auto": True})
+            await query.answer("Modo automático restaurado.")
+            text, kb = await _render_limits_view(note=note)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        elif action.startswith("lim_prompt:"):
+            field = action.split(":", 1)[1].strip().lower()
+            limits_prompt_state["field"] = "" if field == "batch" else field
+            limits_prompt_state["until"] = time.monotonic() + 120.0
+            await query.answer("Escribe el valor exacto en el chat.")
+            prompts = {
+                "ram": "🧠 Escribe la **RAM exacta en GB** asignada al bot *(ej. `10` o `10.5`, o `auto`)*:",
+                "cpu": "⚙️ Escribe la cantidad **exacta de CPUs/hilos** *(ej. `6`, o `auto`)*:",
+                "disk": "💾 Escribe el **Disco exacto en GB** asignado al bot *(ej. `50`, o `auto`)*:",
+                "cola": "📦 Escribe cuántos **trabajos simultáneos** permitir en cola *(ej. `3`)*:",
+                "usuario": "👤 Escribe el máximo de **trabajos simultáneos por usuario** cuando haya varios esperando *(ej. `1` o `2`)*:",
+                "reserva": "🛡️ Escribe la **reserva libre mínima en GB** del disco *(ej. `2`)*:",
+                "extraccion": "🗜️ Escribe el **límite máximo de extracción en GB** *(ej. `20`)*:",
+                "batch": (
+                    "✏️ **Escribe tus límites exactos en un mensaje:**\n"
+                    "• Ejemplo: `10gb ram 6 cpu 50gb disco cola 3 usuario 1`\n"
+                    "• También puedes escribir `auto` para volver a autodetección o `cancelar`."
+                ),
+            }
+            await safe_reply_text(query.message, prompts.get(field, prompts["batch"]))
+            return
         elif action == "purge":
             cnt = queue_mgr.purge_temps()
-            await query.answer(f"Purgados {cnt} elementos temporales.", show_alert=False)
+            toast_msg = f"Purgados {cnt} elementos temporales."
         elif action == "audit":
             if module_auditor is None:
                 await query.answer("Auditor no disponible.", show_alert=True)
@@ -1281,7 +1715,7 @@ def register_admin_handlers(
             return
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)
-            await cmd_update(_client, query.message)
+            await _run_update_flow(query.message, custom_note="")
             return
         elif action == "restart":
             await query.answer()
@@ -1306,6 +1740,5 @@ def register_admin_handlers(
             return
 
         text, kb = await _render_admin_panel()
-        with contextlib.suppress(Exception):
-            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
-        await query.answer()
+        await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        await query.answer(toast_msg or "Panel actualizado.")

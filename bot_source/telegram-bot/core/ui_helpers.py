@@ -1243,6 +1243,9 @@ def build_admin_keyboard(
                 InlineKeyboardButton(f"Subida >2GB: {uploader}", callback_data="adm:uploader"),
             ],
             [
+                InlineKeyboardButton("🎛️ Límites Exactos (RAM/CPU/Disco)", callback_data="adm:limits"),
+            ],
+            [
                 InlineKeyboardButton(alert_lbl, callback_data="adm:alerts"),
                 InlineKeyboardButton("🧪 Auditar Módulos", callback_data="adm:audit"),
             ],
@@ -1274,6 +1277,60 @@ def build_admin_keyboard(
             ],
             [
                 InlineKeyboardButton("🔁 Refrescar", callback_data="adm:refresh"),
+                InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+            ],
+        ]
+    )
+
+
+def build_admin_limits_keyboard(
+    *,
+    ram_gb: float,
+    cpu_threads: int,
+    disk_gb: float,
+    reserve_gb: float,
+    extract_gb: float,
+    max_jobs: int,
+    max_user_jobs: int,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("➖ 1GB RAM", callback_data="adm:lim_ram:-1"),
+                InlineKeyboardButton(f"🧠 RAM: {ram_gb:g} GB", callback_data="adm:lim_prompt:ram"),
+                InlineKeyboardButton("➕ 1GB RAM", callback_data="adm:lim_ram:+1"),
+            ],
+            [
+                InlineKeyboardButton("➖ 1 CPU", callback_data="adm:lim_cpu:-1"),
+                InlineKeyboardButton(f"⚙️ CPU: {cpu_threads}", callback_data="adm:lim_prompt:cpu"),
+                InlineKeyboardButton("➕ 1 CPU", callback_data="adm:lim_cpu:+1"),
+            ],
+            [
+                InlineKeyboardButton("➖ 5GB Disco", callback_data="adm:lim_disk:-5"),
+                InlineKeyboardButton(f"💾 Disco: {disk_gb:g} GB", callback_data="adm:lim_prompt:disk"),
+                InlineKeyboardButton("➕ 5GB Disco", callback_data="adm:lim_disk:+5"),
+            ],
+            [
+                InlineKeyboardButton("➖ Cola", callback_data="adm:lim_jobs:-1"),
+                InlineKeyboardButton(f"📦 Cola: {max_jobs}", callback_data="adm:lim_prompt:cola"),
+                InlineKeyboardButton("➕ Cola", callback_data="adm:lim_jobs:+1"),
+            ],
+            [
+                InlineKeyboardButton("➖ /Usr", callback_data="adm:lim_ujobs:-1"),
+                InlineKeyboardButton(f"👤 Máx/Usr: {max_user_jobs}", callback_data="adm:lim_prompt:usuario"),
+                InlineKeyboardButton("➕ /Usr", callback_data="adm:lim_ujobs:+1"),
+            ],
+            [
+                InlineKeyboardButton(f"🛡️ Reserva: {reserve_gb:g} GB", callback_data="adm:lim_prompt:reserva"),
+                InlineKeyboardButton(f"🗜️ Extrac: {extract_gb:g} GB", callback_data="adm:lim_prompt:extraccion"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Fijar todo por texto", callback_data="adm:lim_prompt:batch"),
+                InlineKeyboardButton("🤖 Volver a Auto", callback_data="adm:lim_auto"),
+            ],
+            [
+                InlineKeyboardButton("🔁 Refrescar", callback_data="adm:limits"),
+                InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"),
                 InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
             ],
         ]

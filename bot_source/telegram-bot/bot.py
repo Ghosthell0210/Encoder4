@@ -125,6 +125,7 @@ from sites.compucalitv import CompucaliTVHandler
 from sites.gatonplayseries import GatonplayseriesHandler
 from sites.dodi_site import DodiRepacksHandler
 from sites.gamezfull_site import GamezfullHandler
+from sites.lacartoons_site import LaCartoonsHandler
 from sites.mega_mkv import MegaMkvHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
@@ -480,6 +481,7 @@ async def main() -> None:
     register_site_handler(AnimeFLVHandler())
     register_site_handler(GamezfullHandler())
     register_site_handler(DodiRepacksHandler())
+    register_site_handler(LaCartoonsHandler())
 
     await direct_store.start()
     await app.start()

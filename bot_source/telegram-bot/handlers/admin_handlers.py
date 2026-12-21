@@ -40,6 +40,7 @@ from core.health_backup import (
     validate_and_merge_backup_payload,
     write_backup_json_temp,
 )
+from core.error_dossier import daily_error_log_path, read_daily_error_summary
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import (
     ModuleAuditor,
@@ -476,6 +477,26 @@ def register_admin_handlers(
         row.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
         return InlineKeyboardMarkup([row])
 
+    def _admin_logs_kb(*, errors_view: bool = False) -> InlineKeyboardMarkup:
+        refresh_cb = "adm:logs_err" if errors_view else "adm:logs"
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📄 Descargar Errores Hoy", callback_data="adm:logs_errdoc"),
+                    InlineKeyboardButton("🧾 Ver Errores Hoy", callback_data="adm:logs_err"),
+                ],
+                [
+                    InlineKeyboardButton("📜 Ver bot.log", callback_data="adm:logs"),
+                    InlineKeyboardButton("📥 Descargar bot.log", callback_data="adm:logs_botdoc"),
+                ],
+                [
+                    InlineKeyboardButton("🔁 Refrescar", callback_data=refresh_cb),
+                    InlineKeyboardButton("🛠️ Centro Admin", callback_data="adm:refresh"),
+                    InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
+                ],
+            ]
+        )
+
     async def _render_live_text() -> str:
         snap = await sample_live_resources(
             work_dir=config.work_dir,
@@ -549,7 +570,17 @@ def register_admin_handlers(
             f"📜 **{label} (`data/bot.log`)**\n"
             f"`{DIVIDER}`\n"
             f"```\n{safe_tail}\n```\n"
-            "*(Comandos: `/logs file` para descargar · `/logs err` para errores)*"
+            "*(Comandos: `/logs errdoc` errores del día · `/logs hoy` resumen · `/logs file` bot.log)*"
+        )
+
+    def _render_daily_errors_text() -> str:
+        err_path, total, summary = read_daily_error_summary(config.data_dir, max_chars=2900, max_entries=6)
+        safe_sum = summary.replace("```", "'''")
+        return (
+            f"🧾 **Errores del Día (`{err_path.name}` · `{total}` registro/s)**\n"
+            f"`{DIVIDER}`\n"
+            f"```\n{safe_sum}\n```\n"
+            "*(Pulsa **📄 Descargar Errores Hoy** o usa `/logs errdoc` para bajar el archivo completo)*"
         )
 
     async def _render_users_text() -> str:
@@ -648,19 +679,37 @@ def register_admin_handlers(
         if not await _is_owner(message):
             return
         log_path = config.data_dir / "bot.log"
+        err_path = daily_error_log_path(config.data_dir)
         args = (message.text or "").split()[1:]
-        if args and args[0].lower() in {"file", "txt", "doc", "archivo"}:
+        sub = args[0].lower() if args else ""
+        if sub in {"errdoc", "erroresfile", "errfile", "hoyfile"}:
+            if not err_path.is_file():
+                await message.reply_text("✅ No hay errores registrados hoy en el dossier diario.")
+                return
+            await message.reply_document(
+                str(err_path),
+                caption=f"🧾 Dossier diario de errores, causas y procedimiento (`{err_path.name}`)",
+            )
+            return
+        if sub in {"hoy", "dossier", "causas"}:
+            await safe_reply_text(
+                message,
+                _render_daily_errors_text(),
+                reply_markup=_admin_logs_kb(errors_view=True),
+            )
+            return
+        if sub in {"file", "txt", "doc", "archivo"}:
             if not log_path.is_file():
                 await message.reply_text("📄 El archivo `bot.log` aún no existe.")
                 return
             await message.reply_document(str(log_path), caption="📄 Registro completo `data/bot.log`")
             return
 
-        errors_only = bool(args and args[0].lower() in {"err", "error", "errors", "errores"})
+        errors_only = bool(sub in {"err", "error", "errors", "errores"})
         await safe_reply_text(
             message,
             _render_logs_text(errors_only=errors_only),
-            reply_markup=_admin_sub_kb("adm:logs"),
+            reply_markup=_admin_logs_kb(errors_view=False),
         )
 
     @app.on_message(filters.command("audit"))
@@ -1576,8 +1625,35 @@ def register_admin_handlers(
             await safe_edit_text(
                 query.message,
                 _render_logs_text(errors_only=False),
-                reply_markup=_admin_sub_kb("adm:logs"),
+                reply_markup=_admin_logs_kb(errors_view=False),
             )
+            return
+        elif action == "logs_err":
+            await query.answer()
+            await safe_edit_text(
+                query.message,
+                _render_daily_errors_text(),
+                reply_markup=_admin_logs_kb(errors_view=True),
+            )
+            return
+        elif action == "logs_errdoc":
+            err_path = daily_error_log_path(config.data_dir)
+            if not err_path.is_file():
+                await query.answer("No hay errores registrados hoy todavía.", show_alert=True)
+                return
+            await query.answer("Enviando archivo de errores del día...")
+            await query.message.reply_document(
+                str(err_path),
+                caption=f"🧾 Dossier diario de errores, causas y procedimiento (`{err_path.name}`)",
+            )
+            return
+        elif action == "logs_botdoc":
+            log_path = config.data_dir / "bot.log"
+            if not log_path.is_file():
+                await query.answer("El archivo bot.log aún no existe.", show_alert=True)
+                return
+            await query.answer("Enviando bot.log...")
+            await query.message.reply_document(str(log_path), caption="📄 Registro completo `data/bot.log`")
             return
         elif action == "incidents":
             await query.answer()

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import timezone
 import html
 import inspect
 import logging
+from pathlib import Path
 import secrets
+import shutil
+import tempfile
 import time
 from typing import Any
 
@@ -112,6 +116,10 @@ def _format_live_status_text(
         lines.append(f"├ <b>Último cambio:</b> <code>{html.escape(state.last_switch_note)}</code> (#{state.switches})")
     if state.dvr_job_id:
         lines.append(f"├ <b>DVR paralelo:</b> 🔴 Grabando (<code>{html.escape(state.dvr_job_id)}</code>)")
+    if state.tg_recording:
+        lines.append("├ <b>Grabación TG:</b> 🔴 En curso (Horizontal)")
+    elif state.tg_record_note:
+        lines.append(f"├ <b>Grabación TG:</b> <code>{html.escape(state.tg_record_note)}</code>")
     if state.last_error and not state.active:
         lines.append(f"├ <b>Detalle:</b> <code>{html.escape(state.last_error[:140])}</code>")
     lines.append(
@@ -128,6 +136,7 @@ def build_futbol_live_keyboard(
     *,
     has_live_controls: bool = False,
     dvr_active: bool = False,
+    tg_recording: bool = False,
     stream_id: str = "",
 ) -> InlineKeyboardMarkup:
     sid_suf = f":{stream_id}" if stream_id else ""
@@ -142,6 +151,10 @@ def build_futbol_live_keyboard(
         else:
             rows.append([InlineKeyboardButton("🎥 Grabar DVR en paralelo", callback_data=f"fut:ldvr:{agenda_id}{sid_suf}")])
     if active:
+        if tg_recording:
+            rows.append([InlineKeyboardButton("⏹️ Detener grab. Telegram", callback_data=f"fut:ltgstop:{agenda_id}{sid_suf}")])
+        else:
+            rows.append([InlineKeyboardButton("⏺️ Grabar en Telegram", callback_data=f"fut:ltgrec:{agenda_id}{sid_suf}")])
         rows.append([InlineKeyboardButton("⏹️ Detener Transmisión Live", callback_data=f"fut:stop:{agenda_id}{sid_suf}")])
     rows.append([InlineKeyboardButton("⚽ Volver a Agenda", callback_data=f"fut:pg:{agenda_id}:0")])
     return InlineKeyboardMarkup(rows)
@@ -158,6 +171,7 @@ def _format_agenda_summary(
     rtmp_source_hint: str = "",
     target_tz: str = DEFAULT_FUTBOL_TIMEZONE,
     filter_query: str = "",
+    tg_autorecord: bool = False,
 ) -> str:
     if filter_query:
         matched_ids = {id(m) for m in filter_futbol_matches(matches, filter_query)}
@@ -178,6 +192,7 @@ def _format_agenda_summary(
     ]
     if rtmp_source_hint:
         lines.append(f"📡 Tu RTMP: <code>{html.escape(rtmp_source_hint)}</code>")
+    lines.append(f"⏺️ Auto-Grabación TG: <b>{'Activada' if tg_autorecord else 'Desactivada'}</b>")
     if filter_query:
         lines.append(f"🔎 Filtro activo: <code>{html.escape(filter_query[:40])}</code>")
     running_list = [s for s in (active_states or []) if s.active]
@@ -224,6 +239,7 @@ def build_futbol_agenda_keyboard(
     page: int = 0,
     live_active: bool = False,
     filter_query: str = "",
+    tg_autorecord: bool = False,
 ) -> InlineKeyboardMarkup:
     if filter_query:
         matched_set = {id(m) for m in filter_futbol_matches(matches, filter_query)}
@@ -263,6 +279,10 @@ def build_futbol_agenda_keyboard(
 
     ctrl_row: list[InlineKeyboardButton] = [
         InlineKeyboardButton("📺 Canales 24/7", callback_data=f"fut:ch24:{agenda_id}:0"),
+        InlineKeyboardButton(
+            "⏺️ Auto-Grab TG: ON" if tg_autorecord else "⚪ Auto-Grab TG: OFF",
+            callback_data=f"fut:tgautorec:{agenda_id}",
+        ),
         InlineKeyboardButton("🔄 Actualizar", callback_data=f"fut:refresh:{agenda_id}"),
     ]
     rows.append(ctrl_row)
@@ -458,6 +478,8 @@ def register_futbol_handlers(
     pending_futbol_prompts: dict[int, dict[str, Any]] = {}
     live_sessions: dict[str, dict[str, Any]] = {}
     live_watchers: dict[str, asyncio.Task[None]] = {}
+    live_record_collectors: dict[str, asyncio.Task[None]] = {}
+    forwarded_saved_msg_ids: set[int] = set()
 
     def _can_control_live(sess: dict[str, Any] | None, uid: int) -> bool:
         if uid == config.owner_id:
@@ -482,6 +504,15 @@ def register_futbol_handlers(
         if uid == config.owner_id and live_sessions:
             sid, sdict = next(reversed(list(live_sessions.items())))
             return sid, sdict
+        if st_match is not None and getattr(st_match, "active", False):
+            fallback_sess = {
+                "user_id": getattr(st_match, "user_id", 0) or config.owner_id,
+                "match_title": getattr(st_match, "match_title", "Transmisión en Vivo"),
+                "channel_name": getattr(st_match, "channel_name", "Live"),
+                "stream_id": st_match.stream_id,
+            }
+            live_sessions[st_match.stream_id] = fallback_sess
+            return st_match.stream_id, fallback_sess
         return "", None
 
     def _safe_default_channel_id() -> int:
@@ -585,6 +616,14 @@ def register_futbol_handlers(
     async def _get_futbol_tz() -> str:
         raw = (await db.get_setting("futbol_tz", DEFAULT_FUTBOL_TIMEZONE)).strip()
         return raw or DEFAULT_FUTBOL_TIMEZONE
+
+    async def _get_tg_autorecord() -> bool:
+        try:
+            raw_v = (await db.get_setting("futbol_tg_autorecord", "0")).strip().lower()
+            return raw_v in {"1", "true", "on", "si", "sí"}
+        except Exception as exc:
+            logger.warning("No se pudo leer futbol_tg_autorecord: %s", exc)
+            return False
 
     async def _resolve_auto_rtmp_channel(uid: int) -> tuple[int, str]:
         if (
@@ -787,10 +826,355 @@ def register_futbol_handlers(
             except Exception as exc:
                 logger.warning("No se pudo cerrar el directo RTMP del canal %s: %s", cid, exc)
 
+    async def _resolve_live_call_target(
+        uid: int,
+        sess: dict[str, Any] | None,
+    ) -> tuple[Any, Any, int, int, str]:
+        """Valida /login, resuelve el canal/chat del directo y devuelve `(u_client, call_obj, live_cid, delivery_cid, username)`."""
+        u_client = getattr(user_session, "client", None)
+        if not getattr(user_session, "is_connected", False) or u_client is None:
+            raise RuntimeError(
+                "No hay cuenta vinculada con /login. Conecta una cuenta administradora en /login para grabar en Telegram."
+            )
+
+        mkey = str((sess or {}).get("auto_meta_key") or f"u:{uid}")
+        meta = auto_live_metas.get(mkey) or {}
+        live_cid = int((sess or {}).get("live_chat_id") or meta.get("chat_id") or 0)
+        live_username = str((sess or {}).get("live_username") or meta.get("username") or "").strip()
+
+        resolved_cid, _resolved_title = await _resolve_auto_rtmp_channel(uid)
+        if not live_cid:
+            live_cid = resolved_cid
+        if not live_cid:
+            raise RuntimeError(
+                "No hay un canal identificable para esta transmisión RTMP. Configura /canal y usa Auto-Live con /login."
+            )
+
+        delivery_cid = int((sess or {}).get("tg_delivery_chat_id") or resolved_cid or live_cid)
+        from hydrogram import raw  # type: ignore
+
+        try:
+            peer = await u_client.resolve_peer(live_cid)
+        except Exception as peer_exc:
+            raise RuntimeError(_explain_groupcall_error(peer_exc)) from peer_exc
+
+        call_obj = None
+        try:
+            full = await u_client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+            call_obj = getattr(getattr(full, "full_chat", None), "call", None)
+        except Exception as ch_exc:
+            try:
+                basic_id = abs(int(live_cid))
+                full_b = await u_client.invoke(raw.functions.messages.GetFullChat(chat_id=basic_id))
+                call_obj = getattr(getattr(full_b, "full_chat", None), "call", None)
+            except Exception as grp_exc:
+                logger.warning("Fallo consultando videochat activo en %s (%s / %s)", live_cid, ch_exc, grp_exc)
+                raise RuntimeError(_explain_groupcall_error(ch_exc)) from grp_exc
+
+        if call_obj is None:
+            raise RuntimeError("No hay una transmisión RTMP/videochat activa en Telegram en este canal.")
+        return u_client, call_obj, live_cid, delivery_cid, live_username
+
+    def _msg_unix_ts(msg: Any) -> float:
+        raw_d = getattr(msg, "date", None)
+        if raw_d is None:
+            return 0.0
+        if isinstance(raw_d, (int, float)):
+            return float(raw_d)
+        if hasattr(raw_d, "timestamp"):
+            try:
+                if getattr(raw_d, "tzinfo", None) is None:
+                    return float(raw_d.replace(tzinfo=timezone.utc).timestamp())
+                return float(raw_d.timestamp())
+            except Exception:
+                return 0.0
+        return 0.0
+
+    def _build_delivered_msg_link(chat_id: int, username: str, msg_id: int) -> str:
+        if not msg_id:
+            return ""
+        clean_u = (username or "").strip().lstrip("@")
+        if clean_u:
+            return f"https://t.me/{clean_u}/{msg_id}"
+        cid_s = str(int(chat_id))
+        if cid_s.startswith("-100") and len(cid_s) > 4:
+            return f"https://t.me/c/{cid_s[4:]}/{msg_id}"
+        return ""
+
+    async def _get_latest_saved_msg_id(u_client: Any) -> int:
+        if not hasattr(u_client, "get_chat_history"):
+            return 0
+        try:
+            async for item in u_client.get_chat_history("me", limit=1):
+                return int(getattr(item, "id", 0) or 0)
+        except Exception as exc:
+            logger.warning("No se pudo inspeccionar Mensajes Guardados antes de grabar: %s", exc)
+        return 0
+
+    async def _start_tg_cloud_record(
+        uid: int,
+        stream_id: str,
+        sess: dict[str, Any],
+    ) -> None:
+        if sess.get("tg_record_active"):
+            return
+        u_client, call_obj, live_cid, delivery_cid, live_username = await _resolve_live_call_target(uid, sess)
+        from hydrogram import raw  # type: ignore
+
+        started_ts = int(time.time())
+        baseline_id = await _get_latest_saved_msg_id(u_client)
+        rec_title = str(sess.get("match_title") or "Transmisión en Vivo").strip()[:128] or "Transmisión en Vivo"
+
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                await u_client.invoke(
+                    raw.functions.phone.ToggleGroupCallRecord(
+                        call=call_obj,
+                        start=True,
+                        video=True,
+                        video_portrait=False,
+                        title=rec_title,
+                    )
+                )
+                last_exc = None
+                break
+            except Exception as rec_exc:
+                up = str(rec_exc).upper()
+                if "GROUPCALL_NOT_MODIFIED" in up:
+                    last_exc = None
+                    break
+                if any(tok in up for tok in ("VIDEO_WAIT", "NOT_READY", "NO_STREAM", "WAIT")) and attempt < 2:
+                    last_exc = rec_exc
+                    await asyncio.sleep(2.5)
+                    continue
+                last_exc = rec_exc
+                break
+
+        if last_exc is not None:
+            logger.warning("No se pudo iniciar grabación nativa TG en %s: %s", live_cid, last_exc)
+            raise RuntimeError(_explain_groupcall_error(last_exc)) from last_exc
+
+        sess["tg_record_active"] = True
+        sess["tg_record_started_at"] = started_ts
+        sess["tg_record_baseline_id"] = baseline_id
+        sess["live_chat_id"] = live_cid
+        sess["live_username"] = live_username
+        sess["tg_delivery_chat_id"] = delivery_cid
+        if hasattr(rtmp_manager, "set_tg_recording"):
+            rtmp_manager.set_tg_recording(True, "🔴 En curso (Horizontal)", stream_id=stream_id)
+
+    async def _collect_and_forward_tg_recording(
+        *,
+        u_client: Any,
+        stream_id: str,
+        started_ts: int,
+        baseline_id: int,
+        delivery_chat_id: int,
+        control_chat_id: int,
+        match_title: str,
+        channel_name: str,
+        live_username: str,
+    ) -> None:
+        delays = (2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 15.0, 20.0, 20.0, 25.0, 30.0, 30.0, 35.0)
+        found_msg: Any = None
+        try:
+            for wait_s in delays:
+                await asyncio.sleep(wait_s)
+                if not hasattr(u_client, "get_chat_history"):
+                    break
+                try:
+                    candidates: list[Any] = []
+                    async for msg in u_client.get_chat_history("me", limit=10):
+                        msg_id = int(getattr(msg, "id", 0) or 0)
+                        if msg_id <= 0 or msg_id in forwarded_saved_msg_ids:
+                            continue
+                        if not (getattr(msg, "video", None) or getattr(msg, "document", None)):
+                            continue
+                        msg_ts = _msg_unix_ts(msg)
+                        if (baseline_id > 0 and msg_id > baseline_id) or (msg_ts > 0 and msg_ts >= (started_ts - 15)):
+                            candidates.append(msg)
+                    if candidates:
+                        candidates.sort(key=lambda m: int(getattr(m, "id", 0) or 0), reverse=True)
+                        found_msg = candidates[0]
+                        break
+                except Exception as hist_exc:
+                    logger.warning("Error consultando Mensajes Guardados para grabación TG (%s): %s", stream_id, hist_exc)
+
+            if found_msg is None:
+                if hasattr(rtmp_manager, "set_tg_recording"):
+                    rtmp_manager.set_tg_recording(False, "Guardada en /login (esperando archivo)", stream_id=stream_id)
+                if control_chat_id:
+                    with contextlib.suppress(Exception):
+                        await app.send_message(
+                            control_chat_id,
+                            "⏳ <b>Grabación nativa de Telegram detenida</b>\n"
+                            f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
+                            "└ Telegram sigue procesando el video o lo dejó en <b>Mensajes Guardados</b> de tu cuenta <code>/login</code>.",
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+                return
+
+            found_id = int(getattr(found_msg, "id", 0) or 0)
+            forwarded_saved_msg_ids.add(found_id)
+            target_cid = int(delivery_chat_id or control_chat_id or 0)
+            cap_html = (
+                "🎥 <b>Grabación del Directo (Horizontal)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚽ <b>Partido:</b> {html.escape(match_title)}\n"
+                f"📡 <b>Señal:</b> <code>{html.escape(channel_name)}</code>"
+            )
+            sent_msg: Any = None
+            dest_used = target_cid
+
+            async def _deliver_to(dest_chat: int) -> Any:
+                if hasattr(u_client, "copy_message"):
+                    try:
+                        return await u_client.copy_message(
+                            chat_id=dest_chat,
+                            from_chat_id="me",
+                            message_id=found_id,
+                            caption=cap_html,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception as copy_exc:
+                        logger.warning("copy_message desde Mensajes Guardados hacia %s falló (%s); intentando reenvío vía bot.", dest_chat, copy_exc)
+                if hasattr(u_client, "download_media"):
+                    tmp_dir = Path(tempfile.mkdtemp(prefix="tg_rec_"))
+                    try:
+                        local_f = await u_client.download_media(found_msg, file_name=str(tmp_dir / "grabacion_live.mp4"))
+                        if local_f and Path(local_f).is_file():
+                            return await app.send_video(
+                                dest_chat,
+                                video=str(local_f),
+                                caption=cap_html,
+                                parse_mode=ParseMode.HTML,
+                                supports_streaming=True,
+                            )
+                    finally:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                return None
+
+            if target_cid:
+                sent_msg = await _deliver_to(target_cid)
+            if sent_msg is None and control_chat_id and control_chat_id != target_cid:
+                dest_used = control_chat_id
+                sent_msg = await _deliver_to(control_chat_id)
+
+            if sent_msg is not None:
+                if hasattr(rtmp_manager, "set_tg_recording"):
+                    rtmp_manager.set_tg_recording(False, "Entregado al canal ✅", stream_id=stream_id)
+                sent_id = int(getattr(sent_msg, "id", 0) or 0)
+                link_u = _build_delivered_msg_link(dest_used, live_username if dest_used == delivery_chat_id else "", sent_id)
+                if control_chat_id:
+                    notice = (
+                        "✅ <b>Grabación nativa de Telegram entregada</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        f"├ <b>Evento:</b> <code>{html.escape(match_title)}</code>\n"
+                        f"└ <b>Destino:</b> <code>{dest_used}</code>"
+                    )
+                    if link_u:
+                        notice += f"\n👉 <a href=\"{html.escape(link_u)}\">Ver video publicado</a>"
+                    with contextlib.suppress(Exception):
+                        await app.send_message(
+                            control_chat_id,
+                            notice,
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+            else:
+                if hasattr(rtmp_manager, "set_tg_recording"):
+                    rtmp_manager.set_tg_recording(False, "Solo en Mensajes Guardados", stream_id=stream_id)
+                if control_chat_id:
+                    with contextlib.suppress(Exception):
+                        await app.send_message(
+                            control_chat_id,
+                            "⚠️ <b>Telegram generó la grabación en Mensajes Guardados</b>, "
+                            "pero no se pudo copiar automáticamente al canal destino. Revisa los permisos de publicación de <code>/login</code> o el bot.",
+                            parse_mode=ParseMode.HTML,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Recolector de grabación TG falló (%s): %s", stream_id, exc)
+
+    async def _stop_tg_cloud_record(
+        uid: int,
+        stream_id: str,
+        sess: dict[str, Any] | None,
+        *,
+        spawn_collector: bool = True,
+    ) -> bool:
+        if not sess or not sess.get("tg_record_active"):
+            return False
+        started_ts = int(sess.get("tg_record_started_at") or time.time())
+        baseline_id = int(sess.get("tg_record_baseline_id") or 0)
+        delivery_cid = int(sess.get("tg_delivery_chat_id") or sess.get("live_chat_id") or 0)
+        control_cid = int(sess.get("chat_id") or 0)
+        match_title = str(sess.get("match_title") or "Transmisión en Vivo")
+        channel_name = str(sess.get("channel_name") or "Live")
+        live_username = str(sess.get("live_username") or "")
+
+        u_client, call_obj, live_cid, delivery_resolved, resolved_uname = await _resolve_live_call_target(uid, sess)
+        delivery_cid = delivery_cid or delivery_resolved or live_cid
+        live_username = live_username or resolved_uname
+        from hydrogram import raw  # type: ignore
+
+        try:
+            await u_client.invoke(
+                raw.functions.phone.ToggleGroupCallRecord(
+                    call=call_obj,
+                    start=False,
+                    video=True,
+                    video_portrait=False,
+                )
+            )
+        except Exception as stop_exc:
+            if "GROUPCALL_NOT_MODIFIED" not in str(stop_exc).upper():
+                logger.warning("Error deteniendo grabación nativa TG en %s: %s", live_cid, stop_exc)
+                raise RuntimeError(_explain_groupcall_error(stop_exc)) from stop_exc
+
+        sess["tg_record_active"] = False
+        if hasattr(rtmp_manager, "set_tg_recording"):
+            rtmp_manager.set_tg_recording(False, "Procesando en Telegram...", stream_id=stream_id)
+
+        if spawn_collector:
+            prev_t = live_record_collectors.pop(stream_id, None)
+            if prev_t is not None and not prev_t.done():
+                prev_t.cancel()
+            task = asyncio.create_task(
+                _collect_and_forward_tg_recording(
+                    u_client=u_client,
+                    stream_id=stream_id,
+                    started_ts=started_ts,
+                    baseline_id=baseline_id,
+                    delivery_chat_id=delivery_cid,
+                    control_chat_id=control_cid,
+                    match_title=match_title,
+                    channel_name=channel_name,
+                    live_username=live_username,
+                )
+            )
+            live_record_collectors[stream_id] = task
+        return True
+
     async def _stop_live_and_cleanup(stream_id: str | None = None, *, user_id: int | None = None) -> bool:
+        async def _safe_stop_tg_for_session(sid_k: str, sess_obj: dict[str, Any] | None) -> None:
+            if not sess_obj or not sess_obj.get("tg_record_active"):
+                return
+            try:
+                owner_uid = int(sess_obj.get("user_id") or config.owner_id)
+                stopped_rec = await _stop_tg_cloud_record(owner_uid, sid_k, sess_obj, spawn_collector=True)
+                if stopped_rec:
+                    await asyncio.sleep(1.0)
+            except Exception as tg_stop_exc:
+                logger.warning("No se pudo cerrar grabación TG previa al cierre RTMP (%s): %s", sid_k, tg_stop_exc)
+
         if stream_id:
-            stopped = await rtmp_manager.stop(stream_id)
             s_obj = live_sessions.get(stream_id)
+            await _safe_stop_tg_for_session(stream_id, s_obj)
+            stopped = await rtmp_manager.stop(stream_id)
             mkey = str((s_obj or {}).get("auto_meta_key") or stream_id)
             await _discard_auto_groupcall(mkey)
             w = live_watchers.pop(stream_id, None)
@@ -798,6 +1182,9 @@ def register_futbol_handlers(
                 w.cancel()
             return stopped
         if user_id is not None:
+            for sid, sdict in list(live_sessions.items()):
+                if int(sdict.get("user_id") or 0) == int(user_id):
+                    await _safe_stop_tg_for_session(sid, sdict)
             stopped = await rtmp_manager.stop(user_id=user_id)
             for mk, mv in list(auto_live_metas.items()):
                 if int(mv.get("user_id") or 0) == int(user_id) or mk == str(user_id):
@@ -808,6 +1195,8 @@ def register_futbol_handlers(
                     if w is not None and not w.done():
                         w.cancel()
             return stopped
+        for sid, sdict in list(live_sessions.items()):
+            await _safe_stop_tg_for_session(sid, sdict)
         stopped = await rtmp_manager.stop()
         for mk in list(auto_live_metas.keys()):
             await _discard_auto_groupcall(mk)
@@ -894,6 +1283,7 @@ def register_futbol_handlers(
             active=active,
             has_live_controls=bool(active and sess and sess.get("stream_url")),
             dvr_active=bool(sess and sess.get("dvr_job_id")),
+            tg_recording=bool(sess and sess.get("tg_record_active")),
             stream_id=stream_id,
         )
 
@@ -1231,6 +1621,9 @@ def register_futbol_handlers(
                 "dest_label": dest_label,
             })
         state = await rtmp_manager.start_stream(**start_kwargs)
+        sess_holder["live_chat_id"] = int(target_chat_id or 0)
+        sess_holder["live_username"] = str(target_username or "")
+        sess_holder["tg_delivery_chat_id"] = int(target_chat_id or 0)
         live_sessions[state.stream_id] = sess_holder
         dvr_note = ""
         if action == "livedvr":
@@ -1266,6 +1659,21 @@ def register_futbol_handlers(
                 dvr_note = f" + DVR ({dvr_id})"
             except Exception as dvr_exc:
                 logger.warning("No se pudo iniciar DVR paralelo programado: %s", dvr_exc)
+        if await _get_tg_autorecord():
+            try:
+                await asyncio.sleep(1.5)
+                await _start_tg_cloud_record(sched.user_id, state.stream_id, sess_holder)
+                dvr_note += " + Grabación TG"
+            except Exception as tg_rec_exc:
+                logger.warning("Auto-Grabación TG falló en directo programado (%s): %s", state.stream_id, tg_rec_exc)
+                if hasattr(rtmp_manager, "set_tg_recording"):
+                    rtmp_manager.set_tg_recording(False, "⚠️ Auto-Grab falló", stream_id=state.stream_id)
+                with contextlib.suppress(Exception):
+                    await app.send_message(
+                        sched.chat_id,
+                        f"⚠️ <b>No se pudo iniciar Auto-Grabación en Telegram</b>\n└ <code>{html.escape(str(tg_rec_exc)[:220])}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
         if target_chat_id:
             await _announce_live_in_channel(target_chat_id, match_obj.title, selected_ch.name, target_username)
         await _safe_edit_html(
@@ -1346,6 +1754,7 @@ def register_futbol_handlers(
             )
         else:
             st = rtmp_manager.get_status()
+            tg_auto = await _get_tg_autorecord()
             txt = _format_agenda_summary(
                 matches,
                 base_url=active_base,
@@ -1356,6 +1765,7 @@ def register_futbol_handlers(
                 rtmp_source_hint=await _rtmp_source_hint(uid),
                 target_tz=target_tz,
                 filter_query=filter_query[:50],
+                tg_autorecord=tg_auto,
             )
             kb = build_futbol_agenda_keyboard(
                 agenda_id,
@@ -1363,6 +1773,7 @@ def register_futbol_handlers(
                 page=0,
                 live_active=rtmp_manager.is_active(),
                 filter_query=filter_query[:50],
+                tg_autorecord=tg_auto,
             )
 
         await _safe_edit_html(wait, txt, reply_markup=kb)
@@ -1636,6 +2047,7 @@ def register_futbol_handlers(
             ctx["filter_query"] = text[:50]
             ctx["ts"] = time.time()
             target_tz = str(ctx.get("target_tz") or await _get_futbol_tz())
+            tg_auto = await _get_tg_autorecord()
             txt = _format_agenda_summary(
                 ctx["matches"],
                 base_url=ctx["base_url"],
@@ -1646,6 +2058,7 @@ def register_futbol_handlers(
                 rtmp_source_hint=await _rtmp_source_hint(uid),
                 target_tz=target_tz,
                 filter_query=ctx["filter_query"],
+                tg_autorecord=tg_auto,
             )
             kb = build_futbol_agenda_keyboard(
                 p_aid,
@@ -1653,6 +2066,7 @@ def register_futbol_handlers(
                 page=0,
                 live_active=rtmp_manager.is_active(),
                 filter_query=ctx["filter_query"],
+                tg_autorecord=tg_auto,
             )
             await message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
@@ -2031,6 +2445,9 @@ def register_futbol_handlers(
             return
 
         sess_holder["failover_cb"] = _auto_failover
+        sess_holder["live_chat_id"] = int(target_chat_id or 0)
+        sess_holder["live_username"] = str(target_username or "")
+        sess_holder["tg_delivery_chat_id"] = int(target_chat_id or 0)
         live_sessions[state.stream_id] = sess_holder
 
         if mode == "livedvr":
@@ -2070,6 +2487,20 @@ def register_futbol_handlers(
                     rtmp_manager.set_dvr_job_id(dvr_id)
             except Exception as dvr_exc:
                 logger.warning("No se pudo iniciar DVR paralelo: %s", dvr_exc)
+
+        if await _get_tg_autorecord():
+            try:
+                await asyncio.sleep(1.5)
+                await _start_tg_cloud_record(uid, state.stream_id, sess_holder)
+            except Exception as tg_rec_exc:
+                logger.warning("Auto-Grabación TG falló (%s): %s", state.stream_id, tg_rec_exc)
+                if hasattr(rtmp_manager, "set_tg_recording"):
+                    rtmp_manager.set_tg_recording(False, "⚠️ Auto-Grab falló", stream_id=state.stream_id)
+                with contextlib.suppress(Exception):
+                    await query.message.reply_text(
+                        f"⚠️ <b>No se pudo iniciar la Auto-Grabación en Telegram</b>\n└ <code>{html.escape(str(tg_rec_exc)[:220])}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
 
         announced = False
         if target_chat_id:
@@ -2144,6 +2575,61 @@ def register_futbol_handlers(
             else:
                 await _safe_edit_html(query.message, "⏹️ <b>Transmisión RTMP detenida.</b>")
             await _safe_answer_cb(query, "Live detenido." if stopped else "Sin transmisión activa.")
+            return
+
+        if action == "ltgrec":
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not sess or not (rtmp_manager.is_active(sid) if sid else rtmp_manager.is_active()):
+                await _safe_answer_cb(query, "No hay transmisión activa para grabar en Telegram.", show_alert=True)
+                return
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede grabarlo.", show_alert=True)
+                return
+            if sess.get("tg_record_active"):
+                await _safe_answer_cb(query, "La grabación nativa de Telegram ya está en curso.")
+                return
+            try:
+                await _start_tg_cloud_record(uid, sid, sess)
+                await _safe_answer_cb(query, "⏺️ Grabación horizontal iniciada en Telegram.")
+            except Exception as exc:
+                await _safe_answer_cb(query, str(exc)[:185], show_alert=True)
+                return
+            st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
+            if st is not None:
+                await _safe_edit_html(
+                    query.message,
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
+                )
+            return
+
+        if action == "ltgstop":
+            assert query.from_user is not None
+            uid = query.from_user.id
+            sid_arg = parts[3] if len(parts) > 3 else None
+            sid, sess = _pick_live_session(sid_arg, uid=uid)
+            if not _can_control_live(sess, uid):
+                await _safe_answer_cb(query, "Solo el dueño o quien inició este directo puede detener la grabación.", show_alert=True)
+                return
+            try:
+                stopped_rec = await _stop_tg_cloud_record(uid, sid, sess, spawn_collector=True)
+                await _safe_answer_cb(
+                    query,
+                    "⏹️ Grabación detenida; enviando al canal destino..." if stopped_rec else "No había grabación TG activa.",
+                )
+            except Exception as exc:
+                await _safe_answer_cb(query, str(exc)[:185], show_alert=True)
+                return
+            st = rtmp_manager.get_status(sid) if sid else rtmp_manager.get_status()
+            if st is not None:
+                await _safe_edit_html(
+                    query.message,
+                    _format_live_status_text(st, active_count=_active_rtmp_count(), max_concurrent=_max_rtmp_slots()),
+                    reply_markup=_live_kb_for_state(agenda_id, active=st.active, stream_id=st.stream_id),
+                )
             return
 
         if action == "close":
@@ -2281,6 +2767,7 @@ def register_futbol_handlers(
 
         if action == "clearf":
             ctx["filter_query"] = ""
+            tg_auto = await _get_tg_autorecord()
             txt = _format_agenda_summary(
                 ctx["matches"],
                 base_url=ctx["base_url"],
@@ -2290,8 +2777,15 @@ def register_futbol_handlers(
                 max_concurrent=_max_rtmp_slots(),
                 rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
+                tg_autorecord=tg_auto,
             )
-            kb = build_futbol_agenda_keyboard(agenda_id, ctx["matches"], page=0, live_active=rtmp_manager.is_active())
+            kb = build_futbol_agenda_keyboard(
+                agenda_id,
+                ctx["matches"],
+                page=0,
+                live_active=rtmp_manager.is_active(),
+                tg_autorecord=tg_auto,
+            )
             await _safe_edit_html(query.message, txt, reply_markup=kb)
             await _safe_answer_cb(query, "Filtro limpiado.")
             return
@@ -2374,6 +2868,38 @@ def register_futbol_handlers(
             )
             return
 
+        if action == "tgautorec":
+            assert query.from_user is not None
+            uid = query.from_user.id
+            if uid != config.owner_id:
+                await _safe_answer_cb(query, "Solo el dueño puede cambiar Auto-Grabación TG.", show_alert=True)
+                return
+            nxt = not (await _get_tg_autorecord())
+            await db.set_setting("futbol_tg_autorecord", "1" if nxt else "0")
+            txt = _format_agenda_summary(
+                ctx["matches"],
+                base_url=ctx["base_url"],
+                page=0,
+                live_state=rtmp_manager.get_status(),
+                active_states=_list_active_rtmp_states(),
+                max_concurrent=_max_rtmp_slots(),
+                rtmp_source_hint=await _rtmp_source_hint(uid),
+                target_tz=target_tz,
+                filter_query=active_filter,
+                tg_autorecord=nxt,
+            )
+            kb = build_futbol_agenda_keyboard(
+                agenda_id,
+                ctx["matches"],
+                page=0,
+                live_active=rtmp_manager.is_active(),
+                filter_query=active_filter,
+                tg_autorecord=nxt,
+            )
+            await _safe_edit_html(query.message, txt, reply_markup=kb)
+            await _safe_answer_cb(query, f"Auto-Grabación TG: {'Activada' if nxt else 'Desactivada'}")
+            return
+
         if action == "refresh":
             await _safe_answer_cb(query, "Actualizando partidos...")
             try:
@@ -2391,6 +2917,7 @@ def register_futbol_handlers(
             except Exception as exc:
                 await _safe_answer_cb(query, f"Error actualizando: {str(exc)[:100]}", show_alert=True)
                 return
+            tg_auto = await _get_tg_autorecord()
             txt = _format_agenda_summary(
                 ctx["matches"],
                 base_url=ctx["base_url"],
@@ -2401,6 +2928,7 @@ def register_futbol_handlers(
                 rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
                 filter_query=active_filter,
+                tg_autorecord=tg_auto,
             )
             kb = build_futbol_agenda_keyboard(
                 agenda_id,
@@ -2408,12 +2936,14 @@ def register_futbol_handlers(
                 page=0,
                 live_active=rtmp_manager.is_active(),
                 filter_query=active_filter,
+                tg_autorecord=tg_auto,
             )
             await _safe_edit_html(query.message, txt, reply_markup=kb)
             return
 
         if action == "pg":
             pg = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            tg_auto = await _get_tg_autorecord()
             txt = _format_agenda_summary(
                 ctx["matches"],
                 base_url=ctx["base_url"],
@@ -2424,6 +2954,7 @@ def register_futbol_handlers(
                 rtmp_source_hint=await _rtmp_source_hint(query.from_user.id),
                 target_tz=target_tz,
                 filter_query=active_filter,
+                tg_autorecord=tg_auto,
             )
             kb = build_futbol_agenda_keyboard(
                 agenda_id,
@@ -2431,6 +2962,7 @@ def register_futbol_handlers(
                 page=pg,
                 live_active=rtmp_manager.is_active(),
                 filter_query=active_filter,
+                tg_autorecord=tg_auto,
             )
             await _safe_edit_html(query.message, txt, reply_markup=kb)
             await _safe_answer_cb(query)

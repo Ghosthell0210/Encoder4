@@ -28,6 +28,7 @@ except ImportError:
 from config import BotConfig
 from core.archive_tools import (
     WorkspaceEntry,
+    collect_candidate_archive_passwords,
     create_workspace_archive,
     create_workspace_archive_parts,
     extract_archive,
@@ -1252,9 +1253,33 @@ def register_user_handlers(
         tok: str | None = None,
     ) -> None:
         ext_tok = tok or _register_extract_ctx(user_id, archive_path, send_after=send_after)
+        auto_unlocked = False
         if password is None:
             probe = await probe_archive_status(archive_path, config.bin_dir)
             if probe.status == "needs_password":
+                cand_pws = collect_candidate_archive_passwords(archive_path)
+                if cand_pws:
+                    probe_wait = f"🔑 **Archivo protegido (`{safe_code(archive_path.name, 40)}`), probando claves conocidas...**"
+                    if edit:
+                        await safe_edit_text(chat_target, probe_wait)
+                    else:
+                        chat_target = await safe_reply_text(chat_target, probe_wait)
+                        edit = True
+                    for cand_pw in cand_pws:
+                        cand_probe = await probe_archive_status(
+                            archive_path,
+                            config.bin_dir,
+                            password=cand_pw,
+                            timeout_sec=15.0,
+                        )
+                        if cand_probe.status == "ok":
+                            password = cand_pw
+                            auto_unlocked = True
+                            break
+                        if cand_probe.status in {"missing_volume", "corrupt", "html"}:
+                            probe = cand_probe
+                            break
+            if password is None and probe.status == "needs_password":
                 awaiting_ls_extract_pwd[user_id] = ext_tok
                 msg_pwd = (
                     f"🔐 **Este archivo requiere contraseña**\n"
@@ -1272,6 +1297,13 @@ def register_user_handlers(
                 return
             if probe.status == "missing_volume":
                 err_txt = f"⚠️ **Falta una parte del archivo multiparte**\n`{safe_code(probe.detail, 220)}`"
+                if edit:
+                    await safe_edit_text(chat_target, err_txt)
+                else:
+                    await safe_reply_text(chat_target, err_txt)
+                return
+            if probe.status in {"corrupt", "html"}:
+                err_txt = f"❌ **No se puede descomprimir `{safe_code(archive_path.name, 48)}`**\n`{safe_code(probe.detail, 220)}`"
                 if edit:
                     await safe_edit_text(chat_target, err_txt)
                 else:
@@ -1360,9 +1392,11 @@ def register_user_handlers(
                     queued_cnt += 1
 
         extra_line = ""
+        if auto_unlocked:
+            extra_line += "\n├ **Desbloqueo automático:** `Sí`"
         if send_after:
             if queued_cnt > 0:
-                extra_line = f"\n├ **Envío a Telegram:** `{queued_cnt}` archivo(s) en cola"
+                extra_line += f"\n├ **Envío a Telegram:** `{queued_cnt}` archivo(s) en cola"
             if skip_reason:
                 extra_line += f"\n├ **Nota:** {skip_reason}"
         dest_rel = dest.resolve().relative_to(config.workspace_dir.resolve()).as_posix()
@@ -2604,7 +2638,11 @@ def register_user_handlers(
                             or (
                                 "mega_mkv"
                                 if is_mega_mkv_url(url)
-                                else ("compucalitv" if is_compucalitv_url(url) else "")
+                                else (
+                                    "compucalitv"
+                                    if is_compucalitv_url(url)
+                                    else ("lacartoons" if "lacartoons.com" in url.lower() else "")
+                                )
                             )
                         ),
                         genres=list(meta_hint.get("genres") or getattr(catalog, "genres", None) or []),
@@ -3235,6 +3273,7 @@ def register_user_handlers(
             "gatonplay": "Gatonplay",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
+            "lacartoons": "LACartoons",
             "submanhwa": "SubManhwa",
             "olympus": "Olympus",
             "donghuas": "Donghuas (3 webs)",
@@ -3272,7 +3311,7 @@ def register_user_handlers(
         src_desc = (
             "Gatonplayseries"
             if initial_source == "gatonplay"
-            else "CompucaliTV, Mega-MKV, Gatonplay, AnimeYT, AnimeFLV, Donghuas y Manga"
+            else "CompucaliTV, Mega-MKV, Gatonplay, AnimeYT, AnimeFLV, LACartoons, Donghuas y Manga"
         )
         wait = await safe_reply_text(
             message,

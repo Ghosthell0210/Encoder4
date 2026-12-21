@@ -1,24 +1,29 @@
 {
   "latest": {
-    "release_id": "2026.12.20-5",
-    "date": "2026-12-20",
-    "title": "Auto-respaldo de ajustes, cola justa multiusuario y límites exactos en /admin",
+    "release_id": "2026.12.21-2",
+    "date": "2026-12-21",
+    "title": "Catálogo LACartoons en buscador unificado y descarga por temporadas",
     "novedades": [
-      "Nuevo panel «Límites Exactos» en /admin y comando /limites para fijar con precisión la RAM, CPUs, disco, reserva, cola global y cupo por usuario directamente desde Telegram.",
-      "Auto-respaldo automático y seguro de ajustes, usuarios autorizados, canales seguidos y favoritos: si se borra la base de datos al reiniciar, la configuración se restaura sola.",
-      "Cola simultánea multiusuario por defecto en 3 trabajos a la vez con reparto justo rotativo para que un usuario no bloquee a los demás."
+      "Nuevo portal LACartoons (lacartoons.com) integrado en /buscar y en descarga directa de series por temporadas y capítulos.",
+      "Soporte automático para reproductores de LACartoons (OK.ru y rescate con navegador para EmbedOrigin y RPMVid)."
     ],
     "mejoras": [
-      "Valores iniciales seguros al arrancar desde cero: acceso privado por lista blanca, 3 descargas simultáneas y entrega por defecto dividida para Telegram.",
-      "Detección completa de hasta 6+ CPUs en contenedores sin tope artificial y monitoreo de salud adaptado a los límites exactos asignados al bot."
+      "Si yt-dlp devuelve URL no soportada en un reproductor embed de un portal, la descarga activa automáticamente el rescate con Playwright Chromium."
     ],
-    "correcciones": [
-      "Reparados los botones de concurrencia, hilos CPU y /update dentro del panel /admin (el límite de CPU ya no queda atrapado en 1 ni falla el permiso al actualizar).",
-      "Los reinicios ya no restablecen la cola a 1 trabajo ni ignoran los ajustes guardados."
-    ],
+    "correcciones": [],
     "eliminaciones": []
   },
   "history": [
+    {
+      "release_id": "2026.12.21-1",
+      "date": "2026-12-21",
+      "title": "Grabación nativa en Telegram (/futbol), auto-clave Gamezfull y dossier diario de errores"
+    },
+    {
+      "release_id": "2026.12.20-5",
+      "date": "2026-12-20",
+      "title": "Auto-respaldo de ajustes, cola justa multiusuario y límites exactos en /admin"
+    },
     {
       "release_id": "2026.12.20-4",
       "date": "2026-12-20",

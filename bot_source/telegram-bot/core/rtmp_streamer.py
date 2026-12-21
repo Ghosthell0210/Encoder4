@@ -241,6 +241,8 @@ class RtmpStreamState:
     owner_label: str = ""
     dest_label: str = ""
     dest_fingerprint: str = ""
+    tg_recording: bool = False
+    tg_record_note: str = ""
 
 
 FailoverCallback = Callable[[str, str], Awaitable[dict[str, Any] | None]]
@@ -406,6 +408,12 @@ class RtmpLiveManager:
         sess = self._pick_session(stream_id, prefer_active=False)
         if sess is not None:
             sess.state.dvr_job_id = str(job_id or "")
+
+    def set_tg_recording(self, active: bool, note: str = "", stream_id: str | None = None) -> None:
+        sess = self._pick_session(stream_id, prefer_active=False)
+        if sess is not None:
+            sess.state.tg_recording = bool(active)
+            sess.state.tg_record_note = str(note or "")
 
     async def _spawn_and_verify(
         self,

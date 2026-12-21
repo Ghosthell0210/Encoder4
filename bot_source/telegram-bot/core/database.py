@@ -40,6 +40,7 @@ SAFE_BACKUP_SETTING_KEYS: frozenset[str] = frozenset({
     "error_alerts",
     "futbol_domain",
     "futbol_tz",
+    "futbol_tg_autorecord",
     "public_download_base_url",
     "dump_chat_id",
 })

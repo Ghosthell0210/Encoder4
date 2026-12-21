@@ -1950,6 +1950,10 @@ def build_unified_search_keyboard(
         ],
         [
             InlineKeyboardButton(
+                _src_lbl("lacartoons", "📺 LACartoons"),
+                callback_data=f"uni:flt:{search_id}:lacartoons",
+            ),
+            InlineKeyboardButton(
                 f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
                 callback_data=f"uni:flt:{search_id}:donghuas",
             ),

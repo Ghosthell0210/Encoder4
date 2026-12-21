@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 from config import BotConfig
 from core.database import Database
+from core.error_dossier import record_error_entry
 from core.incident_reporter import (
     IncidentReporter,
     redact_secrets,
     validate_diagnostic_payload,
 )
+from core.job_log_capture import get_current_job_collector
 from core.ui_helpers import DIVIDER, human_duration, safe_code, safe_send_message
 
 if TYPE_CHECKING:
@@ -185,6 +187,24 @@ class SelfHealingSupervisor:
                         traceback_text=tb_text,
                         extra_context={"logger_level": record.levelname, "lineno": record.lineno},
                     )
+                    if not getattr(record, "skip_error_dossier", False):
+                        collector = get_current_job_collector()
+                        proc_steps = list(collector.steps) if collector is not None else []
+                        proc_steps.append(f"Logger {record.levelname} en {record.name or 'hydrocompress'}:{record.lineno}")
+                        record_error_entry(
+                            supervisor.config.data_dir,
+                            source="logger",
+                            module=record.name or "hydrocompress",
+                            exc_type=exc_type,
+                            error_text=msg,
+                            procedure=proc_steps,
+                            context={
+                                "nivel": record.levelname,
+                                "linea": record.lineno,
+                                "trabajo": collector.job_id if collector is not None else "",
+                            },
+                            traceback_tail=tb_text,
+                        )
                 except Exception as emit_exc:
                     logger.warning("Captura de incidente en logger falló: %s", emit_exc)
 
@@ -207,12 +227,27 @@ class SelfHealingSupervisor:
             else:
                 logger.error("Error global en event loop: %s", msg)
 
+            err_summary = f"{msg}: {exc}" if exc is not None else msg
+            err_cls_name = type(exc).__name__ if exc is not None else "AsyncioError"
+            record_error_entry(
+                self.config.data_dir,
+                source="asyncio_loop",
+                module="asyncio",
+                exc_type=err_cls_name,
+                error_text=err_summary,
+                procedure=[
+                    "Ejecución de tarea asíncrona en el event loop principal",
+                    f"Excepción no capturada: {err_cls_name}",
+                ],
+                traceback_tail=tb_text,
+            )
+
             inc = self.report_incident(
                 source="asyncio_loop",
                 module="asyncio",
                 severity="critical",
-                exception_type=type(exc).__name__ if exc is not None else "AsyncioError",
-                summary=f"{msg}: {exc}" if exc is not None else msg,
+                exception_type=err_cls_name,
+                summary=err_summary,
                 traceback_text=tb_text,
             )
 

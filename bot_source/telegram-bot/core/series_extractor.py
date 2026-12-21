@@ -42,6 +42,7 @@ KNOWN_SERIES_HOSTS = (
     "animedao",
     "luciferdonghua",
     "myanime",
+    "lacartoons.com",
 )
 
 _EPISODE_PATH_RE = re.compile(
@@ -312,9 +313,12 @@ def parse_series_episode_selection(
 def is_likely_series_url(url: str) -> bool:
     """Detecta rápidamente URLs de portales de donghua/anime o páginas con capítulos/temporadas."""
     from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
+    from core.lacartoons import is_lacartoons_series_url, is_lacartoons_url
 
     if is_compucalitv_url(url):
         return is_compucalitv_series_url(url)
+    if is_lacartoons_url(url):
+        return is_lacartoons_series_url(url)
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
@@ -1202,6 +1206,31 @@ async def extract_series_catalog(
         except asyncio.TimeoutError:
             logger.warning(
                 "extract_series_catalog agotó %.1fs en Mega-MKV (%s).",
+                _EXTRACT_CATALOG_TIMEOUT_SEC,
+                url[:60],
+            )
+            return None
+
+    from core.lacartoons import (
+        clear_lacartoons_cache,
+        fetch_lacartoons_series_catalog,
+        is_lacartoons_series_url,
+        is_lacartoons_url,
+    )
+
+    if is_lacartoons_url(url):
+        if not is_lacartoons_series_url(url):
+            return None
+        if force_playwright:
+            clear_lacartoons_cache()
+        try:
+            return await asyncio.wait_for(
+                fetch_lacartoons_series_catalog(url),
+                timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "extract_series_catalog agotó %.1fs en LACartoons (%s).",
                 _EXTRACT_CATALOG_TIMEOUT_SEC,
                 url[:60],
             )

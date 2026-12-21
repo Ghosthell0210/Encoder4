@@ -695,6 +695,100 @@ def _is_corrupt_archive_text(text: str) -> bool:
     )
 
 
+COMMON_SITE_ARCHIVE_PASSWORDS: tuple[str, ...] = (
+    "www.gamezfull.com",
+    "gamezfull.com",
+    "gamezfull",
+    "www.compucalitv.com",
+    "compucalitv.com",
+    "hackstore.ac",
+    "www.hackstore.ac",
+    "dodi-repacks.site",
+    "www.dodi-repacks.site",
+    "elamigos",
+    "fitgirl-repacks.site",
+)
+
+
+def collect_candidate_archive_passwords(
+    archive_path: Path,
+    *,
+    hint_passwords: list[str] | tuple[str, ...] | None = None,
+    extra_texts: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Reúne contraseñas candidatas desde pistas, .txt/.nfo vecinos, nombre de archivo y portales conocidos."""
+    try:
+        from core.compucalitv import extract_archive_passwords_from_text
+    except ImportError:
+        extract_archive_passwords_from_text = None  # type: ignore
+
+    def _extract_from_text(raw: str) -> list[str]:
+        if extract_archive_passwords_from_text is not None:
+            return list(extract_archive_passwords_from_text(raw))
+        out_re: list[str] = []
+        for m in re.finditer(
+            r"(?:contrase(?:ñ|n)a|password|clave|pass)\s*[:=\-]\s*([^\r\n]{2,64})",
+            raw or "",
+            re.IGNORECASE,
+        ):
+            tok = m.group(1).strip().split()[0]
+            if tok:
+                out_re.append(tok)
+        return out_re
+
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _push(val: str | None) -> None:
+        clean = (val or "").strip()
+        if clean and 2 <= len(clean) <= 64 and clean not in seen:
+            seen.add(clean)
+            cands.append(clean)
+
+    for hp in hint_passwords or ():
+        _push(hp)
+
+    for txt in extra_texts or ():
+        for pw in _extract_from_text(txt):
+            _push(pw)
+
+    try:
+        parent = archive_path.parent
+        if parent.is_dir():
+            sidecars: list[Path] = []
+            for item in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
+                if item.is_file() and not item.is_symlink() and item.suffix.lower() in {".txt", ".nfo"}:
+                    sidecars.append(item)
+                    if len(sidecars) >= 12:
+                        break
+            for sc in sidecars:
+                try:
+                    if sc.stat(follow_symlinks=False).st_size <= 65536:
+                        raw_sc = sc.read_text(encoding="utf-8", errors="replace")
+                        for pw in _extract_from_text(raw_sc):
+                            _push(pw)
+                except OSError as exc:
+                    logger.debug("No se pudo leer archivo auxiliar de contraseñas %s: %s", sc.name, exc)
+    except OSError as exc:
+        logger.debug("No se pudo inspeccionar carpeta de contraseñas para %s: %s", archive_path.name, exc)
+
+    path_hint = f"{archive_path.parent.name} {archive_path.name}".lower()
+    if "gamezfull" in path_hint or "gf.com" in path_hint:
+        for pw in ("www.gamezfull.com", "gamezfull.com", "gamezfull"):
+            _push(pw)
+    elif "compucali" in path_hint or "hackstore" in path_hint:
+        for pw in ("hackstore.ac", "www.compucalitv.com", "compucalitv.com", "compucalitv.tv"):
+            _push(pw)
+    elif "dodi" in path_hint:
+        for pw in ("dodi-repacks.site", "www.dodi-repacks.site"):
+            _push(pw)
+
+    for pw in COMMON_SITE_ARCHIVE_PASSWORDS:
+        _push(pw)
+
+    return cands
+
+
 @dataclass(slots=True)
 class ArchiveProbeResult:
     status: str  # ok | needs_password | wrong_password | missing_volume | corrupt | html | error

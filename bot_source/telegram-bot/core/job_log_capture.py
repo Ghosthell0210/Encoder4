@@ -66,9 +66,23 @@ class JobIssueCollector:
     job_id: str
     max_entries: int = 120
     entries: list[str] = field(default_factory=list)
+    steps: list[str] = field(default_factory=list)
     warning_count: int = 0
     error_count: int = 0
     started_at: float = field(default_factory=time.time)
+
+    def add_step(self, step: str, detail: str = "") -> None:
+        clean_step = " ".join(str(step or "").strip().split())[:140]
+        if not clean_step:
+            return
+        clean_detail = " ".join(str(detail or "").strip().split())[:120]
+        text = f"{clean_step} ({clean_detail})" if clean_detail else clean_step
+        if self.steps and self.steps[-1].endswith(f"] {text}"):
+            return
+        if len(self.steps) >= 40:
+            self.steps.pop(0)
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.steps.append(f"[{ts}] {text}")
 
     def add(self, level: str, source: str, message: str) -> None:
         lvl = level.upper()
@@ -217,3 +231,17 @@ def record_current_job_ffmpeg_line(line: str) -> None:
     collector = _ACTIVE_COLLECTORS.get(job_id)
     if collector is not None:
         collector.add_ffmpeg_line(line)
+
+
+def get_current_job_collector() -> JobIssueCollector | None:
+    job_id = CURRENT_JOB_ID.get()
+    if not job_id:
+        return None
+    return _ACTIVE_COLLECTORS.get(job_id)
+
+
+def record_current_job_step(step: str, detail: str = "") -> None:
+    collector = get_current_job_collector()
+    if collector is not None:
+        collector.add_step(step, detail)
+

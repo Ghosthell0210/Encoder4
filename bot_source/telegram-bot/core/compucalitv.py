@@ -144,9 +144,13 @@ _PASSWORD_LABEL_RE = re.compile(
 )
 _PASSWORD_HTML_STOPWORDS = frozenset({
     "null", "none", "n/a", "na", "no", "sin", "no tiene", "sin contraseña",
-    "sin contrasena", "no password", "ninguna", "gratis", "http", "https",
+    "sin contrasena", "no password", "ninguna", "ninguno", "gratis", "http", "https",
     "href", "class", "style", "span", "div", "true", "false", "password",
     "contraseña", "contrasena", "clave", "pass", "archivo", "descargar",
+    "copiar", "copy", "haz clic", "click", "mostrar", "ver", "enlace",
+    "copiar contraseña", "copiar contrasena", "ver contraseña", "ver contrasena",
+    "mostrar contraseña", "mostrar contrasena", "vacio", "vacío", "aqui", "aquí",
+    "cargando", "loading",
 })
 
 
@@ -192,9 +196,9 @@ def extract_archive_passwords_from_text(raw_text: str) -> list[str]:
             if 2 <= len(segment) <= 32 and not any(ch in segment for ch in ("\t", "|")):
                 _add(segment)
 
-    # Detectar dominios o marcas explícitas de CompucaliTV / pastes citados en texto plano
+    # Detectar dominios o marcas explícitas de portales / pastes citados en texto plano
     for m_dom in re.finditer(
-        r"\b((?:www\.)?(?:compucalitv|compucalidescargas|compupaste)\.(?:com|tv|pro|org|net|cc))\b",
+        r"\b((?:www\.)?(?:compucalitv|compucalidescargas|compupaste|gamezfull|dodi-repacks)\.(?:com|tv|pro|org|net|cc|site))\b",
         cleaned,
         re.IGNORECASE,
     ):

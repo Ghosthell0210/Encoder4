@@ -1211,11 +1211,25 @@ def parse_gamezfull_post_html(html_text: str, url: str) -> GamezfullPost:
     requirements = " · ".join(req_parts)
 
     # Contraseñas RAR (incluyendo <span id="enlace">...</span> de Gamezfull)
+    _ui_pw_noise = {
+        "copiar", "copy", "mostrar", "ver", "enlace", "click", "haz clic",
+        "copiar contraseña", "copiar contrasena", "ver contraseña", "ver contrasena",
+        "mostrar contraseña", "mostrar contrasena", "contraseña", "contrasena",
+        "password", "clave", "pass", "cargando", "loading", "none", "null", "n/a",
+        "sin contraseña", "sin contrasena", "ninguna",
+    }
     passwords: list[str] = []
     m_pw_span = re.search(r'<span[^>]+id=["\']enlace["\'][^>]*>(.*?)</span>', body_html, re.IGNORECASE | re.DOTALL)
     if m_pw_span:
-        pw_cand = _clean_text(m_pw_span.group(1))
-        if pw_cand and len(pw_cand) <= 64 and pw_cand.lower() not in {p.lower() for p in passwords}:
+        pw_cand = _clean_text(m_pw_span.group(1)).strip("`\"'.,;()[]<>")
+        low_pw = pw_cand.lower()
+        if (
+            pw_cand
+            and 2 <= len(pw_cand) <= 64
+            and not low_pw.startswith(("http://", "https://"))
+            and low_pw not in _ui_pw_noise
+            and len(pw_cand.split()) <= 2
+        ):
             passwords.append(pw_cand)
     for pw in extract_archive_passwords_from_text(body_html):
         if pw.lower() not in {p.lower() for p in passwords}:
@@ -1303,18 +1317,34 @@ async def fetch_gamezfull_post(url: str) -> GamezfullPost | None:
     post = parse_gamezfull_post_html(html_text, clean_u)
 
     if post.paste_urls:
-        async def _load_paste(p_url: str) -> list[tuple[str, str]]:
+        async def _load_paste(p_url: str) -> tuple[list[tuple[str, str]], list[str]]:
             try:
                 p_html = await _fetch_external_paste_html(p_url, referer=clean_u, timeout_sec=16.0)
-                return parse_paste_container_html(p_html, p_url)
+                return (
+                    parse_paste_container_html(p_html, p_url),
+                    extract_archive_passwords_from_text(p_html),
+                )
             except Exception as exc:
                 logger.debug("No se pudo resolver paste Gamezfull (%s): %s", p_url[:80], exc)
-                return []
+                return ([], [])
 
         paste_batches = await asyncio.gather(*(_load_paste(pu) for pu in post.paste_urls[:4]))
         merged_links: list[tuple[str, str]] = []
-        for batch in paste_batches:
-            merged_links.extend(batch)
+        paste_pws: list[str] = []
+        for link_batch, pw_batch in paste_batches:
+            merged_links.extend(link_batch)
+            paste_pws.extend(pw_batch)
+        if paste_pws:
+            default_lower = {dp.lower() for dp in GAMEZFULL_DEFAULT_PASSWORDS}
+            explicit_prev = [p for p in post.passwords if p.lower() not in default_lower]
+            merged_pws: list[str] = []
+            seen_pw_low: set[str] = set()
+            for cand_pw in [*explicit_prev, *paste_pws, *GAMEZFULL_DEFAULT_PASSWORDS]:
+                clean_pw = (cand_pw or "").strip()
+                if clean_pw and clean_pw.lower() not in seen_pw_low:
+                    seen_pw_low.add(clean_pw.lower())
+                    merged_pws.append(clean_pw)
+            post.passwords = merged_pws
         # Añadir enlaces directos ya presentes en la ficha como respaldo
         for opt in post.downloads:
             for existing_u in opt.urls:

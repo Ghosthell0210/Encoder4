@@ -230,6 +230,7 @@ except ImportError:
 from core import net_guard
 from core.archive_tools import (
     DEFAULT_WORKSPACE_TTL_HOURS,
+    collect_candidate_archive_passwords,
     extract_archive,
     is_archive_file,
     is_video_file,
@@ -1669,7 +1670,9 @@ async def _download_with_site_handler(
                     cand_reason = str(exc) or type(exc).__name__
                     logger.warning("SiteHandler yt-dlp lanzó excepción (%s) [%s]: %s", cand_url_log, cand_cat, exc)
 
-        if not timed_out and is_embed and cand_cat == "antibot":
+        if not timed_out and is_embed and (
+            cand_cat == "antibot" or "unsupported url" in (cand_reason or "").lower()
+        ):
             rem_pw = _remaining()
             if rem_pw <= 0:
                 timed_out = True
@@ -5246,7 +5249,11 @@ async def download_from_url(
 
                 cand_pws: list[str] = []
                 seen_gz_pw: set[str] = set()
-                for pw in [*(gz_post.passwords or []), *pc_default_pws]:
+                for pw in [
+                    *(gz_post.passwords or []),
+                    *pc_default_pws,
+                    *collect_candidate_archive_passwords(arc_path),
+                ]:
                     cpw = (pw or "").strip()
                     if cpw and cpw.lower() not in seen_gz_pw:
                         seen_gz_pw.add(cpw.lower())
@@ -5264,8 +5271,32 @@ async def download_from_url(
                             if is_archive_file(extra_f):
                                 sub_ext = ext_dir / (extra_f.stem[:40] or "extra")
                                 sub_ext.mkdir(parents=True, exist_ok=True)
-                                with contextlib.suppress(Exception):
-                                    await extract_archive(extra_f, sub_ext, bin_dir, password=pw_try)
+                                extra_ok = False
+                                extra_last_exc: Exception | None = None
+                                extra_pw_list: list[str | None] = []
+                                seen_epw: set[str | None] = set()
+                                for epw in [pw_try, *cand_pws, *extra_pws, None]:
+                                    if epw not in seen_epw:
+                                        seen_epw.add(epw)
+                                        extra_pw_list.append(epw)
+                                for epw in extra_pw_list:
+                                    try:
+                                        await extract_archive(extra_f, sub_ext, bin_dir, password=epw)
+                                        extra_ok = True
+                                        break
+                                    except JobCancelledError:
+                                        raise
+                                    except Exception as exc_ex:
+                                        extra_last_exc = exc_ex
+                                        low_ex = str(exc_ex).lower()
+                                        if not any(t in low_ex for t in ("contraseña", "password", "encrypted", "headers error")):
+                                            break
+                                if not extra_ok and extra_last_exc is not None:
+                                    logger.warning(
+                                        "No se pudo extraer archivo adicional de Gamezfull %s: %s",
+                                        extra_f.name,
+                                        extra_last_exc,
+                                    )
                             else:
                                 with contextlib.suppress(OSError):
                                     shutil.copy2(str(extra_f), str(ext_dir / extra_f.name))

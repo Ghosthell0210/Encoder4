@@ -11,6 +11,7 @@ import random
 import secrets
 import shutil
 import time
+import traceback
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,7 @@ from core.archive_tools import (
 )
 from core.database import Database
 from core.error_classify import classify_download_error
+from core.error_dossier import record_error_entry
 from core.fast_transfer import FastTransferPool
 from core.ffmpeg_engine import (
     CompressionBloatedError,
@@ -1956,6 +1958,7 @@ class QueueManager:
         updater = ProgressUpdater(job.status_message, min_interval_sec=self.config.progress_interval_sec)
 
         collector, ctx_token = start_job_capture(job.job_id)
+        collector.add_step(f"Iniciando trabajo ({job.action_kind})", job.filename)
         monitor = JobResourceMonitor(watch_dirs=[job_dir])
         monitor.start()
         t_start = time.monotonic()
@@ -1972,8 +1975,10 @@ class QueueManager:
             if job.local_input_path is not None and job.local_input_path.is_file():
                 input_path = job.local_input_path
                 job.stage = "Preparando archivo local"
+                collector.add_step(job.stage)
             elif job.source_message is not None:
                 job.stage = "Descargando de Telegram"
+                collector.add_step(job.stage)
                 dl_tracker = TransferProgressTracker()
                 res_lbl = self._job_res_label(job)
                 await updater.update(
@@ -2047,6 +2052,7 @@ class QueueManager:
                     src_raw = str(job_meta.get("source_site") or "").strip().lower()
                     src_lbl = "Olympus" if src_raw == "olympus" else "SubManhwa"
                     job.stage = "Descargando páginas de manga"
+                    collector.add_step(job.stage, f"{len(ch_objs)} cap(s)")
                     await updater.update(
                         format_progress_card(
                             title=f"📖 **Descargando Manga {src_lbl}...**",
@@ -2117,6 +2123,7 @@ class QueueManager:
                             (job_dir / "poster_thumb.jpg").write_bytes(dl_p.read_bytes())
                 elif job.try_dvr:
                     job.stage = "Grabando Directo (DVR)"
+                    collector.add_step(job.stage)
                     await updater.update(
                         format_progress_card(
                             title="🔴 **Grabando Transmisión en Vivo (DVR)...**",
@@ -2161,6 +2168,7 @@ class QueueManager:
                     raise RuntimeError(TORRENT_DISABLED_MSG)
                 else:
                     job.stage = "Descargando desde URL"
+                    collector.add_step(job.stage)
                     url_tracker = TransferProgressTracker()
                     await updater.update(
                         format_progress_card(
@@ -2206,6 +2214,7 @@ class QueueManager:
                         nonlocal url_extra_stage
                         url_extra_stage = stage_lbl
                         job.stage = stage_lbl
+                        collector.add_step(stage_lbl)
                         await updater.update(
                             format_progress_card(
                                 title="🌐 **Descargando URL...**",
@@ -2408,6 +2417,7 @@ class QueueManager:
                 action_label = "Leech (Sin recodificar)"
             elif job.action_kind in {"remux_mp4", "remux_mkv"}:
                 job.stage = "Remux sin recodificar"
+                collector.add_step(job.stage)
                 ext = ".mkv" if job.action_kind == "remux_mkv" else ".mp4"
                 output_path = job_dir / f"{stem}_remux{ext}"
                 await updater.update(
@@ -2426,6 +2436,7 @@ class QueueManager:
                 action_label = f"Remux {ext.upper()}"
             elif job.action_kind in {"audio_opus", "audio_mp3"}:
                 job.stage = "Extrayendo audio"
+                collector.add_step(job.stage)
                 codec = "mp3" if job.action_kind == "audio_mp3" else "opus"
                 ext = ".mp3" if codec == "mp3" else ".opus"
                 output_path = job_dir / f"{stem}{ext}"
@@ -2453,6 +2464,7 @@ class QueueManager:
                 if needs_incremental:
                     incremental_done = True
                     job.stage = "Compresión incremental verificada"
+                    collector.add_step(job.stage)
                     if job.options.target_mb > 0:
                         est_total_out = max(64 * 1024 * 1024, int(job.options.target_mb) * 1024 * 1024)
                     else:
@@ -2617,6 +2629,7 @@ class QueueManager:
                     output_path = input_path
                 else:
                     job.stage = "Comprimiendo con FFmpeg"
+                    collector.add_step(job.stage)
                     output_path = job_dir / f"{stem}_compressed{ext}"
                     await updater.update(
                         format_progress_card(
@@ -2717,6 +2730,7 @@ class QueueManager:
                 keep_status_message = False
                 if job.save_to_server:
                     job.stage = "Guardando en servidor (/ls)"
+                    collector.add_step(job.stage)
                     final_name = job.filename or output_path.name
                     if output_path.suffix and Path(final_name).suffix.lower() != output_path.suffix.lower():
                         final_name = f"{Path(final_name).stem}{output_path.suffix}"
@@ -2896,6 +2910,7 @@ class QueueManager:
 
                 else:
                     job.stage = "Entregando resultado"
+                    collector.add_step(job.stage)
                     delivered_via_link = await self._deliver_raw_stream_parts(
                         job=job,
                         files_to_send=files_to_send,
@@ -2991,6 +3006,30 @@ class QueueManager:
                 is_transient,
                 exc,
                 exc_info=True,
+                extra={"skip_error_dossier": True},
+            )
+            proc_steps = list(collector.steps)
+            if collector.entries:
+                proc_steps.extend(collector.entries[-4:])
+            proc_steps.append(f"FALLO en etapa '{job.stage}': {err_clean}")
+            record_error_entry(
+                self.config.data_dir,
+                source="queue_job",
+                module="core.queue_manager",
+                exc_type=type(exc).__name__,
+                category=err_category,
+                error_text=f"{type(exc).__name__}: {exc}",
+                procedure=proc_steps,
+                context={
+                    "trabajo": job.job_id,
+                    "archivo": job.filename,
+                    "etapa": job.stage,
+                    "accion": job.action_kind,
+                    "pasajero": "sí" if is_transient else "no",
+                    "url": job.source_url or "",
+                },
+                traceback_tail=traceback.format_exc(),
+                dedup_window_sec=0.0,
             )
             retry_kb = None
             retry_hint_line = ""

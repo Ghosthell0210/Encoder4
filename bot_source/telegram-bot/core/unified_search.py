@@ -13,6 +13,7 @@ from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.gatonplayseries import GatonplaySearchResult, search_gatonplay
 from core.donghua_search import DonghuaSearchResult, search_donghuas
 from core.imdb_meta import significant_query_tokens
+from core.lacartoons import LaCartoonsSearchResult, search_lacartoons
 from core.mega_mkv import MegaMkvSearchResult, search_mega_mkv
 from core.olympus_manga import search_olympus
 from core.submanhwa import SubmanhwaSearchResult, search_submanhwa
@@ -30,6 +31,7 @@ _SITE_BADGES: dict[str, str] = {
     "seriesdonghua": "🐉",
     "donghualife": "🐲",
     "xiansear": "⚔️",
+    "lacartoons": "📺",
     "submanhwa": "📖",
     "olympus": "📚",
 }
@@ -43,6 +45,7 @@ _SITE_LABELS: dict[str, str] = {
     "seriesdonghua": "SeriesDonghua",
     "donghualife": "DonghuaLife",
     "xiansear": "Xiansear",
+    "lacartoons": "LACartoons",
     "submanhwa": "SubManhwa",
     "olympus": "Olympus",
 }
@@ -125,6 +128,7 @@ async def search_unified(
     want_ayt = source in {"all", "animeyt"}
     want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
+    want_lac = source in {"all", "lacartoons"}
     want_smh = source in {"all", "submanhwa"}
     want_oly = source in {"all", "olympus"}
     dgh_site = source if source in DONGHUA_SITES else "all"
@@ -139,16 +143,18 @@ async def search_unified(
         if want_dgh
         else asyncio.sleep(0, result=[])
     )
+    lac_task = search_lacartoons(clean_q, limit=0) if want_lac else asyncio.sleep(0, result=[])
     smh_task = search_submanhwa(clean_q, limit=0) if want_smh else asyncio.sleep(0, result=[])
     oly_task = search_olympus(clean_q, limit=0) if want_oly else asyncio.sleep(0, result=[])
 
-    ccv_res, mmkv_res, gp_res, ayt_res, afv_res, dgh_res, smh_res, oly_res = await asyncio.gather(
+    ccv_res, mmkv_res, gp_res, ayt_res, afv_res, dgh_res, lac_res, smh_res, oly_res = await asyncio.gather(
         ccv_task,
         mmkv_task,
         gp_task,
         ayt_task,
         afv_task,
         dgh_task,
+        lac_task,
         smh_task,
         oly_task,
         return_exceptions=True,
@@ -327,6 +333,25 @@ async def search_unified(
     elif isinstance(oly_res, Exception):
         logger.debug("Error buscando en Olympus (%s): %s", clean_q, oly_res)
 
+    lac_items: list[UnifiedSearchItem] = []
+    if isinstance(lac_res, list):
+        for r in lac_res:
+            if not isinstance(r, LaCartoonsSearchResult):
+                continue
+            lac_items.append(
+                UnifiedSearchItem(
+                    source_site="lacartoons",
+                    item_id=f"lac_{r.series_id}",
+                    title=r.title,
+                    url=r.url,
+                    post_type="tv",
+                    overview=r.network,
+                    poster_url=r.poster_url,
+                )
+            )
+    elif isinstance(lac_res, Exception):
+        logger.debug("Error buscando en LACartoons (%s): %s", clean_q, lac_res)
+
     # Intercalar por relevancia y diversidad de fuente para que todos los catálogos brillen arriba
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
@@ -334,6 +359,7 @@ async def search_unified(
         gp_items,
         ayt_items,
         afv_items,
+        lac_items,
         dgh_buckets["seriesdonghua"],
         dgh_buckets["donghualife"],
         dgh_buckets["xiansear"],

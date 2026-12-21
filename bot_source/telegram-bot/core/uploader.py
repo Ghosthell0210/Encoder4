@@ -242,11 +242,24 @@ from core.archive_tools import (
 from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import (
     build_disk_safe_env,
+    detect_bgutil_pot_args,
+    detect_js_runtime,
     ensure_curl_cffi,
     ensure_ytdlp,
     find_playwright_chromium_executable,
     has_curl_cffi,
+    maybe_update_ytdlp,
 )
+try:
+    from core.youtube_fallback import (
+        format_youtube_blocked_message,
+        probe_youtube_fallback_info,
+        resolve_youtube_fallback_stream,
+    )
+except ImportError:
+    format_youtube_blocked_message = None  # type: ignore
+    probe_youtube_fallback_info = None  # type: ignore
+    resolve_youtube_fallback_stream = None  # type: ignore
 from core.ffmpeg_engine import JobCancelledError
 from core.incident_reporter import (
     read_recent_incidents_from_file,
@@ -815,6 +828,7 @@ async def _run_ytdlp_json_probe(
     impersonate: bool = False,
     headers: dict[str, str] | None = None,
     cookies_file: Path | None = None,
+    youtube_player_client: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
     cmd = [
         *_split_ytdlp_cmd(ytdlp),
@@ -824,6 +838,13 @@ async def _run_ytdlp_json_probe(
         "--socket-timeout",
         "20",
     ]
+    if youtube_player_client:
+        cmd.extend(["--extractor-args", f"youtube:player_client={youtube_player_client}"])
+    if _is_youtube_url(url):
+        js_rt = detect_js_runtime()
+        if js_rt:
+            cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+        cmd.extend(detect_bgutil_pot_args())
     if impersonate:
         cmd.extend(["--impersonate", "chrome"])
     if cookies_file and cookies_file.is_file():
@@ -2520,21 +2541,66 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
 
     ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if ytdlp:
-        rc, data, err_txt = await _run_ytdlp_json_probe(ytdlp, url, impersonate=False)
+        yt_probe_mode = _is_youtube_url(url)
+        yt_probe_ck = _find_youtube_cookies_file(bin_dir) if yt_probe_mode else None
+        probe_kw: dict[str, Any] = {"impersonate": False}
+        if yt_probe_ck is not None:
+            probe_kw["cookies_file"] = yt_probe_ck
+        rc, data, err_txt = await _run_ytdlp_json_probe(ytdlp, url, **probe_kw)
         if rc == 0 and data is not None:
             return _probe_from_ytdlp_json(url, data)
 
+        last_yt_probe_err = err_txt if yt_probe_mode else ""
         if err_txt:
             logger.warning("yt-dlp probe avisos: %s", err_txt[:220])
 
+        # En YouTube, rotar clientes sin cookies también durante el sondeo inicial
+        if yt_probe_mode:
+            for yt_client in _YOUTUBE_FALLBACK_CLIENTS:
+                yt_kw: dict[str, Any] = {"impersonate": False, "youtube_player_client": yt_client}
+                if yt_probe_ck is not None:
+                    yt_kw["cookies_file"] = yt_probe_ck
+                rc_yt, data_yt, err_yt = await _run_ytdlp_json_probe(ytdlp, url, **yt_kw)
+                if rc_yt == 0 and data_yt is not None:
+                    logger.info("Enlace de YouTube analizado mediante player_client=%s.", yt_client)
+                    return _probe_from_ytdlp_json(url, data_yt)
+                if err_yt and "no such option" not in err_yt.lower() and not _is_login_redirect_error(err_yt):
+                    last_yt_probe_err = err_yt
+
         # Reintento con impersonación TLS de Chrome vía curl-cffi ante HTTP 403 / Cloudflare
         if await asyncio.to_thread(ensure_curl_cffi, bin_dir):
-            rc_imp, data_imp, err_imp = await _run_ytdlp_json_probe(ytdlp, url, impersonate=True)
+            imp_kw: dict[str, Any] = {"impersonate": True}
+            if yt_probe_ck is not None:
+                imp_kw["cookies_file"] = yt_probe_ck
+            rc_imp, data_imp, err_imp = await _run_ytdlp_json_probe(ytdlp, url, **imp_kw)
             if rc_imp == 0 and data_imp is not None:
                 logger.info("Enlace resuelto mediante yt-dlp --impersonate chrome.")
                 return _probe_from_ytdlp_json(url, data_imp)
             if err_imp and "no such option" not in err_imp.lower():
                 logger.debug("yt-dlp --impersonate avisos: %s", err_imp[:180])
+                if yt_probe_mode and not last_yt_probe_err:
+                    last_yt_probe_err = err_imp
+
+        # Si YouTube sigue bloqueado: auto-actualizar yt-dlp (cooldown 24 h) y luego probar Invidious
+        if yt_probe_mode and _is_youtube_bot_check_error(last_yt_probe_err):
+            upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)
+            if upd_ok:
+                logger.info("yt-dlp auto-actualizado (%s); reintentando sondeo YouTube...", upd_detail)
+                retry_kw: dict[str, Any] = {"impersonate": False, "youtube_player_client": "android_vr"}
+                if yt_probe_ck is not None:
+                    retry_kw["cookies_file"] = yt_probe_ck
+                rc_up, data_up, err_up = await _run_ytdlp_json_probe(ytdlp, url, **retry_kw)
+                if rc_up == 0 and data_up is not None:
+                    return _probe_from_ytdlp_json(url, data_up)
+                if err_up and not _is_login_redirect_error(err_up):
+                    last_yt_probe_err = err_up
+            if probe_youtube_fallback_info is not None:
+                fb_info = await probe_youtube_fallback_info(url, validate_url_fn=_validate_external_url)
+                if fb_info is not None:
+                    logger.info("Metadatos de YouTube obtenidos vía respaldo sin cookies (Invidious).")
+                    return _probe_from_ytdlp_json(url, fb_info)
+            if format_youtube_blocked_message is not None:
+                raise RuntimeError(format_youtube_blocked_message(last_yt_probe_err, used_fallback=True))
 
     # Rescate automático con Playwright Chromium (iframes, MIME, cookies, headers)
     try:
@@ -3043,7 +3109,7 @@ async def _stream_direct_http_or_curl(
     return out_path
 
 
-_YOUTUBE_FALLBACK_CLIENTS = ("tv_embedded", "android_vr", "ios", "mweb", "web")
+_YOUTUBE_FALLBACK_CLIENTS = ("android_vr", "tv", "mweb", "tv_embedded", "ios", "web_safari", "web")
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -3171,6 +3237,11 @@ async def _run_ytdlp_download(
         ])
         if youtube_player_client:
             cmd.extend(["--extractor-args", f"youtube:player_client={youtube_player_client}"])
+        if _is_youtube_url(url):
+            js_rt = detect_js_runtime()
+            if js_rt:
+                cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+            cmd.extend(detect_bgutil_pot_args())
         if impersonate:
             cmd.extend(["--impersonate", "chrome"])
         if cookies_file and cookies_file.is_file():
@@ -5658,12 +5729,78 @@ async def download_from_url(
                     yt_real_err = err_imp
 
         if yt_mode and _is_youtube_bot_check_error(yt_real_err or last_err):
+            # Capa 2: auto-actualizar yt-dlp (cooldown 24 h) y reintentar una vez antes de respaldos externos
+            upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)
+            if upd_ok and not cancel_event.is_set():
+                logger.info("yt-dlp auto-actualizado (%s); reintentando descarga YouTube...", upd_detail)
+                rc_up, file_up, err_up = await _run_ytdlp_download(
+                    ytdlp,
+                    url,
+                    dest_dir,
+                    cancel_event,
+                    max_height,
+                    extra_headers,
+                    cookies_file=cookies_file,
+                    impersonate=False,
+                    on_progress=on_progress,
+                    audio_lang=audio_lang,
+                    audio_only=audio_only,
+                    youtube_player_client="android_vr",
+                )
+                if rc_up == 0 and file_up is not None:
+                    return file_up
+                if err_up and not _is_login_redirect_error(err_up):
+                    yt_real_err = err_up
+
+            # Capa 3: respaldo anónimo sin cookies vía Cobalt / Invidious
+            if resolve_youtube_fallback_stream is not None and not cancel_event.is_set():
+                fb_res = await resolve_youtube_fallback_stream(
+                    url,
+                    max_height=max_height,
+                    audio_only=audio_only,
+                    validate_url_fn=_validate_external_url,
+                )
+                if fb_res is not None:
+                    fb_url, fb_label, fb_headers = fb_res
+                    logger.info("Usando respaldo anónimo de YouTube (%s).", fb_label)
+                    try:
+                        merged_fb_headers = {**extra_headers, **fb_headers}
+                        if any(tok in fb_url.lower() for tok in (".m3u8", ".mpd")):
+                            rc_fb, file_fb, err_fb = await _run_ytdlp_download(
+                                ytdlp,
+                                fb_url,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                merged_fb_headers,
+                                cookies_file=None,
+                                impersonate=False,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                                audio_only=audio_only,
+                            )
+                            if rc_fb == 0 and file_fb is not None:
+                                return file_fb
+                            if err_fb:
+                                logger.warning("Descarga segmentada de respaldo YouTube (%s) falló: %s", fb_label, err_fb[:180])
+                        else:
+                            ext_out = ".webm" if "webm" in fb_url.lower() else (".m4a" if audio_only else ".mp4")
+                            fb_name = f"{Path(safe_name).stem}{ext_out}"
+                            return await _stream_direct_http_or_curl(
+                                fb_url, dest_dir / fb_name, merged_fb_headers, cancel_event, 0, on_progress
+                            )
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        logger.warning("Descarga por respaldo YouTube (%s) falló: %s", fb_label, exc)
+
+            if format_youtube_blocked_message is not None:
+                raise RuntimeError(format_youtube_blocked_message(yt_real_err or last_err, used_fallback=True))
             raw_tail = (yt_real_err or last_err).splitlines()[-1][:160]
-            ck_hint = (
-                "Configura cookies válidas en data/youtube_cookies.txt (o YOUTUBE_COOKIES_FILE) o un proxy, "
-                "y verifica que yt-dlp esté actualizado."
+            raise RuntimeError(
+                f"YouTube bloqueó la descarga desde esta IP ({raw_tail}). "
+                "Se probaron clientes alternativos y respaldo sin cookies; prueba más tarde o usa un proxy."
             )
-            raise RuntimeError(f"YouTube bloqueó la descarga desde esta IP ({raw_tail}). {ck_hint}")
 
     # Reintento 3: Rescate obligatorio con Playwright Chromium + Multi-Embed + Cookies + FFmpeg fallback
     logger.info("Activando rescate Playwright Chromium para %s...", url[:80])

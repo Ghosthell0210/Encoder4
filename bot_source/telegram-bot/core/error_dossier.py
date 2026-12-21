@@ -62,6 +62,14 @@ def classify_error_cause(
         return "La cuenta /login no tiene permisos de administrador de videollamadas en el canal/grupo."
     if "no hay cuenta" in low or ("/login" in low and ("falta" in low or "requiere" in low or "activa" in low)):
         return "Falta vincular o activar la cuenta de usuario (/login)."
+    if any(k in low for k in ("po token", "botguard", "missing a po token")):
+        return "YouTube exigió un reto PO Token (se intentó mitigación sin cookies y respaldo externo)."
+    if "cookies are no longer valid" in low or ("cookies" in low and "expiraron" in low):
+        return "Las cookies opcionales de YouTube expiraron; el bot reintentará sin cuenta o con respaldo externo."
+    if any(k in low for k in ("nsig extraction failed", "signature extraction failed", "unable to extract")):
+        return "YouTube cambió su reproductor y requiere una versión más reciente de yt-dlp."
+    if any(k in low for k in ("sign in to confirm you", "not a bot", "bot detection", "youtube bloqueó")):
+        return "YouTube aplicó verificación antibot / bloqueo de IP en el servidor (reintento sin cookies agotado)."
     if any(k in low for k in ("403", "forbidden", "cloudflare", "just a moment", "anti-bot", "antibot", "captcha")):
         return "Bloqueo anti-bot / Cloudflare o acceso denegado (HTTP 403/401) en el servidor de origen."
     if any(k in low for k in ("401", "unauthorized", "invalid token", "expired token")):

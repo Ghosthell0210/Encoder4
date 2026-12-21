@@ -270,6 +270,125 @@ def ensure_ytdlp(bin_dir: Path) -> str | None:
     return _detect_ytdlp(bin_dir)
 
 
+def detect_js_runtime() -> tuple[str, str] | None:
+    """Detecta un runtime JavaScript (deno o node) para retos EJS de yt-dlp."""
+    for name in ("deno", "node"):
+        found = shutil.which(name)
+        if found:
+            return name, found
+    return None
+
+
+def _has_bgutil_pot_plugin() -> bool:
+    for mod in (
+        "bgutil_ytdlp_pot_provider",
+        "yt_dlp_plugins.extractor.getpot_bgutil",
+        "yt_dlp_plugins.extractor.getpot_bgutil_http",
+        "yt_dlp_plugins.extractor.getpot_bgutil_script",
+    ):
+        try:
+            if importlib.util.find_spec(mod) is not None:
+                return True
+        except (ImportError, ValueError) as exc:
+            logger.debug("No se pudo inspeccionar módulo PO Token %s: %s", mod, exc)
+    return False
+
+
+def detect_bgutil_pot_args() -> list[str]:
+    """Devuelve argumentos opcionales de PO Token anónimo si bgutil está instalado/configurado."""
+    args: list[str] = []
+    pot_url = os.getenv("YTDLP_POT_SERVER_URL", "").strip()
+    pot_script_home = os.getenv("YTDLP_POT_SCRIPT_HOME", "").strip()
+    if pot_url:
+        if pot_url.startswith(("http://", "https://")) and "?" not in pot_url:
+            args.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={pot_url.rstrip('/')}"])
+        else:
+            logger.warning("YTDLP_POT_SERVER_URL ignorada por esquema no permitido o query en URL.")
+    elif pot_script_home and Path(pot_script_home).is_dir():
+        args.extend(["--extractor-args", f"youtubepot-bgutilscript:server_home={pot_script_home}"])
+    elif not _has_bgutil_pot_plugin():
+        return []
+    return args
+
+
+def _ytdlp_update_marker_path(bin_dir: Path, data_dir: Path | None = None) -> Path | None:
+    target_dir = data_dir if data_dir is not None else (bin_dir.resolve().parent / "data")
+    low_parts = {p.lower() for p in target_dir.parts}
+    if "public" in low_parts or "assets" in low_parts:
+        logger.warning("Ruta de marcador de actualización yt-dlp rechazada por estar en carpeta pública.")
+        return None
+    return target_dir / "ytdlp_update_state.json"
+
+
+def maybe_update_ytdlp(
+    bin_dir: Path,
+    *,
+    data_dir: Path | None = None,
+    cooldown_sec: float = 86400.0,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Actualiza yt-dlp una vez cada cooldown_sec segundos (por defecto 24 h) sin intervención manual."""
+    import json
+    import time
+
+    existing = _detect_ytdlp(bin_dir)
+    if not existing:
+        return False, "yt-dlp no está instalado."
+
+    marker = _ytdlp_update_marker_path(bin_dir, data_dir=data_dir)
+    now = time.time()
+    if not force and marker is not None and marker.is_file():
+        try:
+            state = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
+            last_ts = float(state.get("last_attempt_ts", 0.0) or 0.0)
+            if cooldown_sec > 0 and (now - last_ts) < cooldown_sec:
+                return False, "actualización reciente en cooldown"
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("No se pudo leer marcador de actualización yt-dlp %s: %s", marker, exc)
+
+    def _save_marker(ok: bool, detail: str) -> None:
+        if marker is None:
+            return
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            tmp = marker.with_suffix(".tmp")
+            payload = {"last_attempt_ts": now, "ok": bool(ok), "detail": detail[:200]}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(marker)
+        except OSError as exc:
+            logger.warning("No se pudo guardar marcador de actualización yt-dlp %s: %s", marker, exc)
+
+    env = build_disk_safe_env(bin_dir)
+    local_bin = bin_dir / "yt-dlp"
+    try:
+        if local_bin.is_file() and existing == str(local_bin):
+            res = subprocess.run([str(local_bin), "-U"], env=env, capture_output=True, text=True, timeout=180)
+            out_msg = (res.stdout or res.stderr or "").strip()
+            ok = res.returncode == 0
+            detail = out_msg.splitlines()[-1][:180] if out_msg else ("actualizado" if ok else f"rc={res.returncode}")
+            if not ok:
+                logger.warning("Falló auto-actualización binaria de yt-dlp: %s", detail)
+            _save_marker(ok, detail)
+            return ok, detail
+
+        base = _disk_base_dir(bin_dir)
+        for extra in (["--prefix", str(base / ".local")], ["--user"], []):
+            cmd = [sys.executable, "-m", "pip", "install", "-U", "--no-cache-dir", "--quiet", *extra, "yt-dlp"]
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+            if res.returncode == 0:
+                _register_local_site_packages(base)
+                _save_marker(True, "yt-dlp actualizado vía pip")
+                return True, "yt-dlp actualizado vía pip"
+            last_err = (res.stderr or res.stdout or "").strip()[:180]
+            logger.warning("Intento pip -U yt-dlp falló (%s): %s", " ".join(extra) or "default", last_err)
+        _save_marker(False, "no se pudo actualizar vía pip")
+        return False, "no se pudo actualizar vía pip"
+    except Exception as exc:
+        logger.warning("Error inesperado auto-actualizando yt-dlp: %s", exc)
+        _save_marker(False, str(exc)[:180])
+        return False, str(exc)[:180]
+
+
 def has_curl_cffi() -> bool:
     return importlib.util.find_spec("curl_cffi") is not None
 

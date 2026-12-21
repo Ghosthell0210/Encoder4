@@ -1,19 +1,28 @@
 {
   "latest": {
-    "release_id": "2026.12.21-2",
+    "release_id": "2026.12.21-3",
     "date": "2026-12-21",
-    "title": "Catálogo LACartoons en buscador unificado y descarga por temporadas",
+    "title": "Descargas de YouTube sin cookies: rotación en sondeo, auto-actualización y respaldo",
     "novedades": [
-      "Nuevo portal LACartoons (lacartoons.com) integrado en /buscar y en descarga directa de series por temporadas y capítulos.",
-      "Soporte automático para reproductores de LACartoons (OK.ru y rescate con navegador para EmbedOrigin y RPMVid)."
+      "Respaldo automático anónimo (sin cookies) con Cobalt/Invidious configurables cuando YouTube bloquea la IP del servidor.",
+      "Auto-actualización segura de yt-dlp (con intervalo de 24 horas) al detectar bloqueos antibot de YouTube.",
+      "Detección automática opcional de runtime JavaScript (Deno/Node) y proveedor PO Token bgutil si están instalados."
     ],
     "mejoras": [
-      "Si yt-dlp devuelve URL no soportada en un reproductor embed de un portal, la descarga activa automáticamente el rescate con Playwright Chromium."
+      "El análisis inicial de enlaces de YouTube ahora rota clientes alternativos (android_vr, tv, mweb, tv_embedded, ios, web_safari, web) igual que la descarga final, conservando el desempate webm/VP9.",
+      "El dossier diario de errores ahora diferencia claramente entre PO Token, bloqueo de IP de YouTube, cookies expiradas y versión desactualizada de yt-dlp."
     ],
-    "correcciones": [],
+    "correcciones": [
+      "Los mensajes de error de YouTube ya no exigen subir cookies manualmente como requisito principal."
+    ],
     "eliminaciones": []
   },
   "history": [
+    {
+      "release_id": "2026.12.21-2",
+      "date": "2026-12-21",
+      "title": "Catálogo LACartoons en buscador unificado y descarga por temporadas"
+    },
     {
       "release_id": "2026.12.21-1",
       "date": "2026-12-21",

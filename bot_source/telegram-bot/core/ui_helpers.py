@@ -1557,6 +1557,16 @@ def format_workspace_saved_card(
     return "\n".join(lines)
 
 
+def format_disk_usage_bar(used_bytes: int, total_bytes: int, width: int = 10) -> str:
+    """Devuelve barra visual compacta del espacio usado vs total en disco."""
+    tot = max(1, int(total_bytes or 0))
+    used = max(0, min(int(used_bytes or 0), tot))
+    ratio = used / tot
+    filled = max(0, min(width, int(round(ratio * width))))
+    bar = "█" * filled + "░" * (width - filled)
+    return f"[{bar}] {ratio * 100:.0f}%"
+
+
 def build_ls_keyboard(
     entries: list[WorkspaceEntry],
     rel_path: str,
@@ -1566,18 +1576,21 @@ def build_ls_keyboard(
     select_mode: bool = False,
     selected_rels: set[str] | None = None,
     page: int = 0,
-    page_size: int = 12,
+    page_size: int = 10,
+    active_filter: str = "all",
+    sort_by: str = "name",
+    search_query: str = "",
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     sel_set = selected_rels or set()
     total_items = len(entries)
-    eff_size = max(1, int(page_size or 12))
+    eff_size = max(1, int(page_size or 10))
     total_pages = max(1, (total_items + eff_size - 1) // eff_size)
     cur_page = max(0, min(int(page or 0), total_pages - 1))
     start_idx = cur_page * eff_size
     end_idx = min(total_items, start_idx + eff_size)
 
-    cap_lbl = "📥 Captura: ON" if capture_mode else "📥 Captura: OFF"
+    cap_lbl = "📥 Cap: ON" if capture_mode else "📥 Cap: OFF"
     if select_mode:
         rows.append(
             [
@@ -1587,49 +1600,75 @@ def build_ls_keyboard(
             ]
         )
     else:
-        top_row = [InlineKeyboardButton(cap_lbl, callback_data="ls:capmode")]
+        search_btn = (
+            InlineKeyboardButton("✖️ Quitar búsq.", callback_data="ls:clrsearch")
+            if (search_query or "").strip()
+            else InlineKeyboardButton("🔎 Buscar", callback_data="ls:search")
+        )
+        top_row = [InlineKeyboardButton(cap_lbl, callback_data="ls:capmode"), search_btn]
         if total_items > 0:
-            top_row.append(InlineKeyboardButton("☑️ Seleccionar", callback_data="ls:selmode:1"))
+            top_row.append(InlineKeyboardButton("☑️ Selecc.", callback_data="ls:selmode:1"))
         rows.append(top_row)
 
-    if rel_path and not select_mode:
-        parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
-        rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
+        flt = (active_filter or "all").strip().lower()
+        def _flt_btn(key: str, label: str) -> InlineKeyboardButton:
+            return InlineKeyboardButton(f"•{label}" if flt == key else label, callback_data=f"ls:flt:{key}")
+
+        rows.append(
+            [
+                _flt_btn("all", "Todo"),
+                _flt_btn("video", "🎬Vid"),
+                _flt_btn("archive", "🗜️Arc"),
+                _flt_btn("dir", "📁Dir"),
+                _flt_btn("other", "📄Otro"),
+            ]
+        )
+        sort_map = {"name": "Nombre", "size": "Tamaño ↓", "date": "Fecha ↓"}
+        sort_lbl = sort_map.get((sort_by or "name").strip().lower(), "Nombre")
+        nav_top = [InlineKeyboardButton(f"⇅ {sort_lbl}", callback_data="ls:sort")]
+        if rel_path:
+            parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
+            nav_top.append(InlineKeyboardButton("⬆️ Subir", callback_data=f"ls:open:{parent}"))
+            if "/" in str(rel_path):
+                nav_top.append(InlineKeyboardButton("⌂ Raíz", callback_data="ls:open:"))
+        rows.append(nav_top)
 
     for idx in range(start_idx, end_idx):
         entry = entries[idx]
+        num = idx + 1
+        icon = (
+            "📁"
+            if entry.is_dir
+            else ("🗜️" if entry.is_archive else ("🎬" if entry.is_video else "📄"))
+        )
+        pin_mark = "📌" if getattr(entry, "is_pinned", False) else ""
         if select_mode:
             checked = entry.rel_path in sel_set
             mark = "☑" if checked else "☐"
-            icon = "📁" if entry.is_dir else ("🗜️" if entry.is_archive else ("🎬" if entry.is_video else "📄"))
-            sz_lbl = "" if entry.is_dir else f" ({human_size(entry.size)})"
+            sz_lbl = "" if entry.is_dir else f" · {human_size(entry.size)}"
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"{mark} {icon} {entry.name[:28]}{sz_lbl}",
+                        f"{mark} {num}. {pin_mark}{icon} {entry.name[:24]}{sz_lbl}",
                         callback_data=f"ls:sel:{idx}",
                     )
                 ]
             )
             continue
 
-        rem_sec = int(getattr(entry, "ttl_remaining_sec", 0) or 0)
-        ttl_tag = f"·⏳{max(1, (rem_sec + 3599) // 3600)}h" if rem_sec > 0 else ""
+        label_main = f"{num}. {pin_mark}{icon} {entry.name[:22]}"
         if entry.is_dir:
             rows.append(
                 [
-                    InlineKeyboardButton(f"📁 {entry.name[:26]}", callback_data=f"ls:open:{entry.rel_path}"),
-                    InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
+                    InlineKeyboardButton(label_main, callback_data=f"ls:open:{entry.rel_path}"),
+                    InlineKeyboardButton("⚙️", callback_data=f"ls:item:{idx}"),
                     InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
                 ]
             )
         elif entry.is_archive:
             row = [
-                InlineKeyboardButton(
-                    f"🗜️ {entry.name[:18]} ({human_size(entry.size)}{ttl_tag})",
-                    callback_data=f"ls:extract:{idx}",
-                ),
-                InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
+                InlineKeyboardButton(label_main, callback_data=f"ls:item:{idx}"),
+                InlineKeyboardButton("📂", callback_data=f"ls:extract:{idx}"),
             ]
             if show_link_btn:
                 row.append(InlineKeyboardButton("🔗", callback_data=f"ls:link:{idx}"))
@@ -1637,26 +1676,16 @@ def build_ls_keyboard(
             rows.append(row)
         elif entry.is_video:
             row = [
-                InlineKeyboardButton(
-                    f"🎬 {entry.name[:14]}",
-                    callback_data=f"ls:comp:{idx}",
-                ),
-                InlineKeyboardButton(
-                    f"📤 Enviar ({human_size(entry.size)}{ttl_tag})",
-                    callback_data=f"ls:send:{idx}",
-                ),
+                InlineKeyboardButton(label_main, callback_data=f"ls:item:{idx}"),
+                InlineKeyboardButton("📤", callback_data=f"ls:send:{idx}"),
+                InlineKeyboardButton("🧹", callback_data=f"ls:remux:{idx}"),
+                InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
             ]
-            if show_link_btn:
-                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
-            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
             rows.append(row)
         else:
             row = [
-                InlineKeyboardButton(
-                    f"📄 {entry.name[:16]} ({human_size(entry.size)}{ttl_tag})",
-                    callback_data=f"ls:send:{idx}",
-                ),
-                InlineKeyboardButton("📦", callback_data=f"ls:packdir:{idx}"),
+                InlineKeyboardButton(label_main, callback_data=f"ls:item:{idx}"),
+                InlineKeyboardButton("📤", callback_data=f"ls:send:{idx}"),
             ]
             if show_link_btn:
                 row.append(InlineKeyboardButton("🔗", callback_data=f"ls:link:{idx}"))
@@ -1665,27 +1694,134 @@ def build_ls_keyboard(
 
     if total_pages > 1:
         nav_row: list[InlineKeyboardButton] = []
+        if total_pages > 2 and cur_page > 0:
+            nav_row.append(InlineKeyboardButton("⏮️", callback_data="ls:pgfirst"))
         if cur_page > 0:
             nav_row.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ls:page:{cur_page - 1}"))
         nav_row.append(InlineKeyboardButton(f"{cur_page + 1}/{total_pages}", callback_data="ls:noop"))
         if cur_page + 1 < total_pages:
             nav_row.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ls:page:{cur_page + 1}"))
+        if total_pages > 2 and cur_page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("⏭️", callback_data="ls:pglast"))
         rows.append(nav_row)
 
     if select_mode:
         sel_cnt = len(sel_set)
         if sel_cnt > 0:
             rows.append(
-                [InlineKeyboardButton(f"📦 Encapsular ({sel_cnt})", callback_data="ls:pack")]
+                [
+                    InlineKeyboardButton(f"📤 Enviar ({sel_cnt})", callback_data="ls:bsend"),
+                    InlineKeyboardButton(f"📂 Mover ({sel_cnt})", callback_data="ls:bmv"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(f"📦 Empaq. ({sel_cnt})", callback_data="ls:pack"),
+                    InlineKeyboardButton(f"🗑️ Borrar ({sel_cnt})", callback_data="ls:bdel"),
+                ]
             )
     else:
         rows.append(
             [
                 InlineKeyboardButton("🔄 Refrescar", callback_data=f"ls:open:{rel_path}"),
+                InlineKeyboardButton("📁 Nueva carp.", callback_data="ls:mkdir"),
                 InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
             ]
         )
     return InlineKeyboardMarkup(rows)
+
+
+def build_ls_item_keyboard(
+    idx: int,
+    entry: WorkspaceEntry,
+    *,
+    show_link_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    """Teclado de acciones rápidas para un elemento individual de /ls."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if entry.is_dir:
+        rows.append([InlineKeyboardButton("📁 Abrir carpeta", callback_data=f"ls:open:{entry.rel_path}")])
+    elif entry.is_video:
+        rows.append(
+            [
+                InlineKeyboardButton("🎬 Comprimir", callback_data=f"ls:comp:{idx}"),
+                InlineKeyboardButton("🧹 Remux", callback_data=f"ls:remux:{idx}"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton("ℹ️ MediaInfo", callback_data=f"ls:mediainfo:{idx}"),
+                InlineKeyboardButton("📸 Capturas", callback_data=f"ls:ss:{idx}"),
+            ]
+        )
+        send_row = [InlineKeyboardButton("📤 Enviar", callback_data=f"ls:send:{idx}")]
+        if show_link_btn:
+            send_row.append(InlineKeyboardButton("🔗 Link HTTP", callback_data=f"ls:link:{idx}"))
+        rows.append(send_row)
+    elif entry.is_archive:
+        rows.append(
+            [
+                InlineKeyboardButton("📂 Extraer", callback_data=f"ls:extract:{idx}"),
+                InlineKeyboardButton("📤 Enviar", callback_data=f"ls:send:{idx}"),
+            ]
+        )
+        if show_link_btn:
+            rows.append([InlineKeyboardButton("🔗 Link HTTP", callback_data=f"ls:link:{idx}")])
+    else:
+        send_row = [InlineKeyboardButton("📤 Enviar", callback_data=f"ls:send:{idx}")]
+        if show_link_btn:
+            send_row.append(InlineKeyboardButton("🔗 Link HTTP", callback_data=f"ls:link:{idx}"))
+        rows.append(send_row)
+
+    pin_lbl = "📍 Desfijar" if getattr(entry, "is_pinned", False) else "📌 Fijar (sin 48h)"
+    rows.append(
+        [
+            InlineKeyboardButton("✏️ Renombrar", callback_data=f"ls:ren:{idx}"),
+            InlineKeyboardButton("📂 Mover", callback_data=f"ls:mv:{idx}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(pin_lbl, callback_data=f"ls:pin:{idx}"),
+            InlineKeyboardButton("📦 Encapsular", callback_data=f"ls:packdir:{idx}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🗑️ Borrar", callback_data=f"ls:del:{idx}"),
+            InlineKeyboardButton("⬅️ Volver a /ls", callback_data="ls:back"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_ls_move_keyboard(
+    dest_dirs: list[str],
+) -> InlineKeyboardMarkup:
+    """Selector de carpeta destino para mover uno o varios elementos en /ls."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for d_idx, d_rel in enumerate(dest_dirs[:24]):
+        label = "⌂ / (Raíz)" if not d_rel else f"📁 /{d_rel[-36:]}"
+        rows.append([InlineKeyboardButton(label, callback_data=f"ls:mvgo:{d_idx}")])
+    rows.append(
+        [
+            InlineKeyboardButton("➕ Nueva carpeta destino", callback_data="ls:mvnew"),
+            InlineKeyboardButton("⬅️ Cancelar", callback_data="ls:back"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_ls_batch_delete_confirm_keyboard(count: int) -> InlineKeyboardMarkup:
+    """Confirmación explícita antes de borrar múltiples archivos en /ls."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"✅ Sí, borrar ({count})", callback_data="ls:bdelok"),
+                InlineKeyboardButton("❌ Cancelar", callback_data="ls:back"),
+            ]
+        ]
+    )
 
 
 def build_ls_pack_config_keyboard(

@@ -464,8 +464,10 @@ def register_admin_handlers(
         else:
             await safe_reply_text(target_msg, notice)
         if hasattr(db, "checkpoint"):
-            with contextlib.suppress(Exception):
+            try:
                 await db.checkpoint(backup=True)
+            except Exception as exc:
+                logger.warning("No se pudo volcar BD/espejo antes de reiniciar: %s", exc)
         await asyncio.sleep(0.6)
         await on_restart_requested()
 
@@ -764,8 +766,10 @@ def register_admin_handlers(
         await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
         if on_restart_requested is not None:
             if hasattr(db, "checkpoint"):
-                with contextlib.suppress(Exception):
+                try:
                     await db.checkpoint(backup=True)
+                except Exception as exc:
+                    logger.warning("No se pudo volcar BD/espejo antes de /update: %s", exc)
             await asyncio.sleep(0.8)
             await on_restart_requested()
 

@@ -138,6 +138,7 @@ class WorkspaceEntry:
     ttl_remaining_sec: int = 0
     is_pinned: bool = False
     category: str = "other"  # dir | apk | video | archive | other
+    mtime: float = 0.0
 
 
 def unique_workspace_path(workspace_root: Path, filename: str) -> Path:
@@ -346,6 +347,167 @@ def rename_workspace_entry(
     new_rel = new_target.relative_to(root).as_posix()
     if new_target == old_target:
         return new_rel, new_target
+
+
+def _migrate_workspace_meta_prefix(data_dir: Path, old_rel: str, new_rel: str) -> None:
+    """Migra entradas de TTL y pines tras renombrar o mover un archivo/carpeta."""
+    old_norm = _norm_rel_posix(old_rel)
+    new_norm = _norm_rel_posix(new_rel)
+    if not old_norm or not new_norm or old_norm == new_norm:
+        return
+    old_prefix = f"{old_norm}/"
+    ttl_map = load_workspace_ttl(data_dir)
+    ttl_changed = False
+    for k in list(ttl_map.keys()):
+        if k == old_norm:
+            ttl_map[new_norm] = ttl_map.pop(k)
+            ttl_changed = True
+        elif k.startswith(old_prefix):
+            ttl_map[f"{new_norm}/{k[len(old_prefix):]}"] = ttl_map.pop(k)
+            ttl_changed = True
+    if ttl_changed:
+        _save_workspace_ttl(data_dir, ttl_map)
+
+    pins = load_workspace_pins(data_dir)
+    pins_changed = False
+    for p in list(pins):
+        if p == old_norm:
+            pins.discard(p)
+            pins.add(new_norm)
+            pins_changed = True
+        elif p.startswith(old_prefix):
+            pins.discard(p)
+            pins.add(f"{new_norm}/{p[len(old_prefix):]}")
+            pins_changed = True
+    if pins_changed:
+        _save_workspace_pins(data_dir, pins)
+
+
+def create_workspace_folder(
+    workspace_root: Path,
+    parent_rel: str,
+    folder_name: str,
+) -> tuple[str, Path]:
+    """Crea una subcarpeta segura dentro de workspace_root."""
+    root = workspace_root.resolve()
+    parent_dir = resolve_workspace_path(root, parent_rel)
+    if not parent_dir.exists() or not parent_dir.is_dir():
+        raise FileNotFoundError("La carpeta padre no existe en /ls.")
+    raw = (folder_name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or raw in {".", ".."} or ".." in raw:
+        raise ValueError("Nombre de carpeta inválido (no uses barras ni '..').")
+    clean = re.sub(r"[®™©]+", "", raw)
+    clean = re.sub(r"[:*?\"><|]+", " ", clean)
+    clean = "".join(c if c.isalnum() or c in " -_.()[]" else " " for c in clean)
+    clean = re.sub(r"_+", "_", clean)
+    clean = " ".join(clean.split()).strip(" .")
+    if not clean:
+        raise ValueError("El nombre de la carpeta no contiene caracteres válidos.")
+    target = (parent_dir / clean).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError("Ruta resultante fuera del espacio de trabajo permitido.") from exc
+    target.mkdir(parents=True, exist_ok=True)
+    return target.relative_to(root).as_posix(), target
+
+
+def move_workspace_entry(
+    workspace_root: Path,
+    data_dir: Path,
+    src_rel_path: str,
+    dest_dir_rel: str,
+) -> tuple[str, Path]:
+    """Mueve un archivo o carpeta hacia dest_dir_rel preservando TTL y pines."""
+    root = workspace_root.resolve()
+    src = resolve_workspace_path(root, src_rel_path)
+    if not src.exists():
+        raise FileNotFoundError("El elemento de origen no existe en /ls.")
+    dest_dir = resolve_workspace_path(root, dest_dir_rel)
+    if not dest_dir.exists() or not dest_dir.is_dir():
+        raise FileNotFoundError("La carpeta de destino no existe en /ls.")
+    src_resolved = src.resolve()
+    dest_resolved = dest_dir.resolve()
+    if src_resolved.is_dir():
+        if dest_resolved == src_resolved or src_resolved in dest_resolved.parents:
+            raise ValueError("No puedes mover una carpeta dentro de sí misma.")
+    old_rel = src_resolved.relative_to(root).as_posix()
+    new_target = (dest_resolved / src_resolved.name).resolve()
+    try:
+        new_target.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError("Ruta de destino fuera del espacio de trabajo permitido.") from exc
+    new_rel = new_target.relative_to(root).as_posix()
+    if new_target == src_resolved:
+        return new_rel, new_target
+    if new_target.exists():
+        raise FileExistsError(f"Ya existe '{src_resolved.name}' en la carpeta de destino.")
+    shutil.move(str(src_resolved), str(new_target))
+    _migrate_workspace_meta_prefix(data_dir, old_rel, new_rel)
+    return new_rel, new_target
+
+
+def list_workspace_dirs_recursive(
+    workspace_root: Path,
+    *,
+    exclude_rels: set[str] | None = None,
+    max_dirs: int = 40,
+) -> list[str]:
+    """Lista rutas relativas de carpetas disponibles (incluye raíz '') excluyendo las bloqueadas."""
+    root = workspace_root.resolve()
+    result: list[str] = [""]
+    if not root.exists():
+        return result
+    excl_norms = {_norm_rel_posix(r) for r in (exclude_rels or set()) if _norm_rel_posix(r)}
+    for r_dir, dirs, _files in os.walk(root, followlinks=False):
+        dirs.sort(key=str.lower)
+        for d_name in list(dirs):
+            cand = (Path(r_dir) / d_name).resolve()
+            if cand.is_symlink():
+                dirs.remove(d_name)
+                continue
+            try:
+                rel_p = cand.relative_to(root).as_posix()
+            except ValueError:
+                dirs.remove(d_name)
+                continue
+            if any(rel_p == ex or rel_p.startswith(f"{ex}/") for ex in excl_norms):
+                dirs.remove(d_name)
+                continue
+            result.append(rel_p)
+            if len(result) >= max_dirs:
+                return result
+    return result
+
+
+def delete_workspace_entries(
+    workspace_root: Path,
+    data_dir: Path,
+    rel_paths: list[str],
+) -> tuple[int, int, list[str]]:
+    """Elimina múltiples elementos en /ls y devuelve (borrados, bytes_liberados, fallidos)."""
+    deleted = 0
+    freed_bytes = 0
+    failed: list[str] = []
+    for rel in rel_paths:
+        try:
+            target = resolve_workspace_path(workspace_root, rel)
+            if not target.exists():
+                remove_workspace_ttl(data_dir, rel)
+                continue
+            if target.is_dir():
+                item_bytes = _dir_size_bytes(target)
+                shutil.rmtree(target)
+            else:
+                item_bytes = int(target.stat(follow_symlinks=False).st_size)
+                target.unlink(missing_ok=True)
+            remove_workspace_ttl(data_dir, rel)
+            freed_bytes += item_bytes
+            deleted += 1
+        except Exception as exc:
+            logger.warning("No se pudo borrar elemento de /ls (%s): %s", rel, exc)
+            failed.append(Path(rel).name or rel)
+    return deleted, freed_bytes, failed
     if new_target.exists():
         raise FileExistsError(f"Ya existe un elemento llamado '{clean_new}' en esa carpeta.")
 
@@ -466,19 +628,50 @@ def classify_workspace_entry(path: Path, is_dir: bool) -> str:
     return "other"
 
 
-def filter_workspace_entries(entries: list[WorkspaceEntry], active_filter: str) -> list[WorkspaceEntry]:
+def filter_workspace_entries(
+    entries: list[WorkspaceEntry],
+    active_filter: str,
+    *,
+    search_query: str = "",
+    sort_by: str = "name",
+) -> list[WorkspaceEntry]:
     flt = (active_filter or "all").strip().lower()
     if flt == "all":
-        return list(entries)
-    if flt == "pinned":
-        return [e for e in entries if getattr(e, "is_pinned", False)]
-    if flt == "apk":
-        return [e for e in entries if getattr(e, "category", "") == "apk"]
-    if flt == "video":
-        return [e for e in entries if getattr(e, "is_video", False)]
-    if flt == "archive":
-        return [e for e in entries if getattr(e, "is_archive", False) or getattr(e, "category", "") == "archive"]
-    return list(entries)
+        filtered = list(entries)
+    elif flt == "pinned":
+        filtered = [e for e in entries if getattr(e, "is_pinned", False)]
+    elif flt == "dir":
+        filtered = [e for e in entries if getattr(e, "is_dir", False)]
+    elif flt == "apk":
+        filtered = [e for e in entries if getattr(e, "category", "") == "apk"]
+    elif flt == "video":
+        filtered = [e for e in entries if getattr(e, "is_video", False)]
+    elif flt == "archive":
+        filtered = [e for e in entries if getattr(e, "is_archive", False) or getattr(e, "category", "") == "archive"]
+    elif flt == "other":
+        filtered = [
+            e
+            for e in entries
+            if not getattr(e, "is_dir", False)
+            and not getattr(e, "is_video", False)
+            and not getattr(e, "is_archive", False)
+            and getattr(e, "category", "") not in {"archive", "dir", "video"}
+        ]
+    else:
+        filtered = list(entries)
+
+    q = (search_query or "").strip().lower()
+    if q:
+        filtered = [e for e in filtered if q in str(getattr(e, "name", "")).lower()]
+
+    norm_sort = (sort_by or "name").strip().lower()
+    if norm_sort == "size":
+        filtered.sort(key=lambda e: (bool(e.is_dir), not bool(e.is_pinned), -int(e.size or 0), e.name.lower()))
+    elif norm_sort == "date":
+        filtered.sort(key=lambda e: (not bool(e.is_pinned), -float(getattr(e, "mtime", 0.0) or 0.0), e.name.lower()))
+    else:
+        filtered.sort(key=lambda e: (not bool(e.is_dir), not bool(e.is_pinned), e.name.lower()))
+    return filtered
 
 
 def get_workspace_usage_bytes(workspace_root: Path) -> tuple[int, int]:
@@ -518,7 +711,9 @@ def list_workspace_dir(
                 continue
             p = Path(item.path)
             is_dir = item.is_dir(follow_symlinks=False)
-            size = 0 if is_dir else item.stat(follow_symlinks=False).st_size
+            st = item.stat(follow_symlinks=False)
+            size = 0 if is_dir else st.st_size
+            mtime = float(getattr(st, "st_mtime", 0.0) or 0.0)
             rel_posix = p.relative_to(root).as_posix()
             rel = str(p.relative_to(root))
             pinned = rel_posix in pins
@@ -535,6 +730,7 @@ def list_workspace_dir(
                     ttl_remaining_sec=rem_sec,
                     is_pinned=pinned,
                     category=classify_workspace_entry(p, is_dir),
+                    mtime=mtime,
                 )
             )
     entries.sort(key=lambda e: (not e.is_dir, not e.is_pinned, e.name.lower()))

@@ -631,9 +631,10 @@ def register_pcgames_handlers(
 
             item = s_ctx["results"][idx]
             await _safe_answer_cb(query, f"Cargando ficha de {item.title[:28]}...")
-            await _safe_edit_panel(
-                query.message,
+            loading_msg = await query.message.reply_text(
                 f"🔍 Cargando ficha de <b>{html.escape(item.title)}</b> y sus enlaces...",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
             try:
                 await _open_ficha_for_url(
@@ -641,13 +642,13 @@ def register_pcgames_handlers(
                     uid,
                     item.url,
                     search_id=search_id,
-                    edit_msg=query.message,
+                    edit_msg=loading_msg,
                 )
             except Exception as exc:
                 item_src = "DODI Repacks" if _item_source(item) == "dodi" else "Gamezfull"
                 logger.exception("Error al obtener ficha PC Games (%s): %s", item_src, exc)
                 await _safe_edit_panel(
-                    query.message,
+                    loading_msg,
                     f"⚠️ Error al obtener ficha de {item_src}: <code>{html.escape(str(exc)[:180])}</code>",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a resultados", callback_data=f"pcgames:back:{search_id}")]]),
                 )

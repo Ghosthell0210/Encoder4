@@ -1007,7 +1007,7 @@ def register_manga_handlers(
                 _user_label(query),
                 query.message.chat.id,
                 chosen.url,
-                wait_msg=query.message,
+                wait_msg=None,
                 search_id=search_id,
             )
             return

@@ -69,6 +69,19 @@ def is_sensitive_setting_key(key: str) -> bool:
     return any(tok in low for tok in SENSITIVE_KEY_TOKENS)
 
 
+def is_safe_backup_setting_key(key: str) -> bool:
+    """Devuelve True si una clave operativa no sensible puede incluirse en el espejo JSON."""
+    clean = (key or "").strip()
+    if not clean or is_sensitive_setting_key(clean):
+        return False
+    if clean in SAFE_BACKUP_SETTING_KEYS:
+        return True
+    if clean.startswith("ls_capture_mode:"):
+        uid_part = clean.split(":", 1)[1]
+        return uid_part.isdigit()
+    return False
+
+
 def _strip_url_creds_and_query(raw_url: str) -> str:
     raw = (raw_url or "").strip()
     if not raw:
@@ -907,8 +920,8 @@ class Database:
             row_cnt = await cur.fetchone()
             settings_count = int(row_cnt["cnt"]) if row_cnt else 0
 
-        if settings_count == 0 and str(self.db_path) != ":memory:":
-            await self._restore_from_auto_mirror_if_fresh()
+        if str(self.db_path) != ":memory:":
+            await self._restore_from_auto_mirror_if_fresh(db_was_fresh=(settings_count == 0))
 
         defaults = {
             "access_mode": default_access_mode,
@@ -923,24 +936,34 @@ class Database:
                 (key, value),
             )
         await self._conn.commit()
-        with contextlib.suppress(Exception):
+        try:
             await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception as exc:
+            logger.warning("No se pudo ejecutar wal_checkpoint al iniciar BD: %s", exc)
         if str(self.db_path) != ":memory:":
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+            except Exception as exc:
+                logger.warning("No se pudo crear snapshot .bak al iniciar BD: %s", exc)
             await self.save_auto_mirror()
 
     async def checkpoint(self, backup: bool = True) -> None:
         if self._conn is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._conn.commit()
-            with contextlib.suppress(Exception):
+            except Exception as exc:
+                logger.warning("No se pudo confirmar transacción en checkpoint(): %s", exc)
+            try:
                 await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception as exc:
+                logger.warning("No se pudo ejecutar wal_checkpoint en checkpoint(): %s", exc)
             if backup and str(self.db_path) != ":memory:":
                 await self.save_auto_mirror()
         if backup and str(self.db_path) != ":memory:":
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+            except Exception as exc:
+                logger.warning("No se pudo crear snapshot .bak en checkpoint(): %s", exc)
 
     async def _build_safe_auto_mirror_payload(self) -> dict[str, Any]:
         all_settings = await self.get_all_settings()
@@ -950,7 +973,7 @@ class Database:
             if is_sensitive_setting_key(k):
                 omitted += 1
                 continue
-            if k not in SAFE_BACKUP_SETTING_KEYS:
+            if not is_safe_backup_setting_key(k):
                 continue
             sval = str(v)
             if k in {"futbol_domain", "public_download_base_url"} and sval:
@@ -971,8 +994,10 @@ class Database:
                     "username": str(u.username or ""),
                     "added_by": int(u.added_by),
                     "added_at": int(u.added_at),
+                    "custom_thumb_file_id": str(u.custom_thumb_file_id or ""),
                     "send_as_document": bool(u.send_as_document),
                     "auto_mode": bool(u.auto_mode),
+                    "default_options_json": str(u.default_options_json or ""),
                     "watermark_text": str(u.watermark_text or ""),
                     "watermark_pos": str(u.watermark_pos or "br"),
                     "output_channel_id": u.output_channel_id,
@@ -1024,7 +1049,7 @@ class Database:
         except Exception as exc:
             logger.warning("No se pudo actualizar espejo automático de ajustes: %s", exc)
 
-    async def _restore_from_auto_mirror_if_fresh(self) -> None:
+    async def _restore_from_auto_mirror_if_fresh(self, *, db_was_fresh: bool = True) -> None:
         targets = [p for p in auto_mirror_paths(Path(self.db_path)) if p.is_file()]
         if not targets:
             return
@@ -1055,7 +1080,7 @@ class Database:
             if isinstance(raw_settings, dict):
                 for raw_k, raw_v in raw_settings.items():
                     key = str(raw_k or "").strip()
-                    if is_sensitive_setting_key(key) or key not in SAFE_BACKUP_SETTING_KEYS:
+                    if not is_safe_backup_setting_key(key):
                         continue
                     sval = str(raw_v if raw_v is not None else "").strip()
                     if not sval:
@@ -1064,11 +1089,12 @@ class Database:
                         sval = _strip_url_creds_and_query(sval)
                         if not sval:
                             continue
-                    await self.conn.execute(
+                    cur = await self.conn.execute(
                         "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);",
                         (key, sval),
                     )
-                    restored_settings += 1
+                    if (cur.rowcount or 0) > 0:
+                        restored_settings += 1
 
             raw_users = raw_obj.get("users")
             if isinstance(raw_users, list):
@@ -1088,23 +1114,97 @@ class Database:
                             out_cid = int(out_cid_raw)
                         except (TypeError, ValueError):
                             out_cid = None
+                    def_opts_raw = str(item.get("default_options_json") or "").strip()
+                    safe_def_opts = ""
+                    if def_opts_raw:
+                        try:
+                            parsed_opts = json.loads(def_opts_raw)
+                            if isinstance(parsed_opts, dict):
+                                safe_opts_dict = {
+                                    ok: ov
+                                    for ok, ov in parsed_opts.items()
+                                    if not is_sensitive_setting_key(str(ok))
+                                }
+                                safe_def_opts = json.dumps(safe_opts_dict, ensure_ascii=False)
+                        except (TypeError, ValueError):
+                            logger.warning("default_options_json inválido en espejo para usuario %s", uid)
+                    thumb_fid = str(item.get("custom_thumb_file_id") or "").strip()[:256]
+                    wm_text = str(item.get("watermark_text") or "").strip()[:64]
+                    wm_pos = str(item.get("watermark_pos") or "br").strip()
+                    if wm_pos not in {"tl", "tr", "bl", "br"}:
+                        wm_pos = "br"
+                    out_title = str(item.get("output_channel_title") or "").strip()[:120]
                     inserted = await self.insert_user_if_missing(
                         uid,
                         username=str(item.get("username") or ""),
                         added_by=int(item.get("added_by") or 0),
                         added_at=int(item.get("added_at") or 0),
+                        custom_thumb_file_id=thumb_fid or None,
                         send_as_document=bool(item.get("send_as_document", False)),
                         auto_mode=bool(item.get("auto_mode", False)),
-                        watermark_text=str(item.get("watermark_text") or ""),
-                        watermark_pos=str(item.get("watermark_pos") or "br"),
+                        default_options_json=safe_def_opts or None,
+                        watermark_text=wm_text,
+                        watermark_pos=wm_pos,
                         output_channel_id=out_cid,
-                        output_channel_title=str(item.get("output_channel_title") or ""),
+                        output_channel_title=out_title,
                     )
                     if inserted:
                         restored_users += 1
+                    else:
+                        # Fusión segura: no pisar valores recientes; solo rellenar campos vacíos/NULL
+                        # (y si la BD estaba recién creada, recuperar también flags del dueño recién sembrado).
+                        async with self.conn.execute(
+                            """
+                            SELECT custom_thumb_file_id, send_as_document, auto_mode,
+                                   default_options_json, watermark_text, watermark_pos,
+                                   output_channel_id, output_channel_title
+                            FROM users WHERE user_id = ?;
+                            """,
+                            (uid,),
+                        ) as cur_u:
+                            row_u = await cur_u.fetchone()
+                        if row_u is not None:
+                            updates: list[str] = []
+                            params: list[Any] = []
+                            if safe_def_opts and not str(row_u["default_options_json"] or "").strip():
+                                updates.append("default_options_json = ?")
+                                params.append(safe_def_opts)
+                            if thumb_fid and not str(row_u["custom_thumb_file_id"] or "").strip():
+                                updates.append("custom_thumb_file_id = ?")
+                                params.append(thumb_fid)
+                            if wm_text and not str(row_u["watermark_text"] or "").strip():
+                                updates.append("watermark_text = ?")
+                                params.append(wm_text)
+                                updates.append("watermark_pos = ?")
+                                params.append(wm_pos)
+                            elif db_was_fresh and wm_pos != "br" and str(row_u["watermark_pos"] or "br") == "br":
+                                updates.append("watermark_pos = ?")
+                                params.append(wm_pos)
+                            if out_cid is not None and row_u["output_channel_id"] is None:
+                                updates.append("output_channel_id = ?")
+                                params.append(out_cid)
+                                updates.append("output_channel_title = ?")
+                                params.append(out_title)
+                            if db_was_fresh:
+                                if bool(item.get("send_as_document", False)) and not bool(row_u["send_as_document"]):
+                                    updates.append("send_as_document = 1")
+                                if bool(item.get("auto_mode", False)) and not bool(row_u["auto_mode"]):
+                                    updates.append("auto_mode = 1")
+                            if updates:
+                                params.append(uid)
+                                await self.conn.execute(
+                                    f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?;",
+                                    tuple(params),
+                                )
+                                restored_users += 1
 
             raw_channels = raw_obj.get("watched_channels")
             if isinstance(raw_channels, list):
+                existing_ch = await self.list_watched_channels()
+                seen_ch = {
+                    (int(w.user_id), _strip_url_creds_and_query(w.channel_url))
+                    for w in existing_ch
+                }
                 for item in raw_channels[:500]:
                     if not isinstance(item, dict):
                         continue
@@ -1114,7 +1214,7 @@ class Database:
                     except (TypeError, ValueError):
                         continue
                     safe_url = _strip_url_creds_and_query(str(item.get("channel_url") or ""))
-                    if uid == 0 or not safe_url:
+                    if uid == 0 or not safe_url or (uid, safe_url) in seen_ch:
                         continue
                     max_h_raw = item.get("max_height")
                     max_h = int(max_h_raw) if isinstance(max_h_raw, int) and max_h_raw > 0 else None
@@ -1131,6 +1231,7 @@ class Database:
                     )
                     if item.get("enabled") is False:
                         await self.toggle_watched_channel(rec.id)
+                    seen_ch.add((uid, safe_url))
                     restored_channels += 1
 
             raw_favs = raw_obj.get("futbol_favorites")
@@ -1231,16 +1332,24 @@ class Database:
         if self._conn is not None:
             if str(self.db_path) != ":memory:":
                 await self.save_auto_mirror()
-            with contextlib.suppress(Exception):
+            try:
                 await self._conn.commit()
-            with contextlib.suppress(Exception):
+            except Exception as exc:
+                logger.warning("No se pudo confirmar transacción al cerrar BD: %s", exc)
+            try:
                 await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            with contextlib.suppress(Exception):
+            except Exception as exc:
+                logger.warning("No se pudo ejecutar wal_checkpoint al cerrar BD: %s", exc)
+            try:
                 await self._conn.close()
+            except Exception as exc:
+                logger.warning("No se pudo cerrar conexión SQLite limpiamente: %s", exc)
             self._conn = None
         if str(self.db_path) != ":memory:" and Path(self.db_path).is_file():
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(_snapshot_sqlite_backup, Path(self.db_path))
+            except Exception as exc:
+                logger.warning("No se pudo crear snapshot .bak al cerrar BD: %s", exc)
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -1264,7 +1373,7 @@ class Database:
             (key, str(value)),
         )
         await self._conn.commit()
-        if not is_sensitive_setting_key(key):
+        if is_safe_backup_setting_key(key):
             await self.save_auto_mirror()
 
     async def get_all_settings(self) -> dict[str, str]:
@@ -1395,6 +1504,7 @@ class Database:
             (file_id, user_id),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def get_custom_thumb(self, user_id: int) -> str | None:
         async with self.conn.execute(
@@ -1410,6 +1520,7 @@ class Database:
             (1 if send_as_doc else 0, user_id),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def get_send_as_document(self, user_id: int) -> bool:
         async with self.conn.execute(
@@ -1425,6 +1536,7 @@ class Database:
             (1 if enabled else 0, user_id),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def save_default_options(self, user_id: int, options_dict: dict[str, Any]) -> None:
         await self.ensure_user_profile(user_id)
@@ -1434,6 +1546,7 @@ class Database:
             (payload, user_id),
         )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def get_default_options(self, user_id: int) -> dict[str, Any] | None:
         async with self.conn.execute(
@@ -1463,6 +1576,7 @@ class Database:
                 (text.strip()[:48], user_id),
             )
         await self._conn.commit()
+        await self.save_auto_mirror()
 
     async def set_output_channel(
         self,
@@ -2100,8 +2214,10 @@ class Database:
         username: str = "",
         added_by: int = 0,
         added_at: int = 0,
+        custom_thumb_file_id: str | None = None,
         send_as_document: bool = False,
         auto_mode: bool = False,
+        default_options_json: str | None = None,
         watermark_text: str = "",
         watermark_pos: str = "br",
         output_channel_id: int | None = None,
@@ -2114,17 +2230,20 @@ class Database:
             """
             INSERT OR IGNORE INTO users (
                 user_id, username, added_by, added_at,
-                send_as_document, auto_mode, watermark_text, watermark_pos,
+                custom_thumb_file_id, send_as_document, auto_mode,
+                default_options_json, watermark_text, watermark_pos,
                 output_channel_id, output_channel_title
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 int(user_id),
                 str(username or "").lstrip("@")[:64],
                 int(added_by or 0),
                 ts,
+                str(custom_thumb_file_id)[:256] if custom_thumb_file_id else None,
                 1 if send_as_document else 0,
                 1 if auto_mode else 0,
+                str(default_options_json) if default_options_json else None,
                 str(watermark_text or "")[:64],
                 clean_pos,
                 int(output_channel_id) if output_channel_id is not None else None,

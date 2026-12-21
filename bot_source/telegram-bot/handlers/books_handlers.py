@@ -693,9 +693,10 @@ def register_books_handlers(
 
             book_item: BookItem = s_ctx["results"][idx]
             await _safe_answer_cb(query, f"Cargando ficha de {book_item.title[:26]}...")
-            await _safe_edit_panel(
-                query.message,
+            loading_msg = await query.message.reply_text(
                 f"📚 Cargando ficha y enlaces legales de <b>{html.escape(book_item.title)}</b>...",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
             try:
                 await _open_book_ficha(
@@ -703,12 +704,12 @@ def register_books_handlers(
                     uid,
                     book_item,
                     search_id=search_id,
-                    edit_msg=query.message,
+                    edit_msg=loading_msg,
                 )
             except Exception as exc:
                 logger.exception("Error abriendo ficha de libro (%s): %s", book_item.title[:40], exc)
                 await _safe_edit_panel(
-                    query.message,
+                    loading_msg,
                     f"⚠️ Error cargando ficha del libro: <code>{html.escape(str(exc)[:180])}</code>",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a resultados", callback_data=f"books:back:{search_id}")]]),
                 )

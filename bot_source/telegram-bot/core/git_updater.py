@@ -120,7 +120,24 @@ def _sync_source_tree_with_files(src_root: Path, app_dir: Path) -> tuple[int, li
             dest_dir = app_resolved / rel_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
             for fn in files:
-                if fn == ".env" or fn.endswith((".pyc", ".pyo", ".db", ".session", ".session-journal")):
+                low_fn = fn.lower()
+                if (
+                    fn == ".env"
+                    or low_fn in {"settings_mirror.json", ".hydrocompress_settings_backup.json"}
+                    or low_fn.endswith((
+                        ".pyc",
+                        ".pyo",
+                        ".db",
+                        ".db-wal",
+                        ".db-shm",
+                        ".db.bak",
+                        ".bak",
+                        ".session",
+                        ".session-journal",
+                        ".session-wal",
+                        ".session-shm",
+                    ))
+                ):
                     continue
                 src_file = Path(root) / fn
                 dst_file = dest_dir / fn

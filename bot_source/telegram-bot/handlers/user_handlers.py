@@ -31,19 +31,28 @@ from core.archive_tools import (
     collect_candidate_archive_passwords,
     create_workspace_archive,
     create_workspace_archive_parts,
+    create_workspace_folder,
+    delete_workspace_entries,
     extract_archive,
+    filter_workspace_entries,
     format_archive_preview_name,
     format_archive_split_label,
+    get_workspace_usage_bytes,
     is_archive_file,
     is_secondary_multipart_member,
     list_workspace_dir,
+    list_workspace_dirs_recursive,
     measure_workspace_items,
+    move_workspace_entry,
+    pin_workspace_path,
     probe_archive_status,
     register_workspace_ttl,
     remove_workspace_ttl,
+    rename_workspace_entry,
     resolve_workspace_path,
     sanitize_archive_stem,
     unique_workspace_path,
+    unpin_workspace_path,
 )
 try:
     from core.compucalitv import (
@@ -252,7 +261,10 @@ from core.ui_helpers import (
     build_compress_options_keyboard,
     build_help_keyboard,
     build_host_folder_keyboard,
+    build_ls_batch_delete_confirm_keyboard,
+    build_ls_item_keyboard,
     build_ls_keyboard,
+    build_ls_move_keyboard,
     build_ls_pack_config_keyboard,
     build_ls_pack_done_keyboard,
     build_main_menu_keyboard,
@@ -268,6 +280,7 @@ from core.ui_helpers import (
     build_youtube_search_keyboard,
     format_apk_ficha_caption,
     format_compucali_ficha_caption,
+    format_disk_usage_bar,
     format_help_card,
     format_home_card,
     format_parts_mode_label,
@@ -350,6 +363,10 @@ def register_user_handlers(
     awaiting_ls_pack_pwd: set[int] = set()
     awaiting_ls_pack_split: set[int] = set()
     awaiting_ls_extract_pwd: dict[int, str] = {}
+    awaiting_ls_search: set[int] = set()
+    awaiting_ls_rename: dict[int, str] = {}
+    awaiting_ls_mkdir: dict[int, str] = {}
+    awaiting_ls_move_mkdir: dict[int, dict[str, Any]] = {}
     ls_capture_cache: dict[int, bool] = {}
     bot_username_cache: dict[str, str] = {"val": ""}
 
@@ -411,12 +428,20 @@ def register_user_handlers(
             or uid in awaiting_ls_pack_pwd
             or uid in awaiting_ls_pack_split
             or uid in awaiting_ls_extract_pwd
+            or uid in awaiting_ls_search
+            or uid in awaiting_ls_rename
+            or uid in awaiting_ls_mkdir
+            or uid in awaiting_ls_move_mkdir
         ):
             had_state = True
         awaiting_ls_pack_name.discard(uid)
         awaiting_ls_pack_pwd.discard(uid)
         awaiting_ls_pack_split.discard(uid)
         awaiting_ls_extract_pwd.pop(uid, None)
+        awaiting_ls_search.discard(uid)
+        awaiting_ls_rename.pop(uid, None)
+        awaiting_ls_mkdir.pop(uid, None)
+        awaiting_ls_move_mkdir.pop(uid, None)
         try:
             from handlers.books_handlers import awaiting_books_search_users
 
@@ -1293,6 +1318,12 @@ def register_user_handlers(
                 "name": "",
                 "password": "",
                 "back_to_ls": False,
+                "filter": "all",
+                "sort": "name",
+                "search": "",
+                "move_rels": [],
+                "move_dirs": [],
+                "page_size": 10,
             }
             pending_ls_select[user_id] = ctx
         return ctx
@@ -1552,25 +1583,64 @@ def register_user_handlers(
         edit: bool = False,
         *,
         reset_page: bool = False,
+        status_banner: str = "",
     ) -> None:
-        entries = list_workspace_dir(config.workspace_dir, rel_path, data_dir=config.data_dir)
-        pending_ls_state[user_id] = (rel_path, entries)
+        all_entries = list_workspace_dir(config.workspace_dir, rel_path, data_dir=config.data_dir)
         ctx = _get_ls_sel_ctx(user_id, rel_path)
         if ctx.get("rel_path") != rel_path:
             ctx["rel_path"] = rel_path
             ctx["page"] = 0
             ctx["selected"] = set()
+            ctx["search"] = ""
+            ctx["move_rels"] = []
+            ctx["move_dirs"] = []
         elif reset_page:
             ctx["page"] = 0
-        valid_rels = {e.rel_path for e in entries}
+
+        active_filter = str(ctx.get("filter") or "all")
+        sort_by = str(ctx.get("sort") or "name")
+        search_q = str(ctx.get("search") or "").strip()
+        entries = filter_workspace_entries(
+            all_entries,
+            active_filter,
+            search_query=search_q,
+            sort_by=sort_by,
+        )
+        pending_ls_state[user_id] = (rel_path, entries)
+
+        valid_rels = {e.rel_path for e in all_entries}
         ctx["selected"] = {r for r in (ctx.get("selected") or set()) if r in valid_rels}
         capture_on = await _get_ls_capture_mode(user_id)
         select_mode = bool(ctx.get("select_mode"))
         selected_rels: set[str] = ctx["selected"]
-        cur_page = int(ctx.get("page") or 0)
-        total_dir_bytes = sum(int(e.size or 0) for e in entries if not e.is_dir)
+        eff_size = max(1, int(ctx.get("page_size") or 10))
+        total_pages = max(1, (len(entries) + eff_size - 1) // eff_size)
+        cur_page = max(0, min(int(ctx.get("page") or 0), total_pages - 1))
+        ctx["page"] = cur_page
+
+        total_dir_bytes = sum(int(e.size or 0) for e in all_entries if not e.is_dir)
+        ws_total_bytes, ws_total_files = get_workspace_usage_bytes(config.workspace_dir)
+        pinned_cnt = sum(1 for e in all_entries if getattr(e, "is_pinned", False))
+        disk_line = ""
+        try:
+            du = shutil.disk_usage(config.workspace_dir)
+            bar = format_disk_usage_bar(int(du.used), int(du.total), width=10)
+            disk_line = f"├ **Disco:** `{bar}` · Libre: `{human_size(du.free)}`\n"
+        except OSError as exc:
+            logger.warning("No se pudo consultar espacio libre en disco para /ls: %s", exc)
+
         loc = f"/{rel_path}" if rel_path else "/"
         cap_txt = "ON (todo se guarda aquí)" if capture_on else "OFF (solo no-videos)"
+        flt_labels = {"all": "Todo", "video": "Videos", "archive": "Archivos", "dir": "Carpetas", "other": "Otros"}
+        sort_labels = {"name": "Nombre", "size": "Tamaño ↓", "date": "Fecha ↓"}
+        meta_line = (
+            f"├ **Vista:** `{flt_labels.get(active_filter, active_filter)}` · "
+            f"**Orden:** `{sort_labels.get(sort_by, sort_by)}`"
+        )
+        if search_q:
+            meta_line += f" · **Búsq:** `{safe_code(search_q, 24)}`"
+        meta_line += "\n"
+
         extra_sel = ""
         if select_mode:
             sel_b, sel_f = measure_workspace_items(config.workspace_dir, sorted(selected_rels))
@@ -1578,14 +1648,43 @@ def register_user_handlers(
                 f"├ **Modo selección:** `ACTIVO`\n"
                 f"├ **Marcados:** `{len(selected_rels)}` (`{sel_f}` archivo(s) · `{human_size(sel_b)}`)\n"
             )
+
+        start_idx = cur_page * eff_size
+        end_idx = min(len(entries), start_idx + eff_size)
+        list_lines: list[str] = []
+        for idx in range(start_idx, end_idx):
+            e = entries[idx]
+            icon = "📁" if e.is_dir else ("🗜️" if e.is_archive else ("🎬" if e.is_video else "📄"))
+            pin_s = "📌" if getattr(e, "is_pinned", False) else ""
+            if e.is_dir:
+                detail_s = "carpeta"
+            else:
+                rem_sec = int(getattr(e, "ttl_remaining_sec", 0) or 0)
+                ttl_s = f" · ⏳{max(1, (rem_sec + 3599) // 3600)}h" if (rem_sec > 0 and not e.is_pinned) else ""
+                detail_s = f"{human_size(e.size)}{ttl_s}"
+            list_lines.append(f"`{idx + 1}.` {pin_s}{icon} `{safe_code(e.name, 42)}` — {detail_s}")
+
+        if not entries:
+            if search_q or active_filter != "all":
+                list_block = "\n\n_Sin coincidencias con el filtro o búsqueda actual._"
+            else:
+                list_block = "\n\n_Esta carpeta está vacía._"
+        else:
+            list_block = "\n\n" + "\n".join(list_lines)
+
+        banner_block = f"{status_banner}\n`{DIVIDER}`\n" if status_banner else ""
         text = (
+            f"{banner_block}"
             f"📁 **Explorador Workspace (`/ls`)**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Ruta actual:** `{safe_code(loc, 96)}`\n"
-            f"├ **Elementos:** `{len(entries)}` · **Archivos sueltos:** `{human_size(total_dir_bytes)}`\n"
-            f"├ **Modo Captura:** `{cap_txt}`\n"
+            f"├ **Ruta:** `{safe_code(loc, 80)}` · **Ítems:** `{len(entries)}/{len(all_entries)}` (📌 `{pinned_cnt}`)\n"
+            f"├ **Carpeta:** `{human_size(total_dir_bytes)}` · **Total /ls:** `{human_size(ws_total_bytes)}` (`{ws_total_files}` arch.)\n"
+            f"{disk_line}"
+            f"{meta_line}"
+            f"├ **Captura:** `{cap_txt}`\n"
             f"{extra_sel}"
-            f"└ **Auto-borrado:** `48h` desde el guardado (o elimina con 🗑️)"
+            f"└ **Auto-borrado:** `48h` (usa 📌 para fijar)"
+            f"{list_block}"
         )
         kb = build_ls_keyboard(
             entries,
@@ -1594,10 +1693,16 @@ def register_user_handlers(
             select_mode=select_mode,
             selected_rels=selected_rels,
             page=cur_page,
+            page_size=eff_size,
+            active_filter=active_filter,
+            sort_by=sort_by,
+            search_query=search_q,
         )
         if edit:
-            with contextlib.suppress(Exception):
+            try:
                 await safe_edit_text(chat_target, text, reply_markup=kb)
+            except Exception as exc:
+                logger.warning("No se pudo editar vista de /ls: %s", exc)
         else:
             await safe_reply_text(chat_target, text, reply_markup=kb)
 
@@ -4031,6 +4136,108 @@ def register_user_handlers(
             await _show_ls_pack_config(message, message.from_user.id, edit=False)
             return
 
+        if message.from_user.id in awaiting_ls_search:
+            awaiting_ls_search.discard(message.from_user.id)
+            ctx_ls = _get_ls_sel_ctx(message.from_user.id)
+            rel_cur = str(ctx_ls.get("rel_path") or "")
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls(message, message.from_user.id, rel_path=rel_cur, edit=False)
+                return
+            ctx_ls["search"] = text.splitlines()[0].strip()[:64]
+            ctx_ls["page"] = 0
+            await _show_ls(message, message.from_user.id, rel_path=rel_cur, edit=False)
+            return
+
+        if message.from_user.id in awaiting_ls_rename:
+            old_rel = awaiting_ls_rename.pop(message.from_user.id)
+            ctx_ls = _get_ls_sel_ctx(message.from_user.id)
+            rel_cur = str(ctx_ls.get("rel_path") or "")
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls(message, message.from_user.id, rel_path=rel_cur, edit=False, status_banner="ℹ️ Renombrado cancelado.")
+                return
+            new_name_raw = text.splitlines()[0].strip()
+            try:
+                new_rel, new_tgt = rename_workspace_entry(config.workspace_dir, config.data_dir, old_rel, new_name_raw)
+                if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                    direct_store.revoke_workspace_path(old_rel)
+                await _show_ls(
+                    message,
+                    message.from_user.id,
+                    rel_path=rel_cur,
+                    edit=False,
+                    status_banner=f"✅ Renombrado a `{safe_code(new_tgt.name, 56)}`",
+                )
+            except Exception as exc:
+                await _show_ls(
+                    message,
+                    message.from_user.id,
+                    rel_path=rel_cur,
+                    edit=False,
+                    status_banner=f"⚠️ No se pudo renombrar: `{safe_code(exc, 120)}`",
+                )
+            return
+
+        if message.from_user.id in awaiting_ls_mkdir:
+            parent_rel = awaiting_ls_mkdir.pop(message.from_user.id)
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls(message, message.from_user.id, rel_path=parent_rel, edit=False)
+                return
+            try:
+                _new_rel, new_dir = create_workspace_folder(config.workspace_dir, parent_rel, text.splitlines()[0].strip())
+                await _show_ls(
+                    message,
+                    message.from_user.id,
+                    rel_path=parent_rel,
+                    edit=False,
+                    status_banner=f"📁 Carpeta creada: `{safe_code(new_dir.name, 48)}`",
+                )
+            except Exception as exc:
+                await _show_ls(
+                    message,
+                    message.from_user.id,
+                    rel_path=parent_rel,
+                    edit=False,
+                    status_banner=f"⚠️ No se pudo crear la carpeta: `{safe_code(exc, 120)}`",
+                )
+            return
+
+        if message.from_user.id in awaiting_ls_move_mkdir:
+            mv_meta = awaiting_ls_move_mkdir.pop(message.from_user.id)
+            parent_rel = str(mv_meta.get("parent_rel") or "")
+            move_rels = list(mv_meta.get("rels") or [])
+            if text.lower() in {"cancel", "cancelar", "salir"}:
+                await _show_ls(message, message.from_user.id, rel_path=parent_rel, edit=False)
+                return
+            try:
+                dest_rel, dest_dir = create_workspace_folder(config.workspace_dir, parent_rel, text.splitlines()[0].strip())
+                moved_cnt = 0
+                mv_errs: list[str] = []
+                for s_rel in move_rels:
+                    try:
+                        move_workspace_entry(config.workspace_dir, config.data_dir, s_rel, dest_rel)
+                        if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                            direct_store.revoke_workspace_path(s_rel)
+                        moved_cnt += 1
+                    except Exception as m_exc:
+                        mv_errs.append(str(m_exc)[:60])
+                ctx_ls = _get_ls_sel_ctx(message.from_user.id, parent_rel)
+                ctx_ls["select_mode"] = False
+                ctx_ls["selected"] = set()
+                ctx_ls["move_rels"] = []
+                banner = f"📂 Movidos `{moved_cnt}` elemento(s) a `/{safe_code(dest_dir.name, 40)}`"
+                if mv_errs:
+                    banner += f" (fallaron {len(mv_errs)})"
+                await _show_ls(message, message.from_user.id, rel_path=parent_rel, edit=False, status_banner=banner)
+            except Exception as exc:
+                await _show_ls(
+                    message,
+                    message.from_user.id,
+                    rel_path=parent_rel,
+                    edit=False,
+                    status_banner=f"⚠️ No se pudo crear/mover a la carpeta: `{safe_code(exc, 120)}`",
+                )
+            return
+
         if message.from_user.id in awaiting_ls_extract_pwd:
             ext_tok = awaiting_ls_extract_pwd.pop(message.from_user.id)
             with contextlib.suppress(Exception):
@@ -4301,7 +4508,6 @@ def register_user_handlers(
             if chosen is None:
                 await query.answer("Resultado no encontrado.", show_alert=True)
                 return
-            pending_searches.pop(search_id, None)
             await query.answer(f"Abriendo {chosen.title[:32]}...")
             opts = await _load_user_opts(ctx["user_id"])
             await _analyze_and_present_url(
@@ -4311,7 +4517,7 @@ def register_user_handlers(
                 ctx["user_label"],
                 ctx["chat_id"],
                 opts,
-                wait_msg=query.message,
+                wait_msg=None,
                 hint_meta={
                     "poster_url": getattr(chosen, "poster_url", ""),
                     "overview": getattr(chosen, "overview", ""),
@@ -4375,7 +4581,6 @@ def register_user_handlers(
             if chosen is None:
                 await query.answer("Resultado no encontrado.", show_alert=True)
                 return
-            pending_unified_searches.pop(search_id, None)
             await query.answer(f"Abriendo {chosen.title[:32]}...")
             opts = await _load_user_opts(ctx["user_id"])
             await _analyze_and_present_url(
@@ -4385,7 +4590,7 @@ def register_user_handlers(
                 ctx["user_label"],
                 ctx["chat_id"],
                 opts,
-                wait_msg=query.message,
+                wait_msg=None,
                 hint_meta={
                     "poster_url": chosen.poster_url,
                     "overview": chosen.overview,
@@ -4459,7 +4664,6 @@ def register_user_handlers(
             if chosen is None:
                 await query.answer("Resultado no encontrado.", show_alert=True)
                 return
-            pending_anime_searches.pop(search_id, None)
             await query.answer(f"Abriendo {chosen.title[:32]}...")
             opts = await _load_user_opts(ctx["user_id"])
             await _analyze_and_present_url(
@@ -4469,7 +4673,7 @@ def register_user_handlers(
                 ctx["user_label"],
                 ctx["chat_id"],
                 opts,
-                wait_msg=query.message,
+                wait_msg=None,
                 hint_meta={
                     "poster_url": getattr(chosen, "poster_url", ""),
                     "overview": getattr(chosen, "overview", ""),
@@ -4614,13 +4818,17 @@ def register_user_handlers(
                     await query.answer("Aplicación no encontrada.", show_alert=True)
                     return
                 await query.answer(f"Cargando ficha de {chosen.title[:28]}...")
+                loading_apk = await safe_reply_text(
+                    query.message,
+                    f"📱 **Cargando ficha de `{safe_code(chosen.title, 48)}`...**",
+                )
                 await _show_apk_details(
                     query.message,
                     s_ctx["user_id"],
                     s_ctx["user_label"],
                     s_ctx["chat_id"],
                     chosen.url,
-                    wait_msg=query.message,
+                    wait_msg=loading_apk,
                     search_id=key_id,
                     hint_item=chosen,
                 )
@@ -6450,10 +6658,262 @@ def register_user_handlers(
             await query.answer()
             return
 
+        if act == "back":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer()
+            return
+
+        if act == "flt":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["filter"] = arg if arg in {"all", "video", "archive", "dir", "other"} else "all"
+            ctx_sel["page"] = 0
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer()
+            return
+
+        if act == "sort":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            order = ("name", "size", "date")
+            cur_s = str(ctx_sel.get("sort") or "name")
+            nxt_s = order[(order.index(cur_s) + 1) % len(order)] if cur_s in order else "name"
+            ctx_sel["sort"] = nxt_s
+            ctx_sel["page"] = 0
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            lbl_s = {"name": "Nombre", "size": "Tamaño ↓", "date": "Fecha ↓"}[nxt_s]
+            await query.answer(f"Orden: {lbl_s}")
+            return
+
+        if act == "search":
+            _clear_user_awaiting_inputs(uid)
+            awaiting_ls_search.add(uid)
+            await safe_reply_text(
+                query.message,
+                "🔎 Envía el **texto a buscar** en la carpeta actual (o escribe `cancelar`).",
+            )
+            await query.answer()
+            return
+
+        if act == "clrsearch":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["search"] = ""
+            ctx_sel["page"] = 0
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer("Búsqueda limpiada.")
+            return
+
+        if act == "mkdir":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            _clear_user_awaiting_inputs(uid)
+            awaiting_ls_mkdir[uid] = str(ctx_sel.get("rel_path") or "")
+            await safe_reply_text(
+                query.message,
+                "📁 Envía el **nombre de la nueva carpeta** (o escribe `cancelar`).",
+            )
+            await query.answer()
+            return
+
         if act == "page":
             ctx_sel = _get_ls_sel_ctx(uid)
             ctx_sel["page"] = int(arg) if arg.isdigit() else 0
             await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer()
+            return
+
+        if act == "pgfirst":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            ctx_sel["page"] = 0
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            await query.answer()
+            return
+
+        if act == "pglast":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            rel_cur, entries_cur = pending_ls_state.get(uid, (str(ctx_sel.get("rel_path") or ""), []))
+            eff_size = max(1, int(ctx_sel.get("page_size") or 10))
+            ctx_sel["page"] = max(0, (len(entries_cur) - 1) // eff_size)
+            await _show_ls(query.message, uid, rel_path=rel_cur, edit=True)
+            await query.answer()
+            return
+
+        if act == "bsend":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            sel_rels = sorted(set(ctx_sel.get("selected") or set()))
+            if not sel_rels:
+                await query.answer("No hay archivos marcados.", show_alert=True)
+                return
+            files_to_send: list[Path] = []
+            skipped_dirs = 0
+            for s_rel in sel_rels:
+                try:
+                    t_p = resolve_workspace_path(config.workspace_dir, s_rel)
+                    if t_p.is_file():
+                        files_to_send.append(t_p)
+                    elif t_p.is_dir():
+                        skipped_dirs += 1
+                except PermissionError:
+                    continue
+            if not files_to_send:
+                await query.answer("Marca al menos un archivo (las carpetas no se envían directas).", show_alert=True)
+                return
+            opts = await _load_user_opts(uid)
+            for idx_f, fp in enumerate(files_to_send, start=1):
+                job_id = secrets.token_hex(4)
+                st_msg = await safe_reply_text(
+                    query.message,
+                    f"⏳ Encolando ({idx_f}/{len(files_to_send)}): `{safe_code(fp.name, 42)}`...",
+                )
+                await queue_mgr.enqueue(
+                    CompressionJob(
+                        job_id=job_id,
+                        user_id=uid,
+                        user_label=query.from_user.first_name or str(uid),
+                        chat_id=query.message.chat.id,
+                        status_message=st_msg,
+                        filename=fp.name,
+                        options=opts,
+                        local_input_path=fp,
+                        expected_size=fp.stat().st_size,
+                        action_kind="leech",
+                    )
+                )
+            ctx_sel["select_mode"] = False
+            ctx_sel["selected"] = set()
+            skip_note = f" ({skipped_dirs} carpeta(s) omitida(s))" if skipped_dirs else ""
+            await _show_ls(
+                query.message,
+                uid,
+                rel_path=str(ctx_sel.get("rel_path") or ""),
+                edit=True,
+                status_banner=f"📤 Encolados `{len(files_to_send)}` archivo(s) para envío{skip_note}.",
+            )
+            await query.answer(f"{len(files_to_send)} archivo(s) encolados.")
+            return
+
+        if act == "bdel":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            sel_rels = sorted(set(ctx_sel.get("selected") or set()))
+            if not sel_rels:
+                await query.answer("No hay elementos marcados.", show_alert=True)
+                return
+            sel_b, sel_f = measure_workspace_items(config.workspace_dir, sel_rels)
+            await safe_edit_text(
+                query.message,
+                f"⚠️ **Confirmar borrado por lotes**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Elementos marcados:** `{len(sel_rels)}`\n"
+                f"├ **Archivos incluidos:** `{sel_f}`\n"
+                f"└ **Espacio a liberar:** `{human_size(sel_b)}`\n\n"
+                "Esta acción no se puede deshacer.",
+                reply_markup=build_ls_batch_delete_confirm_keyboard(len(sel_rels)),
+            )
+            await query.answer()
+            return
+
+        if act == "bdelok":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            sel_rels = sorted(set(ctx_sel.get("selected") or set()))
+            if not sel_rels:
+                await query.answer("No hay elementos marcados.", show_alert=True)
+                await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+                return
+            deleted_cnt, freed_b, failed_names = delete_workspace_entries(
+                config.workspace_dir, config.data_dir, sel_rels
+            )
+            if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                for s_rel in sel_rels:
+                    try:
+                        direct_store.revoke_workspace_path(s_rel)
+                    except Exception as rev_exc:
+                        logger.warning("No se pudo revocar link HTTP de %s: %s", s_rel, rev_exc)
+            ctx_sel["select_mode"] = False
+            ctx_sel["selected"] = set()
+            banner = f"🗑️ Borrados `{deleted_cnt}` elemento(s) · Liberado: `{human_size(freed_b)}`"
+            if failed_names:
+                banner += f" (fallaron {len(failed_names)})"
+            await _show_ls(
+                query.message,
+                uid,
+                rel_path=str(ctx_sel.get("rel_path") or ""),
+                edit=True,
+                status_banner=banner,
+            )
+            await query.answer(f"Borrados {deleted_cnt} elemento(s).")
+            return
+
+        if act == "bmv":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            sel_rels = sorted(set(ctx_sel.get("selected") or set()))
+            if not sel_rels:
+                await query.answer("No hay elementos marcados.", show_alert=True)
+                return
+            dest_dirs = list_workspace_dirs_recursive(config.workspace_dir, exclude_rels=set(sel_rels))
+            ctx_sel["move_rels"] = sel_rels
+            ctx_sel["move_dirs"] = dest_dirs
+            await safe_edit_text(
+                query.message,
+                f"📂 **Mover `{len(sel_rels)}` elemento(s)**\n"
+                f"`{DIVIDER}`\n"
+                "Elige la carpeta de destino:",
+                reply_markup=build_ls_move_keyboard(dest_dirs),
+            )
+            await query.answer()
+            return
+
+        if act == "mvgo":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            dest_dirs = list(ctx_sel.get("move_dirs") or [])
+            move_rels = list(ctx_sel.get("move_rels") or [])
+            d_idx = int(arg) if arg.isdigit() else -1
+            if not move_rels or d_idx < 0 or d_idx >= len(dest_dirs):
+                await query.answer("Destino inválido o sesión expirada.", show_alert=True)
+                await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+                return
+            dest_rel = dest_dirs[d_idx]
+            moved_cnt = 0
+            mv_errs: list[str] = []
+            for s_rel in move_rels:
+                try:
+                    move_workspace_entry(config.workspace_dir, config.data_dir, s_rel, dest_rel)
+                    if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                        direct_store.revoke_workspace_path(s_rel)
+                    moved_cnt += 1
+                except Exception as m_exc:
+                    logger.warning("No se pudo mover %s -> %s: %s", s_rel, dest_rel, m_exc)
+                    mv_errs.append(str(m_exc)[:60])
+            ctx_sel["select_mode"] = False
+            ctx_sel["selected"] = set()
+            ctx_sel["move_rels"] = []
+            ctx_sel["move_dirs"] = []
+            dest_lbl = f"/{dest_rel}" if dest_rel else "/"
+            banner = f"📂 Movidos `{moved_cnt}` elemento(s) a `{safe_code(dest_lbl, 48)}`"
+            if mv_errs:
+                banner += f" (fallaron {len(mv_errs)}: {safe_code(mv_errs[0], 40)})"
+            await _show_ls(
+                query.message,
+                uid,
+                rel_path=str(ctx_sel.get("rel_path") or ""),
+                edit=True,
+                status_banner=banner,
+            )
+            await query.answer(f"Movidos {moved_cnt} elemento(s).")
+            return
+
+        if act == "mvnew":
+            ctx_sel = _get_ls_sel_ctx(uid)
+            move_rels = list(ctx_sel.get("move_rels") or [])
+            if not move_rels:
+                await query.answer("No hay elementos para mover.", show_alert=True)
+                return
+            _clear_user_awaiting_inputs(uid)
+            awaiting_ls_move_mkdir[uid] = {
+                "parent_rel": str(ctx_sel.get("rel_path") or ""),
+                "rels": move_rels,
+            }
+            await safe_reply_text(
+                query.message,
+                "📁 Envía el **nombre de la nueva carpeta destino** para mover los elementos (o `cancelar`).",
+            )
             await query.answer()
             return
 
@@ -6982,6 +7442,137 @@ def register_user_handlers(
             await query.answer("Enlace HTTP generado.")
             return
 
+        if act == "item":
+            icon = "📁" if entry.is_dir else ("🗜️" if entry.is_archive else ("🎬" if entry.is_video else "📄"))
+            pin_txt = "📌 Fijado (no expira)" if getattr(entry, "is_pinned", False) else (
+                f"⏳ {max(1, (int(entry.ttl_remaining_sec) + 3599) // 3600)}h restantes"
+                if int(getattr(entry, "ttl_remaining_sec", 0) or 0) > 0
+                else "Sin expiración registrada"
+            )
+            sz_txt = "Carpeta" if entry.is_dir else human_size(entry.size)
+            mtime_val = float(getattr(entry, "mtime", 0.0) or 0.0)
+            date_txt = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime_val)) if mtime_val > 0 else "N/D"
+            await safe_edit_text(
+                query.message,
+                f"{icon} **Elemento en `/ls`**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Nombre:** `{safe_code(entry.name, 72)}`\n"
+                f"├ **Ruta:** `/{safe_code(entry.rel_path, 72)}`\n"
+                f"├ **Tamaño:** `{sz_txt}` · **Fecha:** `{date_txt}`\n"
+                f"└ **Retención:** `{pin_txt}`",
+                reply_markup=build_ls_item_keyboard(idx, entry),
+            )
+            await query.answer()
+            return
+
+        if act == "ren":
+            _clear_user_awaiting_inputs(uid)
+            awaiting_ls_rename[uid] = entry.rel_path
+            await safe_reply_text(
+                query.message,
+                f"✏️ Envía el **nuevo nombre** para `{safe_code(entry.name, 60)}`\n"
+                "(se conserva la extensión automáticamente si no la escribes; o escribe `cancelar`).",
+            )
+            await query.answer()
+            return
+
+        if act == "mv":
+            ctx_sel = _get_ls_sel_ctx(uid, rel_path)
+            dest_dirs = list_workspace_dirs_recursive(config.workspace_dir, exclude_rels={entry.rel_path})
+            ctx_sel["move_rels"] = [entry.rel_path]
+            ctx_sel["move_dirs"] = dest_dirs
+            await safe_edit_text(
+                query.message,
+                f"📂 **Mover `{safe_code(entry.name, 56)}`**\n"
+                f"`{DIVIDER}`\n"
+                "Elige la carpeta de destino:",
+                reply_markup=build_ls_move_keyboard(dest_dirs),
+            )
+            await query.answer()
+            return
+
+        if act == "pin":
+            if getattr(entry, "is_pinned", False):
+                unpin_workspace_path(config.data_dir, entry.rel_path)
+                new_pin = False
+                toast = "Elemento desfijado."
+            else:
+                pin_workspace_path(config.workspace_dir, config.data_dir, entry.rel_path)
+                new_pin = True
+                toast = "Elemento fijado (protegido del borrado 48h)."
+            entry.is_pinned = new_pin
+            pin_txt = "📌 Fijado (no expira)" if new_pin else "⏳ Volvió a retención normal"
+            sz_txt = "Carpeta" if entry.is_dir else human_size(entry.size)
+            icon = "📁" if entry.is_dir else ("🗜️" if entry.is_archive else ("🎬" if entry.is_video else "📄"))
+            await safe_edit_text(
+                query.message,
+                f"{icon} **Elemento en `/ls`**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Nombre:** `{safe_code(entry.name, 72)}`\n"
+                f"├ **Ruta:** `/{safe_code(entry.rel_path, 72)}`\n"
+                f"├ **Tamaño:** `{sz_txt}`\n"
+                f"└ **Retención:** `{pin_txt}`",
+                reply_markup=build_ls_item_keyboard(idx, entry),
+            )
+            await query.answer(toast)
+            return
+
+        if act == "remux":
+            if not target.is_file():
+                await query.answer("Solo aplica a archivos de video.", show_alert=True)
+                return
+            await query.answer("Analizando pistas...")
+            opts = await _load_user_opts(uid)
+            wait_rmx = await safe_reply_text(query.message, f"🔍 **Analizando pistas de `{safe_code(entry.name, 44)}`...**")
+            await _open_remux_panel(
+                status_msg=wait_rmx,
+                job_id=secrets.token_hex(4),
+                user_id=uid,
+                user_label=query.from_user.first_name or str(uid),
+                chat_id=query.message.chat.id,
+                filename=entry.name,
+                expected_size=entry.size,
+                options=opts,
+                local_input_path=target,
+                save_to_server=True,
+            )
+            return
+
+        if act == "mediainfo":
+            if not target.is_file():
+                await query.answer("Solo aplica a archivos.", show_alert=True)
+                return
+            await query.answer("Analizando MediaInfo...")
+            wait_mi = await safe_reply_text(query.message, f"🔍 **Inspeccionando `{safe_code(entry.name, 44)}`...**")
+            try:
+                info_mi = await probe_media(target)
+                await safe_edit_text(wait_mi, format_mediainfo_report(info_mi, filename=entry.name))
+            except Exception as exc:
+                await safe_edit_text(wait_mi, f"❌ Error inspeccionando MediaInfo: `{safe_code(exc, 180)}`")
+            return
+
+        if act == "ss":
+            if not target.is_file():
+                await query.answer("Solo aplica a videos.", show_alert=True)
+                return
+            await query.answer("Generando capturas...")
+            wait_ss = await safe_reply_text(query.message, f"📸 **Generando capturas de `{safe_code(entry.name, 44)}`...**")
+            tmp_ss = config.work_dir / f"ss_ls_{secrets.token_hex(3)}"
+            tmp_ss.mkdir(parents=True, exist_ok=True)
+            try:
+                info_ss = await probe_media(target)
+                grid_p = await generate_screenshot_grid(target, tmp_ss / "grid_3x3.jpg", info_ss.duration)
+                await query.message.reply_photo(
+                    str(grid_p),
+                    caption=f"🖼️ Cuadrícula 3×3 · `{safe_code(entry.name, 48)}`",
+                )
+                await wait_ss.delete()
+            except Exception as exc:
+                await safe_edit_text(wait_ss, f"❌ Error generando capturas: `{safe_code(exc, 180)}`")
+            finally:
+                shutil.rmtree(tmp_ss, ignore_errors=True)
+            return
+
         if act == "del":
             if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
@@ -7339,7 +7930,6 @@ def register_user_handlers(
                 await query.answer("Título no encontrado.", show_alert=True)
                 return
             chosen = items[abs_idx]
-            pending_catalogs.pop(cat_id, None)
             await query.answer(f"Abriendo {str(getattr(chosen, 'title', ''))[:32]}...")
             opts = await _load_user_opts(ctx["user_id"])
             await _analyze_and_present_url(
@@ -7349,7 +7939,7 @@ def register_user_handlers(
                 ctx["user_label"],
                 ctx["chat_id"],
                 opts,
-                wait_msg=query.message,
+                wait_msg=None,
                 hint_meta={
                     "poster_url": getattr(chosen, "poster_url", ""),
                     "overview": getattr(chosen, "overview", ""),
@@ -7481,7 +8071,6 @@ def register_user_handlers(
                 await query.answer("Video no encontrado.", show_alert=True)
                 return
             chosen = results[idx]
-            pending_youtube_searches.pop(search_id, None)
             await query.answer(f"Analizando {str(getattr(chosen, 'title', ''))[:32]}...")
             opts = await _load_user_opts(ctx["user_id"])
             await _analyze_and_present_url(
@@ -7491,7 +8080,7 @@ def register_user_handlers(
                 ctx["user_label"],
                 ctx["chat_id"],
                 opts,
-                wait_msg=query.message,
+                wait_msg=None,
                 hint_meta={
                     "poster_url": str(getattr(chosen, "thumbnail_url", "") or ""),
                     "source_site": "youtube",

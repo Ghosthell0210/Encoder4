@@ -8,7 +8,9 @@ from pathlib import Path
 from core.lacartoons import (
     LaCartoonsSearchResult,
     fetch_lacartoons_episode,
+    is_embedorigin_url,
     is_lacartoons_episode_url,
+    resolve_embedorigin_stream,
     search_lacartoons,
 )
 from sites.base import SiteHandler, SiteOption
@@ -43,13 +45,23 @@ class LaCartoonsHandler(SiteHandler):
 
         options: list[SiteOption] = []
         for emb in ep_data.embeds:
+            opt_url = emb.url
+            opt_headers = {"Referer": url}
+            if is_embedorigin_url(emb.url):
+                try:
+                    resolved = await resolve_embedorigin_stream(emb.url, referer=url)
+                    if resolved is not None:
+                        opt_url, opt_headers = resolved
+                        logger.info("EmbedOrigin resuelto a stream directo para %s.", url.split("?", 1)[0][:80])
+                except Exception as exc:
+                    logger.warning("Fallo resolviendo EmbedOrigin (%s): %s", emb.url.split("?", 1)[0][:80], exc)
             options.append(
                 SiteOption(
-                    url=emb.url,
+                    url=opt_url,
                     height=720,
-                    headers={"Referer": url},
+                    headers=opt_headers,
                     label=f"📺 {emb.provider}",
-                    format_id=emb.url,
+                    format_id=opt_url,
                     is_direct_file=False,
                     title=full_title,
                     filename="",

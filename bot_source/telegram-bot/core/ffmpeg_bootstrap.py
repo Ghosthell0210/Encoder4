@@ -894,7 +894,8 @@ def find_missing_shared_libs(exe_path: Path, env: dict[str, str] | None = None) 
             errors="replace",
             timeout=20,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("No se pudo ejecutar ldd sobre %s: %s", exe_path.name, exc)
         return []
     missing: list[str] = []
     for line in (res.stdout or "").splitlines():

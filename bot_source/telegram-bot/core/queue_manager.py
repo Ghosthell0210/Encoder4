@@ -56,6 +56,11 @@ from core.media_tools import (
     split_video_parts,
     verify_video_segment,
 )
+from core.remux_planner import (
+    RemuxPlan,
+    build_remux_ffmpeg_cmd,
+    format_remux_action_label,
+)
 from core.resource_monitor import (
     JobResourceMonitor,
     OwnerTelemetry,
@@ -2418,7 +2423,12 @@ class QueueManager:
             elif job.action_kind in {"remux_mp4", "remux_mkv"}:
                 job.stage = "Remux sin recodificar"
                 collector.add_step(job.stage)
-                ext = ".mkv" if job.action_kind == "remux_mkv" else ".mp4"
+                raw_rplan = (job.media_meta or {}).get("remux_plan") if isinstance(job.media_meta, dict) else None
+                remux_plan = RemuxPlan.from_dict(raw_rplan)
+                if remux_plan is not None:
+                    ext = f".{remux_plan.container}"
+                else:
+                    ext = ".mkv" if job.action_kind == "remux_mkv" else ".mp4"
                 output_path = job_dir / f"{stem}_remux{ext}"
                 await updater.update(
                     format_progress_card(
@@ -2432,8 +2442,28 @@ class QueueManager:
                     ),
                     force=True,
                 )
-                output_path = await remux_container(input_path, output_path)
-                action_label = f"Remux {ext.upper()}"
+                if remux_plan is not None:
+                    rmx_cmd, rmx_compat = build_remux_ffmpeg_cmd(input_path, output_path, info, remux_plan)
+                    for w_msg in rmx_compat.warnings:
+                        logger.info("Remux %s aviso: %s", job.job_id, w_msg)
+                    output_path = await remux_container(
+                        input_path,
+                        output_path,
+                        ffmpeg_cmd=rmx_cmd,
+                        cancel_event=job.cancel_event,
+                    )
+                    action_label = format_remux_action_label(remux_plan)
+                else:
+                    output_path = await remux_container(
+                        input_path,
+                        output_path,
+                        cancel_event=job.cancel_event,
+                    )
+                    action_label = f"Remux {ext.upper()}"
+                try:
+                    info = await probe_media(output_path)
+                except Exception as p_exc:
+                    logger.warning("No se pudo verificar salida de remux %s: %s", output_path.name, p_exc)
             elif job.action_kind in {"audio_opus", "audio_mp3"}:
                 job.stage = "Extrayendo audio"
                 collector.add_step(job.stage)

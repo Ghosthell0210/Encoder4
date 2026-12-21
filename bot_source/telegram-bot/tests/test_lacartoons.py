@@ -230,3 +230,89 @@ class TestLaCartoonsIntegration(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(res, out_mp4)
             self.assertEqual(sniff_calls, ["https://cubeembed.rpmvid.com/#9qilx"])
+
+    async def test_embedorigin_resolver_and_handler_integration(self) -> None:
+        from core import lacartoons
+        from sites import lacartoons_site
+        from sites.lacartoons_site import LaCartoonsHandler
+
+        self.assertTrue(lacartoons.is_embedorigin_url("https://embedorigin.cc/e/ivhphzennuzg"))
+        self.assertTrue(lacartoons.is_embedorigin_url("https://streamorigin.cc/e/abc12345"))
+        self.assertFalse(lacartoons.is_embedorigin_url("https://ok.ru/videoembed/123"))
+        self.assertEqual(lacartoons._extract_embedorigin_code("https://embedorigin.cc/e/ivhphzennuzg"), "ivhphzennuzg")
+
+        step1_html = (
+            '<html><body><script id="so-play" type="application/json">'
+            '{"data":{"file_code":"ivhphzennuzg","duration":1408,"hls":"","mp4":"","ad":"ADTOK","view":"VIEWTOK"}}'
+            "</script></body></html>"
+        )
+        step2_checkin_err = (
+            '<html><body><script id="so-play" type="application/json">'
+            '{"error":"This player has not checked in yet"}'
+            "</script></body></html>"
+        )
+        step2_ok_html = (
+            '<html><body><script id="so-play" type="application/json">'
+            '{"data":{"hls":"https://cdn.so-test.cc/abc/master.m3u8"}}'
+            "</script></body></html>"
+        )
+
+        fetched_urls: list[str] = []
+        posted_calls: list[tuple[str, dict]] = []
+
+        async def _fake_fetch(url: str, **_kw) -> str:
+            fetched_urls.append(url)
+            if "ad=ADTOK" in url:
+                return step2_ok_html if "view=VIEWTOK" in url else step2_checkin_err
+            return step1_html
+
+        async def _fake_post(url: str, payload: dict, **_kw) -> int:
+            posted_calls.append((url, payload))
+            return 204
+
+        with (
+            mock.patch.object(lacartoons, "_fetch_text_http", side_effect=_fake_fetch),
+            mock.patch.object(lacartoons, "_post_json_http", side_effect=_fake_post),
+        ):
+            res = await lacartoons.resolve_embedorigin_stream(
+                "https://embedorigin.cc/e/ivhphzennuzg",
+                referer="https://www.lacartoons.com/serie/capitulo/1",
+            )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res[0], "https://cdn.so-test.cc/abc/master.m3u8")
+        self.assertEqual(res[1].get("Referer"), "https://embedorigin.cc/")
+        self.assertEqual(res[1].get("Origin"), "https://embedorigin.cc")
+        self.assertEqual(len(posted_calls), 1)
+        self.assertTrue(posted_calls[0][0].endswith("/app/v1/play/ivhphzennuzg/beat"))
+        self.assertEqual(posted_calls[0][1].get("view"), "VIEWTOK")
+        self.assertEqual(len(fetched_urls), 3)
+        self.assertIn("ref=https%3A%2F%2Fwww.lacartoons.com%2Fserie%2Fcapitulo%2F1", fetched_urls[1])
+        self.assertIn("view=VIEWTOK", fetched_urls[2])
+
+        # Rechaza dominios de anuncios o esquemas inválidos
+        self.assertEqual(lacartoons._validate_resolved_stream_url("javascript:alert(1)"), "")
+        self.assertEqual(lacartoons._validate_resolved_stream_url("https://doubleclick.net/x.m3u8"), "")
+
+        # Integración con LaCartoonsHandler.get_options
+        fake_ep = lacartoons.LaCartoonsEpisodeData(
+            episode_id="1",
+            url="https://www.lacartoons.com/serie/capitulo/1",
+            series_title="Ben 10",
+            episode_title="Y Fueron 10",
+            embeds=[lacartoons.LaCartoonsEmbedSource(url="https://embedorigin.cc/e/ivhphzennuzg", provider="EmbedOrigin", priority=1)],
+        )
+        handler = LaCartoonsHandler()
+        with (
+            mock.patch.object(lacartoons_site, "fetch_lacartoons_episode", mock.AsyncMock(return_value=fake_ep)),
+            mock.patch.object(
+                lacartoons_site,
+                "resolve_embedorigin_stream",
+                mock.AsyncMock(return_value=("https://cdn.so-test.cc/abc/master.m3u8", {"Referer": "https://embedorigin.cc/", "Origin": "https://embedorigin.cc"})),
+            ),
+        ):
+            opts = await handler.get_options("https://www.lacartoons.com/serie/capitulo/1")
+        self.assertEqual(len(opts), 1)
+        self.assertEqual(opts[0].url, "https://cdn.so-test.cc/abc/master.m3u8")
+        self.assertEqual(opts[0].headers.get("Origin"), "https://embedorigin.cc")
+

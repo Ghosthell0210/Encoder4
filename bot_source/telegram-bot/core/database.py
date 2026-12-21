@@ -572,8 +572,8 @@ def _prune_corrupt_archives(db_path: Path, keep: int = 2) -> None:
         for old in candidates[keep:]:
             with contextlib.suppress(OSError):
                 old.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("No se pudieron rotar respaldos corruptos de %s: %s", db_path.name, exc)
 
 
 def _check_sqlite_integrity(path: Path, *, quick: bool = False) -> bool:

@@ -125,8 +125,8 @@ async def _present_social_url(app: Client, message: Message, url: str, config: A
                 reply_to_message_id=message.id,
             )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("No se pudo enviar vista previa social con foto, editando texto: %s", exc)
     await safe_edit_text(wait, text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
 
 
@@ -399,8 +399,8 @@ def register_social_handlers(
                         reply_markup=kb,
                     )
                     return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("No se pudo enviar foto de resultado social, editando texto: %s", exc)
             await safe_edit_text(
                 status,
                 card_text,

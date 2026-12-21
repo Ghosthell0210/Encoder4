@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 import html
 import logging
@@ -17,7 +18,12 @@ import aiohttp
 
 from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
-from core.host_extractors import identify_file_host, is_host_cooling_down, sort_urls_by_host_health
+from core.host_extractors import (
+    get_shared_aiohttp_session,
+    identify_file_host,
+    is_host_cooling_down,
+    sort_urls_by_host_health,
+)
 from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.compucalitv")
@@ -510,12 +516,12 @@ async def _fetch_api_json(
                 logger.debug("aiohttp pool compucalitv error en %s: %s", path, exc)
         else:
             try:
-                timeout = aiohttp.ClientTimeout(total=18)
-                async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, cookies=cookies_dict or None) as sess:
-                    get_kw2: dict[str, Any] = {"allow_redirects": True}
+                shared_sess = await get_shared_aiohttp_session() if not cookies_dict else None
+                if shared_sess is not None:
+                    get_kw_s: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
                     if aio_proxy:
-                        get_kw2["proxy"] = aio_proxy
-                    async with sess.get(url, **get_kw2) as resp:
+                        get_kw_s["proxy"] = aio_proxy
+                    async with shared_sess.get(url, **get_kw_s) as resp:
                         if resp.status < 400:
                             data = await resp.json(content_type=None)
                             if isinstance(data, dict):
@@ -526,6 +532,23 @@ async def _fetch_api_json(
                             nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status}")
                             if nxt and nxt != active_proxy and proxy_round == 0:
                                 continue
+                else:
+                    timeout = aiohttp.ClientTimeout(total=18)
+                    async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, cookies=cookies_dict or None) as sess:
+                        get_kw2: dict[str, Any] = {"allow_redirects": True}
+                        if aio_proxy:
+                            get_kw2["proxy"] = aio_proxy
+                        async with sess.get(url, **get_kw2) as resp:
+                            if resp.status < 400:
+                                data = await resp.json(content_type=None)
+                                if isinstance(data, dict):
+                                    net_guard.report_domain_success(url)
+                                    return data
+                            elif _looks_blocked(resp.status):
+                                net_guard.report_domain_block(url, status_code=resp.status, reason=f"API {path}")
+                                nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status}")
+                                if nxt and nxt != active_proxy and proxy_round == 0:
+                                    continue
             except Exception as exc:
                 logger.debug("aiohttp compucalitv error en %s: %s", path, exc)
         break
@@ -797,12 +820,18 @@ async def search_compucalitv(
                 if not isinstance(resp, Exception):
                     _collect_single_response(resp)
 
-    timeout = aiohttp.ClientTimeout(total=28)
-    connector = aiohttp.TCPConnector(limit=8)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
-        await _search_for_term(sess, terms[0])
+    shared_sess = await get_shared_aiohttp_session()
+    if shared_sess is not None:
+        await _search_for_term(shared_sess, terms[0])
         if not by_id and len(terms) > 1:
-            await _search_for_term(sess, terms[1])
+            await _search_for_term(shared_sess, terms[1])
+    else:
+        timeout = aiohttp.ClientTimeout(total=28)
+        connector = aiohttp.TCPConnector(limit=8)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
+            await _search_for_term(sess, terms[0])
+            if not by_id and len(terms) > 1:
+                await _search_for_term(sess, terms[1])
 
     ranked = sorted(
         by_id.values(),
@@ -905,9 +934,8 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
     raw_single: dict[str, Any] | None = None
     resolved_type = pt_hint or "movies"
 
-    timeout = aiohttp.ClientTimeout(total=18)
-    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
+    async def _run_single_queries(sess: aiohttp.ClientSession) -> None:
+        nonlocal raw_single, resolved_type
         if len(type_candidates) == 1:
             resp = await _fetch_api_json("/single", {"post_name": slug, "post_type": type_candidates[0]}, session=sess)
             if resp and not resp.get("error") and isinstance(resp.get("data"), dict):
@@ -923,6 +951,18 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
                     raw_single = resp["data"]
                     resolved_type = pt
                     break
+
+    shared_sess = await get_shared_aiohttp_session()
+    sess_cm = (
+        contextlib.nullcontext(shared_sess)
+        if shared_sess is not None
+        else aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=18),
+            connector=aiohttp.TCPConnector(limit=8, ttl_dns_cache=300),
+        )
+    )
+    async with sess_cm as sess:
+        await _run_single_queries(sess)
 
         if not raw_single:
             html_post = await _fetch_post_from_html(url)
@@ -1172,12 +1212,20 @@ async def probe_compucalitv_series_stats(
     all_players: list[CompucaliPlayerSource] = []
     all_downloads: list[CompucaliDownloadSource] = []
 
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
+    shared_sess = await get_shared_aiohttp_session()
+    if shared_sess is not None:
         tasks: list[Any] = []
         for ep in samples[:max_samples]:
-            tasks.append(_fetch_api_json("/downloads", {"post_id": ep.post_id}, session=sess))
-            tasks.append(_fetch_api_json("/player", {"post_id": ep.post_id}, session=sess))
+            tasks.append(_fetch_api_json("/downloads", {"post_id": ep.post_id}, session=shared_sess))
+            tasks.append(_fetch_api_json("/player", {"post_id": ep.post_id}, session=shared_sess))
         responses = await asyncio.gather(*tasks, return_exceptions=True)
+    else:
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
+            tasks = []
+            for ep in samples[:max_samples]:
+                tasks.append(_fetch_api_json("/downloads", {"post_id": ep.post_id}, session=sess))
+                tasks.append(_fetch_api_json("/player", {"post_id": ep.post_id}, session=sess))
+            responses = await asyncio.gather(*tasks, return_exceptions=True)
 
     for idx in range(0, len(responses), 2):
         dl_r = responses[idx]

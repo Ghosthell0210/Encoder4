@@ -413,8 +413,8 @@ async def download_social_video(result: SocialMediaResult, dest_dir: Path, bin_d
                         target_path,
                         referer="https://www.tiktok.com/",
                     )
-                except Exception:
-                    pass
+                except Exception as exc_alt:
+                    logger.warning("Descarga alternativa TikWM falló, pasando a yt-dlp: %s", exc_alt)
 
     work_dir = Path(tempfile.mkdtemp(prefix="socv_", dir=str(dest_dir)))
     try:

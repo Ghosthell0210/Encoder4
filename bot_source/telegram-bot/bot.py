@@ -153,6 +153,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("libros", "Buscar y descargar libros en español"),
     BotCommand("leech", "Descargar enlace o magnet sin recomprimir"),
     BotCommand("ls", "Explorador de archivos del servidor (48h)"),
+    BotCommand("remux", "Limpiar pistas y cambiar contenedor sin recodificar"),
     BotCommand("unzip", "Descomprimir .zip/.rar/.7z en /ls"),
     BotCommand("canal", "Configurar canal o grupo de destino"),
     BotCommand("canales", "Seguir canales en vivo o series"),

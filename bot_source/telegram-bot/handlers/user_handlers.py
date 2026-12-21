@@ -220,6 +220,14 @@ from core.live_monitor import is_series_watch_url
 from core.media_probe import format_mediainfo_report, probe_media
 from core.media_tools import generate_hd_frames, generate_screenshot_grid
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
+from core.remux_planner import (
+    RemuxPlan,
+    apply_spanish_only_preset,
+    build_default_remux_plan,
+    build_remux_keyboard,
+    check_remux_compatibility,
+    format_remux_summary,
+)
 from core.resource_monitor import quick_owner_telemetry
 from core.series_extractor import (
     SeriesCatalog,
@@ -317,6 +325,7 @@ def register_user_handlers(
     """Registra comandos de usuario, callbacks interactivos y recepción de multimedia/enlaces."""
 
     pending_compress: dict[str, dict[str, Any]] = {}
+    pending_remux: dict[str, dict[str, Any]] = {}
     pending_urls: dict[str, dict[str, Any]] = {}
     pending_folders: dict[str, dict[str, Any]] = {}
     pending_series: dict[str, dict[str, Any]] = {}
@@ -1102,6 +1111,122 @@ def register_user_handlers(
             await safe_edit_text(wait, f"❌ Error inspeccionando MediaInfo: `{safe_code(exc, 200)}`")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def _open_remux_panel(
+        *,
+        status_msg: Message,
+        job_id: str,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        filename: str,
+        expected_size: int,
+        options: CompressionOptions,
+        source_message: Message | None = None,
+        local_input_path: Path | None = None,
+        save_to_server: bool = False,
+    ) -> None:
+        owns_temp_dir = False
+        temp_dir: Path | None = None
+        target_path: Path | None = local_input_path if (local_input_path is not None and local_input_path.is_file()) else None
+        if target_path is None:
+            if source_message is None:
+                await safe_edit_text(status_msg, "❌ No se encontró el archivo de origen para inspeccionar.")
+                return
+            safe_fname = Path(filename or "video.mkv").name or "video.mkv"
+            temp_dir = config.work_dir / f"job_{job_id}"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            owns_temp_dir = True
+            await safe_edit_text(
+                status_msg,
+                f"🔍 **Descargando `{safe_code(safe_fname, 44)}` para inspeccionar pistas...**",
+            )
+            dl_dest = temp_dir / safe_fname
+            try:
+                dl_res = await app.download_media(source_message, file_name=str(dl_dest))
+                if not dl_res:
+                    raise RuntimeError("Telegram no devolvió ningún archivo.")
+                target_path = Path(dl_res)
+            except Exception as dl_exc:
+                logger.warning("Descarga para /remux falló (%s): %s", safe_fname, dl_exc)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                await safe_edit_text(
+                    status_msg,
+                    f"❌ No se pudo descargar el archivo para inspeccionar pistas: `{safe_code(dl_exc, 180)}`",
+                )
+                return
+
+        try:
+            info = await probe_media(target_path)
+            if not info.video_streams and not info.audio_streams:
+                raise RuntimeError("No se detectaron pistas de video ni audio.")
+        except Exception as pr_exc:
+            logger.warning("ffprobe para /remux falló (%s): %s", target_path.name, pr_exc)
+            if owns_temp_dir and temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            await safe_edit_text(
+                status_msg,
+                f"❌ No se pudieron inspeccionar las pistas del archivo: `{safe_code(pr_exc, 180)}`",
+            )
+            return
+
+        plan = build_default_remux_plan(info)
+        # Limitar entradas antiguas en memoria para evitar crecimiento indefinido
+        while len(pending_remux) >= 60:
+            old_k = next(iter(pending_remux))
+            old_ctx = pending_remux.pop(old_k, None)
+            if old_ctx and old_ctx.get("owns_temp_dir") and old_ctx.get("temp_dir"):
+                shutil.rmtree(old_ctx["temp_dir"], ignore_errors=True)
+
+        pending_remux[job_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "source_message": source_message,
+            "local_input_path": target_path,
+            "owns_temp_dir": owns_temp_dir,
+            "temp_dir": temp_dir,
+            "filename": filename or target_path.name,
+            "expected_size": int(expected_size or info.file_size or 0),
+            "options": options,
+            "info": info,
+            "plan": plan,
+            "save_to_server": bool(save_to_server),
+        }
+        await safe_edit_text(
+            status_msg,
+            format_remux_summary(info, plan, filename or target_path.name, save_to_server=save_to_server),
+            reply_markup=build_remux_keyboard(job_id, info, plan, save_to_server=save_to_server),
+        )
+
+    @app.on_message(filters.command("remux"))
+    async def cmd_remux(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        rep = message.reply_to_message
+        media = rep and (rep.video or rep.document or rep.animation)
+        if not rep or not media:
+            await message.reply_text(
+                "Responde con `/remux` a un video o archivo multimedia para limpiar pistas y cambiar el contenedor sin recodificar."
+            )
+            return
+        fname = getattr(media, "file_name", None) or "video.mkv"
+        fsize = int(getattr(media, "file_size", 0) or 0)
+        opts_dict = await db.get_default_options(message.from_user.id)
+        opts = CompressionOptions.from_dict(opts_dict)
+        wait = await message.reply_text("🔍 **Analizando pistas del video...**")
+        await _open_remux_panel(
+            status_msg=wait,
+            job_id=secrets.token_hex(4),
+            user_id=message.from_user.id,
+            user_label=_user_label(message),
+            chat_id=message.chat.id,
+            filename=fname,
+            expected_size=fsize,
+            options=opts,
+            source_message=rep,
+            save_to_server=False,
+        )
 
     @app.on_message(filters.command("ss"))
     async def cmd_ss(_client: Client, message: Message) -> None:
@@ -4050,8 +4175,8 @@ def register_user_handlers(
                         parse_mode=ParseMode.HTML,
                     )
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error verificando URL social en mensaje: %s", exc)
 
             if uid in awaiting_youtube_search_users:
                 awaiting_youtube_search_users.discard(uid)
@@ -4962,6 +5087,23 @@ def register_user_handlers(
             await _show_ls_pack_config(query.message, uid, edit=True)
             await query.answer()
             return
+        elif action == "remux_ui":
+            pending_compress.pop(job_id, None)
+            await query.answer("Inspeccionando pistas...")
+            await _open_remux_panel(
+                status_msg=query.message,
+                job_id=job_id,
+                user_id=ctx["user_id"],
+                user_label=ctx["user_label"],
+                chat_id=ctx["chat_id"],
+                filename=ctx["filename"],
+                expected_size=ctx["expected_size"],
+                options=opts,
+                source_message=ctx.get("source_message"),
+                local_input_path=ctx.get("local_input_path"),
+                save_to_server=bool(ctx.get("save_to_server")),
+            )
+            return
         elif action in {"go", "sample", "remux_mp4", "audio_mp3"}:
             pending_compress.pop(job_id, None)
             if action == "sample":
@@ -5007,6 +5149,134 @@ def register_user_handlers(
             )
         else:
             await query.answer()
+
+    @app.on_callback_query(filters.regex(r"^rmx:"))
+    async def cb_remux_opt(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action = parts[1]
+        job_id = parts[2]
+        ctx = pending_remux.get(job_id)
+        if not ctx:
+            await query.answer("Esta sesión de remux expiró.", show_alert=True)
+            return
+
+        info = ctx["info"]
+        plan: RemuxPlan = ctx["plan"]
+        toast = ""
+
+        if action == "cancel":
+            pending_remux.pop(job_id, None)
+            if ctx.get("owns_temp_dir") and ctx.get("temp_dir"):
+                shutil.rmtree(ctx["temp_dir"], ignore_errors=True)
+            await safe_edit_text(query.message, "❌ Remux cancelado.")
+            await query.answer()
+            return
+        elif action == "cont":
+            plan.container = "mkv" if plan.container == "mp4" else "mp4"
+            toast = f"Salida: {plan.container.upper()}"
+        elif action == "tomkv":
+            plan.container = "mkv"
+            toast = "Salida cambiada a MKV"
+        elif action == "a" and len(parts) == 4:
+            try:
+                t_idx = int(parts[3])
+            except ValueError:
+                return
+            if t_idx in plan.audio_indices:
+                plan.audio_indices.remove(t_idx)
+            else:
+                plan.audio_indices.append(t_idx)
+            plan = plan.normalized()
+        elif action == "s" and len(parts) == 4:
+            try:
+                t_idx = int(parts[3])
+            except ValueError:
+                return
+            if t_idx in plan.subtitle_indices:
+                plan.subtitle_indices.remove(t_idx)
+            else:
+                plan.subtitle_indices.append(t_idx)
+            plan = plan.normalized()
+        elif action == "defa":
+            if len(plan.audio_indices) >= 2:
+                cur_d = plan.default_audio_index
+                pos = plan.audio_indices.index(cur_d) if cur_d in plan.audio_indices else -1
+                plan.default_audio_index = plan.audio_indices[(pos + 1) % len(plan.audio_indices)]
+                toast = f"Audio default: #{plan.audio_indices.index(plan.default_audio_index) + 1}"
+        elif action == "es":
+            plan, a_es, s_es = apply_spanish_only_preset(info, plan)
+            if a_es == 0 and s_es == 0:
+                toast = "No se detectaron pistas en español en los metadatos."
+            else:
+                toast = f"Solo español: {a_es} audio(s), {s_es} sub(s)"
+        elif action == "nosub":
+            plan.subtitle_indices = []
+            plan.default_subtitle_index = None
+            toast = "Subtítulos quitados"
+        elif action == "all":
+            plan.audio_indices = [st.index for st in info.audio_streams]
+            plan.subtitle_indices = [st.index for st in info.subtitle_streams]
+            plan = plan.normalized()
+            toast = "Todas las pistas activadas"
+        elif action == "fixsubs":
+            compat = check_remux_compatibility(info, plan)
+            drop_set = set(compat.incompatible_sub_indices)
+            plan.subtitle_indices = [i for i in plan.subtitle_indices if i not in drop_set]
+            plan = plan.normalized()
+            toast = f"Se quitaron {len(drop_set)} sub(s) incompatibles con MP4"
+        elif action == "chap":
+            plan.keep_chapters = not plan.keep_chapters
+            toast = "Conservar capítulos" if plan.keep_chapters else "Quitar capítulos"
+        elif action == "dest":
+            ctx["save_to_server"] = not bool(ctx.get("save_to_server"))
+            toast = "Guardar en Servidor (/ls · 48h)" if ctx["save_to_server"] else "Enviar resultado a Telegram"
+        elif action == "go":
+            compat = check_remux_compatibility(info, plan)
+            if not compat.ok:
+                await query.answer(compat.blockers[0][:190], show_alert=True)
+                return
+            pending_remux.pop(job_id, None)
+            save_srv = bool(ctx.get("save_to_server"))
+            akind: ActionKind = "remux_mkv" if plan.container == "mkv" else "remux_mp4"
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=ctx["user_id"],
+                user_label=ctx["user_label"],
+                chat_id=ctx["chat_id"],
+                status_message=query.message,
+                filename=ctx["filename"],
+                options=ctx["options"],
+                source_message=ctx.get("source_message"),
+                local_input_path=ctx.get("local_input_path"),
+                expected_size=ctx["expected_size"],
+                action_kind=akind,
+                save_to_server=save_srv,
+                media_meta={"remux_plan": plan.to_dict()},
+            )
+            pos = await queue_mgr.enqueue(job)
+            dest_tag = " · 💾 /ls (48h)" if save_srv else ""
+            await safe_edit_text(
+                query.message,
+                f"⏳ **Encolado (`#{pos}`)** · Remux `{plan.container.upper()}` (`-c copy`) · `{safe_code(ctx['filename'], 40)}`{dest_tag}\n• Trabajo `{job_id}`",
+            )
+            await query.answer("Remux añadido a la cola.")
+            return
+        else:
+            await query.answer()
+            return
+
+        ctx["plan"] = plan
+        save_srv = bool(ctx.get("save_to_server"))
+        await safe_edit_text(
+            query.message,
+            format_remux_summary(info, plan, ctx["filename"], save_to_server=save_srv),
+            reply_markup=build_remux_keyboard(job_id, info, plan, save_to_server=save_srv),
+        )
+        await query.answer(toast[:190] if toast else "")
 
     @app.on_callback_query(filters.regex(r"^urlq:"))
     async def cb_url_quality(_client: Client, query: CallbackQuery) -> None:

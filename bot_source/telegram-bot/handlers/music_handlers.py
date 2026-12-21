@@ -246,8 +246,8 @@ async def _present_music_query(
                     reply_to_message_id=message.id,
                 )
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("No se pudo enviar carátula de música, usando respuesta de texto: %s", exc)
         await safe_reply_text(message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
@@ -483,8 +483,8 @@ def register_music_handlers(
                     )
                     await query.answer()
                     return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("No se pudo enviar carátula de música desde callback, usando texto: %s", exc)
             await safe_reply_text(query.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
             await query.answer()
             return

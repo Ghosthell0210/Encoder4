@@ -5,16 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import html as _html
 from html.parser import HTMLParser
+import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, urlencode, urljoin, urlparse
 
 import aiohttp
 
 from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
+from core.host_extractors import get_shared_aiohttp_session
 from core.series_extractor import SeasonInfo, SeriesCatalog, SeriesEpisode
 
 logger = logging.getLogger("hydrocompress.lacartoons")
@@ -211,12 +214,12 @@ async def _fetch_text_http(url: str, *, referer: str = LACARTOONS_BASE, timeout_
 
         aio_proxy = proxy if proxy and urlparse(proxy).scheme.lower() in {"http", "https"} else None
         try:
-            timeout = aiohttp.ClientTimeout(total=timeout_sec)
-            async with aiohttp.ClientSession(timeout=timeout, cookies=cookies or None) as sess:
-                kw_aio: dict[str, Any] = {"headers": headers, "allow_redirects": True}
-                if aio_proxy:
-                    kw_aio["proxy"] = aio_proxy
-                async with sess.get(url, **kw_aio) as resp:
+            shared_sess = await get_shared_aiohttp_session() if not cookies else None
+            kw_aio: dict[str, Any] = {"headers": headers, "allow_redirects": True}
+            if aio_proxy:
+                kw_aio["proxy"] = aio_proxy
+            if shared_sess is not None:
+                async with shared_sess.get(url, **kw_aio) as resp:
                     if resp.status in {403, 429, 503}:
                         net_guard.report_domain_block(url, status_code=resp.status, reason="lacartoons block")
                         if proxy and attempt == 0:
@@ -230,6 +233,23 @@ async def _fetch_text_http(url: str, *, referer: str = LACARTOONS_BASE, timeout_
                         text = await resp.text(errors="replace")
                         net_guard.report_domain_success(url)
                         return text
+            else:
+                timeout = aiohttp.ClientTimeout(total=timeout_sec)
+                async with aiohttp.ClientSession(timeout=timeout, cookies=cookies or None) as sess:
+                    async with sess.get(url, **kw_aio) as resp:
+                        if resp.status in {403, 429, 503}:
+                            net_guard.report_domain_block(url, status_code=resp.status, reason="lacartoons block")
+                            if proxy and attempt == 0:
+                                net_guard.rotate_proxy(proxy, reason=f"HTTP {resp.status}")
+                                should_retry = True
+                            else:
+                                return ""
+                        elif resp.status >= 400:
+                            return ""
+                        else:
+                            text = await resp.text(errors="replace")
+                            net_guard.report_domain_success(url)
+                            return text
         except Exception as exc:
             logger.warning("aiohttp falló en lacartoons (%s): %s", url[:80], exc)
             if proxy and attempt == 0:
@@ -702,3 +722,185 @@ async def fetch_lacartoons_episode(url: str) -> LaCartoonsEpisodeData | None:
         _EPISODE_CACHE[norm_k] = (now, ep_data)
         _trim_cache(_EPISODE_CACHE)
     return ep_data
+
+
+_EMBEDORIGIN_HOSTS = frozenset({"embedorigin.cc", "www.embedorigin.cc", "streamorigin.cc", "www.streamorigin.cc"})
+_EMBEDORIGIN_CODE_RE = re.compile(r"^/(?:e|v|embed)/([A-Za-z0-9_-]{4,64})/?$", re.IGNORECASE)
+_SO_PLAY_SCRIPT_RE = re.compile(
+    r"""<script[^>]+id=["']so-play["'][^>]*>(.*?)</script>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_embedorigin_url(url: str) -> bool:
+    clean = (url or "").strip()
+    if not clean:
+        return False
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme.lower() in {"http", "https"} and host in _EMBEDORIGIN_HOSTS
+
+
+def _extract_embedorigin_code(url: str) -> str:
+    if not is_embedorigin_url(url):
+        return ""
+    m = _EMBEDORIGIN_CODE_RE.match(urlparse(url.strip()).path or "")
+    return m.group(1) if m else ""
+
+
+def parse_so_play_json(html_text: str) -> dict[str, Any] | None:
+    """Extrae el payload JSON embebido en <script id="so-play"> de embedorigin.cc."""
+    if not html_text:
+        return None
+    m = _SO_PLAY_SCRIPT_RE.search(html_text)
+    if not m:
+        return None
+    raw = _html.unescape(m.group(1)).strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError as exc:
+        logger.warning("JSON inválido en script so-play de embedorigin: %s", exc)
+        return None
+
+
+async def _post_json_http(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    timeout_sec: float = 15.0,
+) -> int:
+    proxy = net_guard.get_active_proxy(url)
+    await net_guard.acquire_domain_slot(url, min_delay_override=0.25)
+
+    if has_curl_cffi():
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            async with AsyncSession(impersonate="chrome", timeout=timeout_sec) as sess:
+                kw: dict[str, Any] = {"headers": headers, "json": payload, "allow_redirects": True}
+                if proxy:
+                    kw["proxy"] = proxy
+                resp = await sess.post(url, **kw)
+                return int(resp.status_code)
+        except Exception as exc:
+            logger.warning("curl_cffi POST falló en embedorigin (%s): %s", url.split("?", 1)[0][:80], exc)
+
+    aio_proxy = proxy if proxy and urlparse(proxy).scheme.lower() in {"http", "https"} else None
+    try:
+        kw_aio: dict[str, Any] = {"headers": headers, "json": payload, "allow_redirects": True}
+        if aio_proxy:
+            kw_aio["proxy"] = aio_proxy
+        shared_sess = await get_shared_aiohttp_session()
+        if shared_sess is not None:
+            async with shared_sess.post(url, **kw_aio) as resp:
+                return int(resp.status)
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.post(url, **kw_aio) as resp:
+                return int(resp.status)
+    except Exception as exc:
+        logger.warning("aiohttp POST falló en embedorigin (%s): %s", url.split("?", 1)[0][:80], exc)
+        return 0
+
+
+def _validate_resolved_stream_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower()
+    if any(bad in host for bad in _AD_HOST_BLACKLIST):
+        return ""
+    return clean
+
+
+async def resolve_embedorigin_stream(
+    embed_url: str,
+    *,
+    referer: str = LACARTOONS_BASE,
+    timeout_sec: float = 15.0,
+) -> tuple[str, dict[str, str]] | None:
+    """Resuelve el enlace HLS/MP4 real de embedorigin.cc sin navegador ni cookies."""
+    clean_embed = (embed_url or "").strip()
+    code = _extract_embedorigin_code(clean_embed)
+    if not code:
+        return None
+    parsed = urlparse(clean_embed)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc}"
+    base_embed = f"{origin}/e/{code}"
+    clean_ref = (referer or LACARTOONS_BASE).strip()
+    out_headers = {"Referer": f"{origin}/", "Origin": origin, "User-Agent": _UA}
+
+    html_step1 = await _fetch_text_http(base_embed, referer=clean_ref, timeout_sec=timeout_sec)
+    if not html_step1:
+        logger.warning("embedorigin (%s) no devolvió HTML inicial.", code)
+        return None
+    payload1 = parse_so_play_json(html_step1)
+    if not isinstance(payload1, dict):
+        logger.warning("embedorigin (%s) no incluyó script so-play inicial.", code)
+        return None
+
+    data1 = payload1.get("data") if isinstance(payload1.get("data"), dict) else {}
+    direct_stream = _validate_resolved_stream_url(str(data1.get("hls") or data1.get("mp4") or ""))
+    if direct_stream:
+        return direct_stream, out_headers
+
+    ad_tok = str(data1.get("ad") or "").strip()
+    view_tok = str(data1.get("view") or "").strip()
+    duration = int(data1.get("duration") or 0) if str(data1.get("duration") or "").isdigit() else 0
+    if not ad_tok:
+        err1 = str(payload1.get("error") or "sin token de desbloqueo")
+        logger.warning("embedorigin (%s) no entregó stream ni token ad: %s", code, err1[:160])
+        return None
+
+    if view_tok:
+        beat_url = f"{origin}/app/v1/play/{code}/beat"
+        beat_payload = {
+            "session": uuid.uuid4().hex,
+            "watched_sec": 0,
+            "adblock": False,
+            "ref": clean_ref,
+            "pos": 0,
+            "len": duration,
+            "view": view_tok,
+        }
+        beat_headers = {
+            "User-Agent": _UA,
+            "Content-Type": "application/json",
+            "Origin": origin,
+            "Referer": base_embed,
+        }
+        beat_status = await _post_json_http(beat_url, beat_payload, headers=beat_headers, timeout_sec=timeout_sec)
+        if beat_status not in {200, 204}:
+            logger.warning("embedorigin (%s) check-in beat devolvió HTTP %s.", code, beat_status)
+
+    query_variants: list[dict[str, str]] = [{"ref": clean_ref, "ad": ad_tok}]
+    if view_tok:
+        query_variants.append({"ref": clean_ref, "ad": ad_tok, "view": view_tok})
+
+    for idx, q_params in enumerate(query_variants):
+        step2_url = f"{base_embed}?{urlencode(q_params)}"
+        html_step2 = await _fetch_text_http(step2_url, referer=base_embed, timeout_sec=timeout_sec)
+        if not html_step2:
+            continue
+        payload2 = parse_so_play_json(html_step2)
+        if not isinstance(payload2, dict):
+            continue
+        data2 = payload2.get("data") if isinstance(payload2.get("data"), dict) else {}
+        resolved = _validate_resolved_stream_url(str(data2.get("hls") or data2.get("mp4") or ""))
+        if resolved:
+            return resolved, out_headers
+        err2 = str(payload2.get("error") or "")
+        if idx == 0 and view_tok and "has not checked in" in err2.lower():
+            continue
+        if err2:
+            logger.warning("embedorigin (%s) rechazó desbloqueo: %s", code, err2[:160])
+            break
+    return None
+

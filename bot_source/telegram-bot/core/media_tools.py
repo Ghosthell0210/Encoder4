@@ -121,24 +121,60 @@ async def generate_thumbnail_frame(video_path: Path, thumb_path: Path, duration_
     return thumb_path if thumb_path.is_file() else None
 
 
-async def remux_container(input_path: Path, output_path: Path) -> Path:
+async def remux_container(
+    input_path: Path,
+    output_path: Path,
+    *,
+    ffmpeg_cmd: list[str] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> Path:
     """Remux instantáneo sin recodificar (-c copy)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-i", str(input_path),
-        "-map", "0:v:0?", "-map", "0:a?", "-c", "copy",
-    ]
-    if output_path.suffix.lower() == ".mp4":
-        cmd.extend(["-movflags", "+faststart"])
+    if ffmpeg_cmd:
+        cmd = list(ffmpeg_cmd)
     else:
-        cmd.extend(["-map", "0:s?", "-c:s", "copy"])
-    cmd.append(str(output_path))
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-i", str(input_path),
+            "-map", "0:v:0?", "-map", "0:a?", "-c", "copy",
+        ]
+        if output_path.suffix.lower() == ".mp4":
+            cmd.extend(["-movflags", "+faststart"])
+        else:
+            cmd.extend(["-map", "0:s?", "-c:s", "copy"])
+        cmd.append(str(output_path))
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
     )
-    _, err = await proc.communicate()
+    if cancel_event is not None:
+        comm_task = asyncio.create_task(proc.communicate())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {comm_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                comm_task.cancel()
+                output_path.unlink(missing_ok=True)
+                raise asyncio.CancelledError("Remux cancelado por el usuario.")
+            cancel_task.cancel()
+            _, err = await comm_task
+        finally:
+            for tk in (comm_task, cancel_task):
+                if not tk.done():
+                    tk.cancel()
+    else:
+        _, err = await proc.communicate()
     if proc.returncode != 0 or not output_path.is_file():
-        raise RuntimeError(f"Remux falló: {err.decode('utf-8', errors='replace')[:240]}")
+        err_txt = err.decode("utf-8", errors="replace").strip()
+        logger.warning("remux_container falló (rc=%s) para %s -> %s: %s", proc.returncode, input_path.name, output_path.name, err_txt[:300])
+        raise RuntimeError(f"Remux falló: {err_txt[:240]}")
     return output_path
 
 

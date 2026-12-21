@@ -315,6 +315,9 @@ async def _get_shared_aiohttp_session() -> aiohttp.ClientSession | None:
     return sess
 
 
+get_shared_aiohttp_session = _get_shared_aiohttp_session
+
+
 async def _get_shared_curl_session() -> Any | None:
     if not has_curl_cffi():
         return None
@@ -523,18 +526,32 @@ async def _probe_direct_binary(
         except Exception as exc:
             logger.debug("curl_cffi probe fallback a aiohttp en %s: %s", url[:60], exc)
 
-    timeout = aiohttp.ClientTimeout(total=15)
     try:
-        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-            req_kw = {"allow_redirects": True}
-            if aiohttp_proxy:
-                req_kw["proxy"] = aiohttp_proxy
-            async with sess.head(url, **req_kw) as resp:
+        req_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+        if aiohttp_proxy:
+            req_kw["proxy"] = aiohttp_proxy
+        shared_sess = await _get_shared_aiohttp_session()
+        if shared_sess is not None:
+            async with shared_sess.head(url, **req_kw) as resp:
                 rh = {k.lower(): v for k, v in resp.headers.items()}
                 ok_b, sc, fu, sz, fn = _eval_headers(int(resp.status), rh, str(resp.url))
                 if ok_b or sc in (403, 404, 410):
                     return ok_b, sc, fu, sz, fn
-            async with sess.get(url, headers={"Range": "bytes=0-0"}, **req_kw) as resp:
+            range_hdrs = {**hdrs, "Range": "bytes=0-0"}
+            async with shared_sess.get(url, headers=range_hdrs, **{k: v for k, v in req_kw.items() if k != "headers"}) as resp:
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                return _eval_headers(int(resp.status), rh, str(resp.url))
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
+            raw_kw = {"allow_redirects": True}
+            if aiohttp_proxy:
+                raw_kw["proxy"] = aiohttp_proxy
+            async with sess.head(url, **raw_kw) as resp:
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                ok_b, sc, fu, sz, fn = _eval_headers(int(resp.status), rh, str(resp.url))
+                if ok_b or sc in (403, 404, 410):
+                    return ok_b, sc, fu, sz, fn
+            async with sess.get(url, headers={"Range": "bytes=0-0"}, **raw_kw) as resp:
                 rh = {k.lower(): v for k, v in resp.headers.items()}
                 return _eval_headers(int(resp.status), rh, str(resp.url))
     except Exception as exc:
@@ -1300,11 +1317,20 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
             "Content-Type": "application/json",
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout, headers=api_hdrs) as sess:
+            shared_sess = await _get_shared_aiohttp_session()
+            req_hdrs = api_hdrs if shared_sess is not None else None
+            sess_cm = (
+                contextlib.nullcontext(shared_sess)
+                if shared_sess is not None
+                else aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=api_hdrs)
+            )
+            async with sess_cm as sess:
+                post_kw1: dict[str, Any] = {"json": [{"a": "f", "c": 1, "r": 1, "xnc": 1}]}
+                if req_hdrs is not None:
+                    post_kw1["headers"] = req_hdrs
                 async with sess.post(
                     f"https://g.api.mega.co.nz/cs?id=1&x={xh}",
-                    json=[{"a": "f", "c": 1, "r": 1, "xnc": 1}],
+                    **post_kw1,
                 ) as resp:
                     if resp.status in (404, 410):
                         raise HostLinkError("Transfer.it: el archivo fue eliminado o expiró (HTTP 404).")
@@ -1354,9 +1380,12 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
                         except Exception as attr_exc:
                             logger.warning("No se pudo descifrar el nombre del archivo Transfer.it (%s): %s", xh, attr_exc)
 
+                    post_kw2: dict[str, Any] = {"json": [{"a": "g", "n": node_id, "pt": 1, "g": 1, "ssl": 1}]}
+                    if req_hdrs is not None:
+                        post_kw2["headers"] = req_hdrs
                     async with sess.post(
                         f"https://g.api.mega.co.nz/cs?id=2&x={xh}",
-                        json=[{"a": "g", "n": node_id, "pt": 1, "g": 1, "ssl": 1}],
+                        **post_kw2,
                     ) as g_resp:
                         if g_resp.status in (404, 410):
                             raise HostLinkError("Transfer.it: el archivo fue eliminado o expiró (HTTP 404).")
@@ -1552,28 +1581,34 @@ async def _extract_bunkr(url: str, _depth: int = 0) -> ExtractedHostLink:
     if m_slug:
         slug = m_slug.group(1)
         try:
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(
-                timeout=timeout,
-                headers={"User-Agent": _UA, "Referer": final_url, "Content-Type": "application/json"},
-            ) as sess:
-                async with sess.post(f"{base_origin}/api/vs", json={"slug": slug}) as resp:
+            data = None
+            bunkr_hdrs = {"User-Agent": _UA, "Referer": final_url, "Content-Type": "application/json"}
+            shared_sess = await _get_shared_aiohttp_session()
+            if shared_sess is not None:
+                async with shared_sess.post(f"{base_origin}/api/vs", headers=bunkr_hdrs, json={"slug": slug}) as resp:
                     if resp.status < 400:
                         data = await resp.json(content_type=None)
-                        raw_u = str(data.get("url") or "")
-                        if raw_u:
-                            if data.get("encrypted") and data.get("timestamp"):
-                                direct = _decode_bunkr_xor_url(raw_u, int(data["timestamp"]))
-                            else:
-                                direct = raw_u
-                            if direct.startswith(("http://", "https://")):
-                                fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or f"bunkr_{slug}.mp4"
-                                return ExtractedHostLink(
-                                    host="bunkr",
-                                    direct_url=direct,
-                                    filename=fname,
-                                    headers={"Referer": final_url},
-                                )
+            else:
+                timeout = aiohttp.ClientTimeout(total=20)
+                async with aiohttp.ClientSession(timeout=timeout, headers=bunkr_hdrs) as sess:
+                    async with sess.post(f"{base_origin}/api/vs", json={"slug": slug}) as resp:
+                        if resp.status < 400:
+                            data = await resp.json(content_type=None)
+            if isinstance(data, dict):
+                raw_u = str(data.get("url") or "")
+                if raw_u:
+                    if data.get("encrypted") and data.get("timestamp"):
+                        direct = _decode_bunkr_xor_url(raw_u, int(data["timestamp"]))
+                    else:
+                        direct = raw_u
+                    if direct.startswith(("http://", "https://")):
+                        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or f"bunkr_{slug}.mp4"
+                        return ExtractedHostLink(
+                            host="bunkr",
+                            direct_url=direct,
+                            filename=fname,
+                            headers={"Referer": final_url},
+                        )
         except Exception as exc:
             logger.debug("Bunkr /api/vs fallback a HTML para %s: %s", slug, exc)
 
@@ -2288,15 +2323,26 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
             "Content-Type": "application/json",
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout, headers=api_hdrs) as sess:
-                async with sess.post(
+            shared_sess = await _get_shared_aiohttp_session()
+            if shared_sess is not None:
+                async with shared_sess.post(
                     f"https://g.api.mega.co.nz/cs?id=1&x={xh}",
+                    headers=api_hdrs,
                     json=[{"a": "f", "c": 1, "r": 1, "xnc": 1}],
                 ) as resp:
                     if resp.status >= 400:
                         return None
                     list_data = await resp.json(content_type=None)
+            else:
+                timeout = aiohttp.ClientTimeout(total=20)
+                async with aiohttp.ClientSession(timeout=timeout, headers=api_hdrs) as sess:
+                    async with sess.post(
+                        f"https://g.api.mega.co.nz/cs?id=1&x={xh}",
+                        json=[{"a": "f", "c": 1, "r": 1, "xnc": 1}],
+                    ) as resp:
+                        if resp.status >= 400:
+                            return None
+                        list_data = await resp.json(content_type=None)
             nodes_root = list_data[0] if isinstance(list_data, list) and list_data else {}
             raw_nodes = nodes_root.get("f", []) if isinstance(nodes_root, dict) else []
             file_nodes = [n for n in raw_nodes if isinstance(n, dict) and n.get("t") == 0 and n.get("h")]
@@ -2348,23 +2394,34 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
         if m_load:
             folder_id = m_load.group(1)
             try:
-                timeout = aiohttp.ClientTimeout(total=20)
-                async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA, "Referer": final_url}) as sess:
-                    async with sess.post(
+                mu_hdrs = {"User-Agent": _UA, "Referer": final_url}
+                mu_data = {"pageType": "folder", "nodeId": folder_id, "pageStart": "1", "perPage": "200", "filterOrderBy": "order_by_filename_asc"}
+                shared_sess = await _get_shared_aiohttp_session()
+                if shared_sess is not None:
+                    async with shared_sess.post(
                         f"{origin}/account/ajax/load_files",
-                        data={"pageType": "folder", "nodeId": folder_id, "pageStart": "1", "perPage": "200", "filterOrderBy": "order_by_filename_asc"},
+                        headers=mu_hdrs,
+                        data=mu_data,
                     ) as resp:
                         payload = await resp.json(content_type=None)
-                        frag_html = str((payload or {}).get("html") or "")
-                        for m_link in re.finditer(
-                            r'href="(https?://(?:www\.)?megaup\.(?:net|to)/[A-Za-z0-9]+/([^"?#]+))"',
-                            frag_html,
-                            re.IGNORECASE,
-                        ):
-                            f_url = html_lib.unescape(m_link.group(1))
-                            f_name = unquote(m_link.group(2))
-                            if f_url not in {it.url for it in items}:
-                                items.append(HostFolderItem(name=f_name, size=0, url=f_url, rel_path=f_name))
+                else:
+                    timeout = aiohttp.ClientTimeout(total=20)
+                    async with aiohttp.ClientSession(timeout=timeout, headers=mu_hdrs) as sess:
+                        async with sess.post(
+                            f"{origin}/account/ajax/load_files",
+                            data=mu_data,
+                        ) as resp:
+                            payload = await resp.json(content_type=None)
+                frag_html = str((payload or {}).get("html") or "")
+                for m_link in re.finditer(
+                    r'href="(https?://(?:www\.)?megaup\.(?:net|to)/[A-Za-z0-9]+/([^"?#]+))"',
+                    frag_html,
+                    re.IGNORECASE,
+                ):
+                    f_url = html_lib.unescape(m_link.group(1))
+                    f_name = unquote(m_link.group(2))
+                    if f_url not in {it.url for it in items}:
+                        items.append(HostFolderItem(name=f_name, size=0, url=f_url, rel_path=f_name))
             except Exception as exc:
                 logger.debug("MegaUp folder ajax fallback HTML en %s: %s", url[:60], exc)
         if not items:
@@ -2478,8 +2535,8 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
                         for f in files
                     ],
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("No se pudo listar carpeta TeraBox (%s): %s", url.split("?", 1)[0][:80], exc)
     if host == "yandex":
         st, txt, _, _ = await _http_get_text(
             f"https://cloud-api.yandex.net/v1/disk/public/resources?public_key={quote(url, safe='')}&limit=200"
@@ -2539,8 +2596,8 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
                         for f in files
                     ],
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("No se pudo listar carpeta SwissTransfer (%s): %s", url.split("?", 1)[0][:80], exc)
     if host == "filebin":
         segs = [s for s in (urlparse(url).path or "").split("/") if s]
         if len(segs) == 1:
@@ -2574,8 +2631,8 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
                         for f in files
                     ],
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("No se pudo listar carpeta Filemail (%s): %s", url.split("?", 1)[0][:80], exc)
     if host == "filesfm":
         st, html, _, _ = await _http_get_text(url)
         if st < 400 and html:

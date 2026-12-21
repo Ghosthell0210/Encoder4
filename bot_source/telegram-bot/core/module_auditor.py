@@ -140,7 +140,7 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "  pass\n"
         "modules = [\n"
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
-        "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
+        "  'core.media_probe', 'core.media_tools', 'core.remux_planner', 'core.archive_tools',\n"
         "  'core.host_extractors', 'core.web_sniffer',\n"
         "  'core.unified_search', 'core.animeflv', 'core.mega_mkv', 'core.gamezfull', 'core.dodi_repacks', 'core.books_search', 'core.submanhwa', 'core.lacartoons', 'core.youtube_fallback', 'sites.registry', 'sites.compucalitv', 'sites.mega_mkv', 'sites.animeyt', 'sites.animeflv', 'sites.gamezfull_site', 'sites.dodi_site', 'sites.lacartoons_site',\n"
         "  'core.incident_reporter', 'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"

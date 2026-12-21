@@ -713,7 +713,10 @@ def build_compress_options_keyboard(
                 InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"opt:dest:{job_id}"),
             ],
             [
+                InlineKeyboardButton("🧹 Limpiar / Remux", callback_data=f"opt:remux_ui:{job_id}"),
                 InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
+            ],
+            [
                 InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
             ],
             [

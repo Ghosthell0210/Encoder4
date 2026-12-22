@@ -80,10 +80,18 @@ def _ensure_stubs_if_missing() -> dict[str, bool]:
                 self.cleaned = True
 
         class _TCPSite:
-            def __init__(self, runner: _AppRunner, host: str = "127.0.0.1", port: int = 30035) -> None:
+            def __init__(
+                self,
+                runner: _AppRunner,
+                host: str = "127.0.0.1",
+                port: int = 30035,
+                *,
+                ssl_context: object = None,
+            ) -> None:
                 self.runner = runner
                 self.host = host
                 self.port = port
+                self.ssl_context = ssl_context
                 self.started = False
 
             async def start(self) -> None:

@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -202,7 +203,13 @@ class WebAppAPI:
     def standalone_error(self) -> str:
         return self._standalone_error
 
-    async def start_standalone_server(self, host: str = "127.0.0.1", port: int = 30035) -> bool:
+    async def start_standalone_server(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 30035,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> bool:
         """Inicia un servidor aiohttp aislado solo para la Mini App (sin exponer /dl/ ni /agent/)."""
         if not self.is_enabled():
             logger.info("Servidor aislado Mini App omitido (WEBAPP_ENABLED=0).")
@@ -252,7 +259,10 @@ class WebAppAPI:
         runner = web.AppRunner(app)
         await runner.setup()
         bind_host = (host or "127.0.0.1").strip() or "127.0.0.1"
-        site = web.TCPSite(runner, host=bind_host, port=target_port)
+        site_kwargs: dict[str, Any] = {"host": bind_host, "port": target_port}
+        if ssl_context is not None:
+            site_kwargs["ssl_context"] = ssl_context
+        site = web.TCPSite(runner, **site_kwargs)
         try:
             await site.start()
         except OSError as exc:
@@ -268,8 +278,14 @@ class WebAppAPI:
         self._standalone_site = site
         self._standalone_port = target_port
         self._standalone_error = ""
-        logger.info("Servidor aislado Mini App activo en %s:%s (separado de /ls).", bind_host, target_port)
+        proto_label = "HTTPS/TLS" if ssl_context is not None else "HTTP"
+        logger.info("Servidor aislado Mini App (%s) activo en %s:%s (separado de /ls).", proto_label, bind_host, target_port)
         return True
+
+    async def reload_standalone_ssl(self, host: str, port: int, ssl_context: ssl.SSLContext) -> bool:
+        """Recarga el certificado TLS del servidor aislado Mini App sin tocar /ls ni reiniciar el bot."""
+        await self.stop_standalone_server()
+        return await self.start_standalone_server(host, port, ssl_context=ssl_context)
 
     async def stop_standalone_server(self) -> None:
         runner = self._standalone_runner

@@ -117,6 +117,7 @@ from handlers.futbol_handlers import register_futbol_handlers
 from handlers.manga_handlers import register_manga_handlers
 from handlers.music_handlers import register_music_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
+from handlers.rates_handlers import register_rates_handlers
 from handlers.social_handlers import register_social_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
@@ -157,6 +158,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("unzip", "Descomprimir .zip/.rar/.7z en /ls"),
     BotCommand("canal", "Configurar canal o grupo de destino"),
     BotCommand("canales", "Seguir canales en vivo o series"),
+    BotCommand("tasas", "Tasas de cambio en Cuba (elTOQUE v2)"),
     BotCommand("queue", "Ver cola de trabajos activos"),
     BotCommand("cancel", "Cancelar trabajos o búsquedas en curso"),
     BotCommand("help", "Guía interactiva de uso"),
@@ -177,6 +179,7 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("incidentes", "Historial de incidentes y diagnósticos"),
     BotCommand("users", "Gestionar lista blanca de acceso"),
     BotCommand("proxy", "Configurar o probar proxies web"),
+    BotCommand("settasas", "Configurar Clave API de elTOQUE"),
     BotCommand("seturl", "URL pública para enlaces directos /ls"),
     BotCommand("setdump", "Canal puente para archivos 2–4 GB"),
     BotCommand("login", "Vincular cuenta Telegram (4 GB / Auto-Live)"),
@@ -426,6 +429,8 @@ async def main() -> None:
 
     webapp_api = None
     webapp_tunnel = None
+    webapp_tls = None
+    webapp_tls_enabled = bool(getattr(config, "webapp_tls_enabled", False))
     webapp_port_cfg = int(getattr(config, "webapp_port", 0) or 0)
     if bool(getattr(config, "webapp_enabled", False)):
         if webapp_port_cfg <= 0 and not direct_store.enabled:
@@ -437,6 +442,7 @@ async def main() -> None:
             if (
                 not str(getattr(config, "webapp_url", "") or "").strip()
                 and not bool(getattr(config, "webapp_cloudflared_enabled", False))
+                and not webapp_tls_enabled
             ):
                 logger.warning(
                     "WEBAPP_ENABLED=1 pero WEBAPP_URL está vacío o es inválido "
@@ -514,6 +520,7 @@ async def main() -> None:
         user_session=user_session,
         futbol_scheduler=futbol_scheduler,
     )
+    register_rates_handlers(app, config, db)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
@@ -527,14 +534,64 @@ async def main() -> None:
 
     await direct_store.start()
     webapp_standalone_ok = False
+    webapp_tls_ready_url = ""
+    webapp_tls_error_msg = ""
+    webapp_bind_host = str(getattr(config, "webapp_host", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
     if webapp_api is not None and webapp_port_cfg > 0:
-        try:
-            webapp_standalone_ok = await webapp_api.start_standalone_server(
-                str(getattr(config, "webapp_host", "127.0.0.1") or "127.0.0.1"),
-                webapp_port_cfg,
-            )
-        except Exception as wa_start_exc:
-            logger.warning("No se pudo iniciar servidor aislado de la Mini App: %s", wa_start_exc)
+        if webapp_tls_enabled:
+            if webapp_bind_host in {"127.0.0.1", "localhost"}:
+                logger.info(
+                    "WEBAPP_TLS_ENABLED=1 con WEBAPP_HOST=%s; ajustando bind a 0.0.0.0:%s para permitir acceso HTTPS directo.",
+                    webapp_bind_host,
+                    webapp_port_cfg,
+                )
+                webapp_bind_host = "0.0.0.0"
+            try:
+                from core.webapp_tls import WebAppTLSManager, _sanitize_tls_text
+
+                webapp_tls = WebAppTLSManager(config)
+                target_https_url, ssl_ctx = await webapp_tls.prepare(direct_store=direct_store)
+                webapp_api.set_allowed_origin(target_https_url)
+                webapp_standalone_ok = await webapp_api.start_standalone_server(
+                    webapp_bind_host,
+                    webapp_port_cfg,
+                    ssl_context=ssl_ctx,
+                )
+                if webapp_standalone_ok:
+                    webapp_tls_ready_url = target_https_url
+
+                    async def _on_tls_reloaded(new_ctx: Any) -> None:
+                        await webapp_api.reload_standalone_ssl(webapp_bind_host, webapp_port_cfg, new_ctx)
+
+                    webapp_tls.start_maintenance_loop(
+                        direct_store=direct_store,
+                        on_ssl_reloaded=_on_tls_reloaded,
+                    )
+                else:
+                    webapp_tls_error_msg = webapp_api.standalone_error or "No se pudo enlazar el servidor HTTPS."
+            except Exception as tls_exc:
+                token_val = str(getattr(config, "webapp_duckdns_token", "") or "")
+                try:
+                    from core.webapp_tls import _sanitize_tls_text
+
+                    safe_err = _sanitize_tls_text(str(tls_exc), token_val)
+                except Exception:
+                    safe_err = "Error preparando certificado TLS/DuckDNS."
+                webapp_tls_error_msg = safe_err
+                logger.warning("No se pudo iniciar Mini App HTTPS (DuckDNS/TLS); el bot y /ls seguirán activos: %s", safe_err)
+        else:
+            try:
+                webapp_standalone_ok = await webapp_api.start_standalone_server(
+                    webapp_bind_host,
+                    webapp_port_cfg,
+                )
+            except Exception as wa_start_exc:
+                logger.warning("No se pudo iniciar servidor aislado de la Mini App: %s", wa_start_exc)
+    elif webapp_api is not None and webapp_tls_enabled and webapp_port_cfg <= 0:
+        logger.warning(
+            "WEBAPP_TLS_ENABLED=1 requiere definir WEBAPP_PORT (ej. WEBAPP_PORT=30035 separado de /ls en %s).",
+            config.direct_link_port,
+        )
 
     await app.start()
     if getattr(config, "default_output_channel_id", 0):
@@ -550,47 +607,73 @@ async def main() -> None:
     except Exception as menu_exc:
         logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", menu_exc)
 
-    if webapp_api is not None and bool(getattr(config, "webapp_cloudflared_enabled", False)):
-        tunnel_target_port = webapp_api.standalone_port if webapp_standalone_ok else (
-            int(getattr(config, "direct_link_port", 0) or 0) if webapp_port_cfg <= 0 and direct_store.enabled else 0
-        )
-        if tunnel_target_port > 0:
+    if webapp_tls_ready_url:
+        owner_id = int(getattr(config, "owner_id", 0) or 0)
+        if owner_id > 0:
             try:
-                from core.webapp_tunnel import WebAppTunnelManager
-                from core.webapp_telegram import sync_telegram_menu_button as _sync_menu_btn
-
-                async def _on_tunnel_url_ready(public_url: str) -> None:
-                    base_or_full = public_url.rstrip("/")
-                    target_webapp_url = base_or_full if base_or_full.endswith("/webapp") else f"{base_or_full}/webapp"
-                    try:
-                        normalized = webapp_api.set_allowed_origin(target_webapp_url)
-                    except ValueError as url_exc:
-                        logger.warning("URL del túnel rechazada por validación: %s", url_exc)
-                        return
-                    try:
-                        await _sync_menu_btn(app, config)
-                    except Exception as btn_exc:
-                        logger.warning("No se pudo actualizar botón de menú tras iniciar cloudflared: %s", btn_exc)
-                    owner_id = int(getattr(config, "owner_id", 0) or 0)
-                    if owner_id > 0:
-                        try:
-                            await app.send_message(
-                                owner_id,
-                                f"Mini App lista (HTTPS): {normalized}\n"
-                                f"Botón de menú actualizado automáticamente.",
-                            )
-                        except Exception as notify_exc:
-                            logger.warning("No se pudo notificar URL de Mini App al owner: %s", notify_exc)
-
-                webapp_tunnel = WebAppTunnelManager(config)
-                await webapp_tunnel.start(
-                    f"http://127.0.0.1:{tunnel_target_port}",
-                    on_url_ready=_on_tunnel_url_ready,
+                await app.send_message(
+                    owner_id,
+                    f"Mini App lista (HTTPS directo): {webapp_tls_ready_url}\n"
+                    f"Botón de menú actualizado automáticamente.",
                 )
-            except Exception as tunnel_exc:
-                logger.warning("No se pudo iniciar túnel cloudflared; el bot y /ls seguirán activos: %s", tunnel_exc)
+            except Exception as notify_exc:
+                logger.warning("No se pudo notificar URL HTTPS de Mini App al owner: %s", notify_exc)
+    elif webapp_tls_error_msg:
+        owner_id = int(getattr(config, "owner_id", 0) or 0)
+        if owner_id > 0:
+            try:
+                await app.send_message(
+                    owner_id,
+                    f"Aviso Mini App HTTPS: no se pudo activar TLS directo ({webapp_tls_error_msg[:220]}).\n"
+                    f"El bot y /ls siguen funcionando normalmente.",
+                )
+            except Exception as notify_exc:
+                logger.warning("No se pudo notificar fallo TLS de Mini App al owner: %s", notify_exc)
+
+    if webapp_api is not None and bool(getattr(config, "webapp_cloudflared_enabled", False)):
+        if webapp_tls_enabled:
+            logger.info("WEBAPP_CLOUDFLARED_ENABLED=1 omitido porque WEBAPP_TLS_ENABLED=1 está activo.")
         else:
-            logger.warning("WEBAPP_CLOUDFLARED_ENABLED=1 pero no hay puerto HTTP de Mini App disponible para el túnel.")
+            tunnel_target_port = webapp_api.standalone_port if webapp_standalone_ok else (
+                int(getattr(config, "direct_link_port", 0) or 0) if webapp_port_cfg <= 0 and direct_store.enabled else 0
+            )
+            if tunnel_target_port > 0:
+                try:
+                    from core.webapp_tunnel import WebAppTunnelManager
+                    from core.webapp_telegram import sync_telegram_menu_button as _sync_menu_btn
+
+                    async def _on_tunnel_url_ready(public_url: str) -> None:
+                        base_or_full = public_url.rstrip("/")
+                        target_webapp_url = base_or_full if base_or_full.endswith("/webapp") else f"{base_or_full}/webapp"
+                        try:
+                            normalized = webapp_api.set_allowed_origin(target_webapp_url)
+                        except ValueError as url_exc:
+                            logger.warning("URL del túnel rechazada por validación: %s", url_exc)
+                            return
+                        try:
+                            await _sync_menu_btn(app, config)
+                        except Exception as btn_exc:
+                            logger.warning("No se pudo actualizar botón de menú tras iniciar cloudflared: %s", btn_exc)
+                        owner_id = int(getattr(config, "owner_id", 0) or 0)
+                        if owner_id > 0:
+                            try:
+                                await app.send_message(
+                                    owner_id,
+                                    f"Mini App lista (HTTPS): {normalized}\n"
+                                    f"Botón de menú actualizado automáticamente.",
+                                )
+                            except Exception as notify_exc:
+                                logger.warning("No se pudo notificar URL de Mini App al owner: %s", notify_exc)
+
+                    webapp_tunnel = WebAppTunnelManager(config)
+                    await webapp_tunnel.start(
+                        f"http://127.0.0.1:{tunnel_target_port}",
+                        on_url_ready=_on_tunnel_url_ready,
+                    )
+                except Exception as tunnel_exc:
+                    logger.warning("No se pudo iniciar túnel cloudflared; el bot y /ls seguirán activos: %s", tunnel_exc)
+            else:
+                logger.warning("WEBAPP_CLOUDFLARED_ENABLED=1 pero no hay puerto HTTP de Mini App disponible para el túnel.")
     await queue_mgr.start()
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
@@ -735,6 +818,8 @@ async def main() -> None:
         await close_shared_compucalitv_sessions()
         await close_shared_megamkv_sessions()
         await close_shared_uploader_sessions()
+        if webapp_tls is not None:
+            await webapp_tls.stop()
         if webapp_tunnel is not None:
             await webapp_tunnel.stop()
         if webapp_api is not None:

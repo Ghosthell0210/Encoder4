@@ -89,10 +89,18 @@ def _ensure_aiohttp_stub_if_missing() -> bool:
             return None
 
     class _TCPSite:
-        def __init__(self, runner: _AppRunner, host: str = "0.0.0.0", port: int = 8080) -> None:
+        def __init__(
+            self,
+            runner: _AppRunner,
+            host: str = "0.0.0.0",
+            port: int = 8080,
+            *,
+            ssl_context: object = None,
+        ) -> None:
             self.runner = runner
             self.host = host
             self.port = port
+            self.ssl_context = ssl_context
 
         async def start(self) -> None:
             return None

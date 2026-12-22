@@ -8,6 +8,7 @@ Calibrado por defecto para panel.plugged.host (Egg Python Generic Pelican/Pterod
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -95,6 +96,38 @@ def normalize_webapp_url(raw: str) -> str:
         netloc = f"{netloc}:{parsed.port}"
     path = (parsed.path or "").rstrip("/")
     return f"https://{netloc}{path}"
+
+
+_DUCKDNS_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.duckdns\.org$")
+
+
+def normalize_duckdns_domain(raw: str) -> str:
+    """Valida y normaliza un subdominio DuckDNS (<subdominio>.duckdns.org)."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("WEBAPP_DUCKDNS_DOMAIN no debe contener espacios ni saltos de línea.")
+    if "://" in cleaned:
+        parsed = urlparse(cleaned)
+        if parsed.username or parsed.password:
+            raise ValueError("WEBAPP_DUCKDNS_DOMAIN no debe contener credenciales.")
+        cleaned = (parsed.hostname or "").strip().lower()
+    else:
+        cleaned = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if ":" in cleaned:
+            cleaned = cleaned.split(":", 1)[0]
+    cleaned = cleaned.rstrip(".")
+    if not cleaned:
+        return ""
+    if "." not in cleaned:
+        cleaned = f"{cleaned}.duckdns.org"
+    if not _DUCKDNS_DOMAIN_RE.fullmatch(cleaned):
+        raise ValueError(
+            "WEBAPP_DUCKDNS_DOMAIN debe tener el formato <subdominio>.duckdns.org "
+            "(solo letras minúsculas, números y guiones)."
+        )
+    return cleaned
 
 
 def resolve_direct_link_port() -> tuple[int, str]:
@@ -307,6 +340,7 @@ class BotConfig:
 
     large_file_uploader: str = "split"
     gofile_token: str = ""
+    eltoque_api_token: str = ""
     public_download_base_url: str = ""
     direct_link_host: str = "0.0.0.0"
     direct_link_port: int = 8080
@@ -347,6 +381,15 @@ class BotConfig:
     webapp_cloudflared_token: str = ""
     webapp_cloudflared_bin: str = ""
     webapp_cloudflared_protocol: str = "http2"
+    webapp_tls_enabled: bool = False
+    webapp_duckdns_domain: str = ""
+    webapp_duckdns_token: str = ""
+    webapp_acme_email: str = ""
+    webapp_acme_staging: bool = False
+    webapp_lego_bin: str = ""
+    webapp_public_ip: str = ""
+    webapp_cert_path: str = ""
+    webapp_key_path: str = ""
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -464,6 +507,18 @@ class BotConfig:
         webapp_cloudflared_bin = _env_str("WEBAPP_CLOUDFLARED_BIN")
         raw_cf_proto = _env_str("WEBAPP_CLOUDFLARED_PROTOCOL", "http2").lower()
         webapp_cloudflared_protocol = raw_cf_proto if raw_cf_proto in {"http2", "quic", "auto"} else "http2"
+        webapp_tls_enabled = _env_bool("WEBAPP_TLS_ENABLED", False)
+        try:
+            webapp_duckdns_domain = normalize_duckdns_domain(_env_str("WEBAPP_DUCKDNS_DOMAIN"))
+        except ValueError:
+            webapp_duckdns_domain = ""
+        webapp_duckdns_token = _env_str("WEBAPP_DUCKDNS_TOKEN")
+        webapp_acme_email = _env_str("WEBAPP_ACME_EMAIL")
+        webapp_acme_staging = _env_bool("WEBAPP_ACME_STAGING", False)
+        webapp_lego_bin = _env_str("WEBAPP_LEGO_BIN")
+        webapp_public_ip = _env_str("WEBAPP_PUBLIC_IP")
+        webapp_cert_path = _env_str("WEBAPP_CERT_PATH")
+        webapp_key_path = _env_str("WEBAPP_KEY_PATH")
 
         return cls(
             api_id=api_id,
@@ -494,6 +549,7 @@ class BotConfig:
             default_access_mode=access_mode,
             large_file_uploader=uploader,
             gofile_token=_env_str("GOFILE_TOKEN"),
+            eltoque_api_token=_env_str("ELTOQUE_API_TOKEN"),
             public_download_base_url=public_base_url,
             direct_link_host=_env_str("DIRECT_LINK_HOST", "0.0.0.0"),
             direct_link_port=dl_port,
@@ -530,6 +586,15 @@ class BotConfig:
             webapp_cloudflared_token=webapp_cloudflared_token,
             webapp_cloudflared_bin=webapp_cloudflared_bin,
             webapp_cloudflared_protocol=webapp_cloudflared_protocol,
+            webapp_tls_enabled=webapp_tls_enabled,
+            webapp_duckdns_domain=webapp_duckdns_domain,
+            webapp_duckdns_token=webapp_duckdns_token,
+            webapp_acme_email=webapp_acme_email,
+            webapp_acme_staging=webapp_acme_staging,
+            webapp_lego_bin=webapp_lego_bin,
+            webapp_public_ip=webapp_public_ip,
+            webapp_cert_path=webapp_cert_path,
+            webapp_key_path=webapp_key_path,
         )
 
 
@@ -616,3 +681,7 @@ def apply_runtime_settings_to_config(config: BotConfig, settings: dict[str, str]
             config.dump_chat_id = int(raw_dump)
         except ValueError:
             pass
+
+    raw_eltoque = str(settings.get("eltoque_api_token", "") or "").strip()
+    if raw_eltoque:
+        config.eltoque_api_token = raw_eltoque

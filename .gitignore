@@ -12,4 +12,15 @@ __pycache__/
 bot_source/**/.local/
 bot_source/**/tmp/
 bot_source/**/.cache/
-
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak
+*.bak
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+settings_mirror.json
+.hydrocompress_settings_backup.json

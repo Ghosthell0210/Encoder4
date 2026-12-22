@@ -303,13 +303,6 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     ],
   },
   {
-    id: 'core-torrent-downloader',
-    path: 'telegram-bot/core/torrent_downloader.py',
-    category: 'Core',
-    description: 'Descargador BitTorrent rootless (libtorrent) para magnet:? y archivos .torrent.',
-    fixesApplied: [],
-  },
-  {
     id: 'core-ui-helpers',
     path: 'telegram-bot/core/ui_helpers.py',
     category: 'Core',
@@ -479,9 +472,11 @@ export function getBotFileSummaries(): { files: BotFileSummary[]; audit: AuditOv
 
 export function buildArgonBundleText(): string {
   const entries = getAllBotFiles();
+  const botPackageFiles = entries.filter((e) => e.path.startsWith('telegram-bot/')).length;
+  const rootLaunchers = entries.length - botPackageFiles;
   const header = [
-    '# HydroCompress Bot — Código Fuente Completo Verificado (40/40 archivos)',
-    '# Incluye 37 archivos de telegram-bot/ + 3 lanzadores raíz Pelican/Pterodactyl.',
+    `# HydroCompress Bot — Código Fuente Completo Verificado (${entries.length}/${entries.length} archivos)`,
+    `# Incluye ${botPackageFiles} archivos de telegram-bot/ + ${rootLaunchers} lanzadores raíz Pelican/Pterodactyl.`,
     '# Incluye corrección anti-/tmp para Playwright + Chromium y extractor de series/donghuas (Serie - T02E14.mp4).',
     '',
   ].join('\n');

@@ -36,6 +36,7 @@ def _make_stub_filters() -> types.SimpleNamespace:
         regex=lambda pat: _StubFilter("regex"),
         private=_StubFilter("private"),
         text=_StubFilter("text"),
+        document=_StubFilter("document"),
     )
 
 

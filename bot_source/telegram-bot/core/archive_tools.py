@@ -347,6 +347,12 @@ def rename_workspace_entry(
     new_rel = new_target.relative_to(root).as_posix()
     if new_target == old_target:
         return new_rel, new_target
+    if new_target.exists():
+        raise FileExistsError(f"Ya existe un elemento llamado '{clean_new}' en esa carpeta.")
+
+    old_target.replace(new_target)
+    _migrate_workspace_meta_prefix(data_dir, old_rel, new_rel)
+    return new_rel, new_target
 
 
 def _migrate_workspace_meta_prefix(data_dir: Path, old_rel: str, new_rel: str) -> None:
@@ -508,41 +514,6 @@ def delete_workspace_entries(
             logger.warning("No se pudo borrar elemento de /ls (%s): %s", rel, exc)
             failed.append(Path(rel).name or rel)
     return deleted, freed_bytes, failed
-    if new_target.exists():
-        raise FileExistsError(f"Ya existe un elemento llamado '{clean_new}' en esa carpeta.")
-
-    old_target.replace(new_target)
-
-    # Migrar TTL
-    ttl_map = load_workspace_ttl(data_dir)
-    ttl_changed = False
-    old_prefix = f"{old_rel}/"
-    for k in list(ttl_map.keys()):
-        if k == old_rel:
-            ttl_map[new_rel] = ttl_map.pop(k)
-            ttl_changed = True
-        elif k.startswith(old_prefix):
-            ttl_map[f"{new_rel}/{k[len(old_prefix):]}"] = ttl_map.pop(k)
-            ttl_changed = True
-    if ttl_changed:
-        _save_workspace_ttl(data_dir, ttl_map)
-
-    # Migrar Fijos
-    pins = load_workspace_pins(data_dir)
-    pins_changed = False
-    for p in list(pins):
-        if p == old_rel:
-            pins.discard(p)
-            pins.add(new_rel)
-            pins_changed = True
-        elif p.startswith(old_prefix):
-            pins.discard(p)
-            pins.add(f"{new_rel}/{p[len(old_prefix):]}")
-            pins_changed = True
-    if pins_changed:
-        _save_workspace_pins(data_dir, pins)
-
-    return new_rel, new_target
 
 
 def cleanup_expired_workspace_files(workspace_root: Path, data_dir: Path) -> int:

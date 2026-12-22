@@ -57,11 +57,29 @@ def _ensure_hydrogram_types_stub() -> None:
     types_mod.InlineKeyboardMarkup = _Markup  # type: ignore[attr-defined]
     types_mod.Message = _Placeholder  # type: ignore[attr-defined]
     types_mod.CallbackQuery = _Placeholder  # type: ignore[attr-defined]
+
+    errors_mod = types.ModuleType("hydrogram.errors")
+
+    class _BadRequest(Exception):
+        pass
+
+    class _FloodWait(Exception):
+        pass
+
+    class _MessageNotModified(Exception):
+        pass
+
+    errors_mod.BadRequest = _BadRequest  # type: ignore[attr-defined]
+    errors_mod.FloodWait = _FloodWait  # type: ignore[attr-defined]
+    errors_mod.MessageNotModified = _MessageNotModified  # type: ignore[attr-defined]
+
     hydro_mod.types = types_mod  # type: ignore[attr-defined]
     hydro_mod.enums = enums_mod  # type: ignore[attr-defined]
+    hydro_mod.errors = errors_mod  # type: ignore[attr-defined]
     sys.modules["hydrogram"] = hydro_mod
     sys.modules["hydrogram.types"] = types_mod
     sys.modules["hydrogram.enums"] = enums_mod
+    sys.modules["hydrogram.errors"] = errors_mod
 
 
 def _ensure_aiosqlite_stub_if_missing() -> bool:
@@ -148,6 +166,7 @@ from core.archive_tools import (  # noqa: E402
     move_workspace_entry,
     pin_workspace_path,
     register_workspace_ttl,
+    rename_workspace_entry,
 )
 from core.database import (  # noqa: E402
     Database,
@@ -184,7 +203,13 @@ class TestPersistenceAndMirror(unittest.TestCase):
                 owner_id = 999001
 
                 db1 = Database(db_path)
-                await db1.init(owner_id=owner_id)
+                await db1.init(
+                    owner_id=owner_id,
+                    default_access_mode="public",
+                    default_concurrent_jobs=2,
+                    default_max_threads=4,
+                    default_uploader="bot",
+                )
                 await db1.set_setting("ls_capture_mode:999001", "1")
                 await db1.set_setting("user_session_string", "SECRET_SESSION_DO_NOT_MIRROR")
                 await db1.set_setting("web_proxy_pool", "http://user:pass@proxy.local:8080")
@@ -224,7 +249,13 @@ class TestPersistenceAndMirror(unittest.TestCase):
                         p.unlink()
 
                 db2 = Database(db_path)
-                await db2.init(owner_id=owner_id)
+                await db2.init(
+                    owner_id=owner_id,
+                    default_access_mode="public",
+                    default_concurrent_jobs=2,
+                    default_max_threads=4,
+                    default_uploader="bot",
+                )
                 self.assertEqual(await db2.get_setting("ls_capture_mode:999001", "0"), "1")
                 u2 = await db2.get_user(owner_id)
                 self.assertIsNotNone(u2)
@@ -252,7 +283,13 @@ class TestPersistenceAndMirror(unittest.TestCase):
                 await db2.close()
 
                 db3 = Database(db_path)
-                await db3.init(owner_id=owner_id)
+                await db3.init(
+                    owner_id=owner_id,
+                    default_access_mode="public",
+                    default_concurrent_jobs=2,
+                    default_max_threads=4,
+                    default_uploader="bot",
+                )
                 self.assertEqual(await db3.get_setting("ls_capture_mode:999001", "0"), "1")
                 self.assertEqual((await db3.get_default_options(owner_id) or {}).get("preset"), "balanced")
                 self.assertEqual(await db3.get_custom_thumb(owner_id), "THUMB_FILE_ID_123")
@@ -312,6 +349,7 @@ class TestLsExplorerUpgrades(unittest.TestCase):
             doc.write_bytes(b"t" * 50)
 
             now = time.time()
+            os.utime(ws / "CarpetaA", (now - 1000, now - 1000))
             os.utime(vid_small, (now - 10, now - 10))
             os.utime(vid_big, (now - 300, now - 300))
             os.utime(arc, (now - 100, now - 100))
@@ -360,14 +398,20 @@ class TestLsExplorerUpgrades(unittest.TestCase):
             self.assertTrue(is_workspace_pinned(data, new_rel))
             self.assertIn(new_rel, load_workspace_ttl(data))
 
+            ren_rel, ren_p = rename_workspace_entry(ws, data, new_rel, "video_renombrado")
+            self.assertTrue(ren_p.is_file())
+            self.assertEqual(ren_p.name, "video_renombrado.mp4")
+            self.assertTrue(is_workspace_pinned(data, ren_rel))
+            self.assertIn(ren_rel, load_workspace_ttl(data))
+
             with self.assertRaises(ValueError):
                 move_workspace_entry(ws, data, sub_rel, sub_rel)
 
-            deleted, freed, failed = delete_workspace_entries(ws, data, [new_rel, "doc1.txt"])
+            deleted, freed, failed = delete_workspace_entries(ws, data, [ren_rel, "doc1.txt"])
             self.assertEqual(deleted, 2)
             self.assertEqual(freed, 1536)
             self.assertEqual(failed, [])
-            self.assertFalse(new_p.exists())
+            self.assertFalse(ren_p.exists())
             self.assertFalse(f2.exists())
 
     def test_ls_keyboards_and_disk_bar(self) -> None:
@@ -380,7 +424,8 @@ class TestLsExplorerUpgrades(unittest.TestCase):
             (ws / "demo.mkv").write_bytes(b"x" * 10)
             (ws / "arc.zip").write_bytes(b"z" * 10)
             entries = list_workspace_dir(ws, "")
-            vid = next(e for e in entries if e.is_video)
+            vid_idx = next(i for i, e in enumerate(entries) if e.is_video)
+            vid = entries[vid_idx]
             kb = build_ls_keyboard(
                 entries,
                 "",
@@ -394,7 +439,7 @@ class TestLsExplorerUpgrades(unittest.TestCase):
             self.assertIn("ls:flt:video", flat_cbs)
             self.assertIn("ls:sort", flat_cbs)
             self.assertIn("ls:mkdir", flat_cbs)
-            self.assertIn("ls:remux:0", flat_cbs)
+            self.assertIn(f"ls:remux:{vid_idx}", flat_cbs)
 
             kb_sel = build_ls_keyboard(entries, "", select_mode=True, selected_rels={"demo.mkv"})
             flat_sel = [b.callback_data for r in kb_sel.inline_keyboard for b in r]
@@ -433,7 +478,7 @@ class TestPersistentSearchAndEstrenosWindows(unittest.TestCase):
             "cb_compucali_search",
             "cb_unified_search",
             "cb_animeyt_search",
-            "cb_apk_search",
+            "cb_apk_actions",
             "_handle_catalog_callback",
             "cb_youtube_search",
         ]
@@ -464,9 +509,9 @@ class TestPersistentSearchAndEstrenosWindows(unittest.TestCase):
 
     def test_manga_books_pcgames_picks_stay_open(self) -> None:
         for rel, fn_name, bad_expr in [
-            ("handlers/manga_handlers.py", "cb_manga", "wait_msg=query.message"),
-            ("handlers/books_handlers.py", "cb_books", "edit_msg=query.message"),
-            ("handlers/pcgames_handlers.py", "cb_pcgames", "edit_msg=query.message"),
+            ("handlers/manga_handlers.py", "cb_manga_actions", "wait_msg=query.message"),
+            ("handlers/books_handlers.py", "cb_books_actions", "edit_msg=query.message"),
+            ("handlers/pcgames_handlers.py", "cb_pcgames_actions", "edit_msg=query.message"),
         ]:
             fp = BOT_ROOT / rel
             src_lines = fp.read_text(encoding="utf-8").splitlines()

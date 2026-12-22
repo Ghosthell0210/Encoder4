@@ -1,0 +1,257 @@
+INFORME FASE 1 - AUDITORIA Y PREPARACION DE LA TELEGRAM MINI APP (HYDROCOMPRESS)
+================================================================================
+(Sin modificaciones de codigo en esta fase: solo diagnostico y plan.)
+
+1. ESTADO ACTUAL DEL PROYECTO
+-----------------------------
+- El repositorio combina dos capas separadas:
+  * Estudio Web (React 19 + Vite + TypeScript + Express): index.html, server.ts,
+    server/botManifest.ts, src/App.tsx, src/types/bot.ts, vite.config.ts.
+    Funciona como visor/auditor del codigo fuente, generador de .env, simulador
+    FFmpeg y exportador ZIP/Markdown (sin errores en tsc --noEmit ni vite build).
+  * Bot real (Python 3.11+): ubicado en bot_source/ (2 lanzadores raiz +
+    bot_source/telegram-bot/ con 134 archivos .py, incluidos 45 archivos de
+    pruebas). Compila limpio y tiene 0 imports internos faltantes y 0 nombres no
+    definidos en sus 91 modulos de produccion.
+- No existe todavia carpeta .git en este entorno.
+
+2. ARQUITECTURA EXISTENTE
+-------------------------
+- Frontend actual (src/App.tsx:18,429-435): SPA de 5 pestanas (explorer, audit,
+  config, simulator, assistant) pensada para escritorio con barra lateral fija
+  (lg:w-[272px]). Tema oscuro fijo (index.html:2,19), sin adaptacion a movil ni
+  Telegram (sin viewport-fit, temas Telegram ni BackButton).
+- Backend Express (server.ts:40-196): puerto 3000; en desarrollo monta Vite como
+  middleware (server.ts:175-179) y en produccion sirve dist/. No ejecuta ni
+  consulta el bot Python.
+- Servidor HTTP embebido en el bot (bot_source/telegram-bot/core/direct_link_store.py:242-282):
+  aiohttp.web.Application iniciado desde bot.py:487 en DIRECT_LINK_PORT /
+  SERVER_PORT / PORT (por defecto 8080, resuelto en config.py:77-79).
+
+3. INTEGRACION ACTUAL ENTRE BOT Y BACKEND
+-----------------------------------------
+- Entre Express (server.ts) y el bot Python: ninguna integracion en tiempo real.
+  Express unicamente lee archivos estaticos de bot_source/ y empaqueta ZIP/Markdown.
+- Dentro del propio bot Python ya existe una capa HTTP inicial en DirectLinkStore
+  (direct_link_store.py:247-255):
+  * GET /health -> estado basico ({"status": "ok", "port": ...}).
+  * GET /dl/{token}/{filename} -> descarga directa segura de archivos de /ls
+    (con soporte Range, MIME, bloqueo de traversal y expiracion/pin).
+  * API opcional /agent/* (si AGENT_API_ENABLED=true y AGENT_AUTH_SECRET
+    configurado, config.py:458-462):
+      - GET  /agent/status      (direct_link_store.py:479)
+      - GET  /agent/incidents   (direct_link_store.py:497)
+      - GET  /agent/logs        (direct_link_store.py:557)
+      - POST /agent/diagnostics (direct_link_store.py:579)
+  * Autenticacion de /agent/* mediante secreto compartido con hmac.compare_digest
+    (direct_link_store.py:461-477).
+
+4. ESTADO DE LA INTEGRACION CON TELEGRAM MINI APPS
+--------------------------------------------------
+- Busqueda global en bot_source/, src/, server/, server.ts e index.html:
+  0 coincidencias para WebAppInfo, MenuButtonWebApp, web_app, initData,
+  telegram-web-app, WebSocket, EventSource o text/event-stream.
+- No se carga aun el SDK oficial telegram-web-app.js en index.html.
+- No existe validacion HMAC-SHA256 de initData en ningun servidor.
+- No existe boton de menu (MenuButtonWebApp) ni boton inline WebAppInfo en
+  bot_source/telegram-bot/bot.py ni en handlers/user_handlers.py.
+
+5. COMPONENTES Y FUNCIONES REUTILIZABLES (SIN DUPLICAR MOTORES)
+---------------------------------------------------------------
+- Estado y recursos (core/resource_monitor.py):
+  quick_owner_telemetry() (:62), sample_live_resources() (:219),
+  recommended_panel_specs() (:137), JobResourceMonitor (:235).
+- Cola y operaciones (core/queue_manager.py):
+  CompressionJob (:233), get_queue_snapshot() (:956), active_job_pids() (:942),
+  enqueue() (:1183), cancel_job() (:1202), cancel_all() (:1238),
+  cancel_user_jobs() (:1260).
+- Explorador de archivos /ls (core/archive_tools.py):
+  list_workspace_dir() (:666), filter_workspace_entries() (:602),
+  get_workspace_usage_bytes() (:648), resolve_workspace_path() (:560),
+  create_workspace_folder() (:392), rename_workspace_entry() (:314),
+  move_workspace_entry() (:421), delete_workspace_entries() (:489),
+  pin_workspace_path() / unpin_workspace_path(), extract_archive() (:1276),
+  create_workspace_archive_parts() (:1538).
+- Base de datos y persistencia (core/database.py):
+  get_all_settings / set_setting (:1367-1379),
+  list_users / get_user / add_user / remove_user (:1395-1453),
+  get_stats() (:1680), get_resource_report() (:1749),
+  get_recent_history() (:2129), get_catalog_items() (:2077),
+  list_agent_incidents() (:2357), list_agent_diagnostics() (:2464),
+  list_queued_jobs() (:2289), save_auto_mirror() (:1039).
+- Administracion, logs y seguridad:
+  * core/health_backup.py: build_safe_backup_payload() (:83),
+    validate_and_merge_backup_payload() (:246),
+    sanitize_settings_for_backup() (:66), HealthMonitor (:576).
+  * core/module_auditor.py: ModuleAuditor (:282),
+    collect_dependency_doctor() (:211), collect_antiflood_snapshot() (:178).
+  * core/incident_reporter.py: redact_secrets() (:142),
+    redact_structure() (:175), read_redacted_log_tail() (:374),
+    read_recent_incidents_from_file() (:351).
+  * core/git_updater.py: pull_from_github_detailed() (:876),
+    get_current_git_sha() (:792), load_bundled_release_notes() (:606).
+  * core/direct_link_store.py: generacion/revocacion de enlaces temporales
+    /dl/{token}/{filename} (:608-655).
+- Motores multimedia:
+  core/ffmpeg_engine.py, core/remux_planner.py, core/media_probe.py,
+  core/media_tools.py, core/uploader.py, core/fast_transfer.py
+  (se reutilizan integramente via QueueManager y utilidades existentes).
+
+6. APIS Y ENDPOINTS EXISTENTES
+------------------------------
+- En Express (server.ts, puerto 3000 - Studio):
+  * GET  /api/bot-files (:44)
+  * GET  /api/bot-files/:id (:52)
+  * GET  /api/export/bundle (:65)
+  * GET  /api/export/zip y POST /api/export/zip (:117, 128)
+  * POST /api/gemini/chat (:140)
+- En el Bot Python (direct_link_store.py, puerto 8080 / SERVER_PORT):
+  * GET  /health (:247)
+  * GET  /dl/{token}/{filename} (:248)
+  * GET  /agent/status (:252)
+  * GET  /agent/incidents (:253)
+  * GET  /agent/logs (:254)
+  * POST /agent/diagnostics (:255)
+    (desactivados por defecto salvo AGENT_API_ENABLED=true).
+
+7. FUNCIONES QUE NECESITAN ADAPTACION (NO REESCRITURA)
+------------------------------------------------------
+1) Validacion de identidad Telegram:
+   Crear verificador oficial HMAC-SHA256 de initData (WebAppData + BOT_TOKEN,
+   comprobando auth_date para evitar replay) y resolucion de rol
+   (owner / authorized / denied) usando config.owner_id y db.get_user(user_id).
+2) Progreso en vivo de trabajos (QueueManager):
+   CompressionJob guarda stage (:257) y ffmpeg_pid (:258), pero no expone aun
+   un snapshot JSON serializable con porcentaje/velocidad/ETA en memoria (ni un
+   evento ligero para emitir actualizaciones al frontend sin depender del texto
+   editado en Telegram).
+3) API de la Mini App (/webapp/api/*) en el propio servidor aiohttp del bot:
+   * Lectura: resumen/panel, cola e historial, explorador /ls, ajustes seguros
+     (excluyendo secretos), usuarios, logs/incidentes/diagnosticos, auditoria de
+     modulos y estado de actualizaciones.
+   * Escritura (validada por rol): cancelar trabajo/cola, crear carpeta,
+     renombrar, mover, fijar/desfijar y borrar en /ls, generar enlace /dl/,
+     ejecutar remux/capturas/mediainfo reutilizando QueueManager/utilidades,
+     cambiar ajustes permitidos, disparar backup seguro o /update / /restart
+     (solo owner).
+4) Servir el build estatico de la Mini App (dist/):
+   Habilitar opcionalmente que aiohttp sirva los estaticos compilados bajo
+   /webapp/ (o via proxy HTTPS/reverse-proxy), de modo que el bot sea el unico
+   proceso en Pelican/VPS sin levantar un servidor Node adicional en produccion.
+5) Boton de apertura en Telegram:
+   Anadir MenuButtonWebApp (si hay URL HTTPS publica configurada) y boton inline
+   WebAppInfo en /start (manteniendo intactos todos los comandos existentes).
+6) Frontend React:
+   Convertir la UI de la Mini App en diseno mobile-first (Android Telegram), con
+   barra de navegacion inferior (4 secciones: Panel, Operaciones, Archivos,
+   Admin), variables CSS vinculadas a Telegram.WebApp.themeParams, ready(),
+   expand(), BackButton y HapticFeedback.
+
+8. PROBLEMAS Y RIESGOS DETECTADOS
+---------------------------------
+- Sin HTTPS no funciona la Mini App en Telegram: Telegram exige URL https://
+  valida para WebAppInfo / MenuButtonWebApp. En Pelican/VPS debe usarse
+  PUBLIC_DOWNLOAD_BASE_URL con TLS (ej. Cloudflare Tunnel / Caddy / Nginx).
+- Desincronizacion de contadores en Studio:
+  * server.ts:26 dice "39 archivos: 36 + 3".
+  * src/App.tsx:128,670,732 aun tiene textos fijos con "40".
+- Riesgo en buildZipBuffer() (server.ts:78-114): solo ignora __pycache__, .git
+  y .pyc; si algun dia existe un .env, .db*, .bak, .session* o
+  settings_mirror.json dentro de bot_source/, lo incluiria en el ZIP exportado.
+- Endpoints sin autenticacion en Express (server.ts): /api/bot-files,
+  /api/export/* y /api/gemini/chat no tienen auth; no deben reutilizarse como
+  API de control del bot en produccion.
+- Cuentas/secretos e initData: nunca aceptar user_id enviado suelto en
+  query/body ni exponer BOT_TOKEN, USER_SESSION_STRING, cookies, proxies o
+  claves RTMP al cliente (reutilizar siempre is_safe_backup_setting_key() y
+  redact_secrets()).
+- Control de acceso y filesystem: toda ruta de /ls recibida por la Mini App debe
+  pasar obligatoriamente por resolve_workspace_path() y los endpoints
+  administrativos deben exigir user_id == config.owner_id.
+- Rendimiento en Android modesto y contenedor: evitar polling agresivo; un SSE
+  (/webapp/api/events) o polling adaptativo cada 2-3 s cuando la pestana esta
+  visible (pausado en segundo plano) con aiohttp consume muy poca RAM/CPU.
+- Dependencias en este entorno: aqui no estan instalados aiohttp, aiosqlite,
+  hydrogram ni python-dotenv, por lo que las pruebas integradas con aiohttp real
+  deberan verificarse tambien en el servidor destino.
+
+9. ARQUITECTURA RECOMENDADA
+---------------------------
+Un solo proceso backend en produccion (el propio bot Python):
+
+  Telegram (Android / Desktop)
+     |-- Chat del bot (comandos y botones tradicionales)
+     +-- Mini App (React + TS + Vite compilado -> dist/)
+             |  HTTPS + Header: X-Telegram-Init-Data
+             v
+     Servidor aiohttp existente en DirectLinkStore (bot.py)
+     |-- /health, /dl/{token}/{filename}   (ya existen)
+     |-- /agent/*                          (ya existen, secreto interno)
+     |-- /webapp/*                         (estaticos dist/ compilados)
+     +-- /webapp/api/*                     (nuevo router, auth initData HMAC)
+             |  mismo event loop, cero procesos paralelos
+             v
+     Modulos reales ya existentes:
+     Database, QueueManager, archive_tools, resource_monitor,
+     health_backup, module_auditor, incident_reporter, git_updater
+
+- Por que no Express en produccion: evita duplicar logica, evita abrir un segundo
+  puerto en Pelican, evita problemas de sincronizacion entre dos procesos y no
+  requiere Node.js en el servidor del bot (solo para compilar dist/).
+- Por que SSE (o polling ligero de respaldo): aiohttp soporta StreamResponse
+  (text/event-stream) de forma nativa y unidireccional, ideal para progreso de
+  cola y estado CPU/RAM con reconexion automatica; si un proxy corta SSE, el
+  cliente cae suavemente a polling cada 3 s.
+- Que pasa con HydroCompress Studio (src/App.tsx): se conserva sin borrar nada;
+  se construye la Mini App como aplicacion/ruta dedicada (o modo dual) para no
+  perder el explorador de codigo ni el simulador existentes.
+
+10. PLAN DE IMPLEMENTACION POR FASES
+------------------------------------
+- Fase 2 - Base de seguridad y router Mini App en el bot Python
+  (core/webapp_auth.py + core/webapp_api.py + enganche minimo en
+  direct_link_store.py y bot.py):
+  * Validador oficial HMAC-SHA256 de initData con expiracion auth_date y control
+    de roles (owner / authorized).
+  * Registro condicional en DirectLinkStore (solo si WEBAPP_ENABLED=true o URL
+    HTTPS configurada).
+  * Endpoints de solo lectura: /me, /overview, /operations, /history, /fs/list,
+    /admin/logs, /admin/incidents, /admin/audit, /admin/settings (filtrando
+    secretos), /admin/users.
+  * Canal de sincronizacion en vivo (/webapp/api/events SSE con fallback polling).
+  * Pruebas Python 3.11 reales de validacion initData, rechazo de firmas
+    invalidas/caducadas, permisos por rol y bloqueo de path traversal.
+
+- Fase 3 - Frontend Telegram Mini App (mobile-first Android):
+  * Integracion del SDK oficial telegram-web-app.js en index.html y helper
+    tipado (ready(), expand(), themeParams, BackButton, MainButton,
+    HapticFeedback, initData).
+  * Navegacion inferior limpia con las 4 secciones previstas: Panel,
+    Operaciones, Archivos (/ls) y Admin (visible solo para owner).
+  * Conexion real a /webapp/api/* (sin datos simulados) + estado vacio/error
+    claro si se abre fuera de Telegram.
+
+- Fase 4 - Acciones operativas seguras (escritura):
+  * Operaciones: cancelar trabajo / cancelar propios / (owner) cancelar todo.
+  * Archivos /ls: crear carpeta, renombrar, mover, fijar/desfijar, borrar (con
+    confirmacion), generar enlace directo /dl/, lanzar remux/capturas/mediainfo
+    usando los mismos motores.
+  * Admin (owner): editar ajustes permitidos (sync con espejo automatico),
+    gestionar lista blanca de usuarios, generar backup JSON seguro, consultar
+    estado de actualizacion (/update) y reinicio controlado.
+
+- Fase 5 - Integracion en el chat y endurecimiento final:
+  * Configurar MenuButtonWebApp y boton inline WebAppInfo en /start (solo si
+    WEBAPP_URL es https://).
+  * Cerrar flecos previos detectados (buildZipBuffer excluyendo archivos
+    sensibles y contadores obsoletos 39/40 en Studio).
+  * Compilacion vite build, tsc --noEmit, compileall y suite completa de pruebas
+    en Python 3.11 (indicando claramente cualquier dependencia ausente en este
+    entorno antes de desplegar en el servidor real).
+
+================================================================================
+PREGUNTAS PENDIENTES ANTES DE INICIAR FASE 2:
+1) Confirmas esta arquitectura y empezar con la Fase 2 (autenticacion initData,
+   endpoints de lectura y sincronizacion SSE en el bot Python)?
+2) Prefieres que la Mini App conviva como ruta/modo separado junto al Studio
+   actual o que src/ se dedique principalmente a la Mini App en produccion?

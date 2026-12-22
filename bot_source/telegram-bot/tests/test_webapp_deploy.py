@@ -1,0 +1,470 @@
+"""Pruebas de integración de despliegue (Fase 5): dist/ en aiohttp, rutas protegidas, MenuButtonWebApp y aislamiento."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+BOT_ROOT = Path(__file__).resolve().parents[1]
+if str(BOT_ROOT) not in sys.path:
+    sys.path.insert(0, str(BOT_ROOT))
+
+
+def _ensure_aiohttp_stub_if_missing() -> bool:
+    try:
+        importlib.import_module("aiohttp.web")
+        return True
+    except ImportError:
+        pass
+
+    aio = types.ModuleType("aiohttp")
+    web = types.ModuleType("aiohttp.web")
+
+    class _Router:
+        def __init__(self) -> None:
+            self.routes: list[tuple[str, str, object]] = []
+
+        def add_get(self, path: str, handler: object) -> None:
+            self.routes.append(("GET", path, handler))
+
+        def add_post(self, path: str, handler: object) -> None:
+            self.routes.append(("POST", path, handler))
+
+        def add_route(self, method: str, path: str, handler: object) -> None:
+            self.routes.append((method.upper(), path, handler))
+
+    class _Application:
+        def __init__(self) -> None:
+            self.router = _Router()
+
+    class _Response:
+        def __init__(
+            self,
+            *,
+            text: str = "",
+            status: int = 200,
+            headers: dict[str, str] | None = None,
+            content_type: str = "text/plain",
+        ) -> None:
+            self.text = text
+            self.status = status
+            self.headers = dict(headers or {})
+            self.content_type = content_type
+
+    class _StreamResponse:
+        def __init__(self, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
+            self.status = status
+            self.headers = dict(headers or {})
+
+    class _FileResponse(_Response):
+        def __init__(self, path: Path, headers: dict[str, str] | None = None) -> None:
+            self.path = Path(path)
+            super().__init__(text=str(path), status=200, headers=headers)
+
+    def _json_response(payload: object, *, status: int = 200, headers: dict[str, str] | None = None) -> _Response:
+        return _Response(
+            text=json.dumps(payload, ensure_ascii=False),
+            status=status,
+            headers=headers,
+            content_type="application/json",
+        )
+
+    class _AppRunner:
+        def __init__(self, app: _Application) -> None:
+            self.app = app
+
+        async def setup(self) -> None:
+            return None
+
+        async def cleanup(self) -> None:
+            return None
+
+    class _TCPSite:
+        def __init__(self, runner: _AppRunner, host: str = "0.0.0.0", port: int = 8080) -> None:
+            self.runner = runner
+            self.host = host
+            self.port = port
+
+        async def start(self) -> None:
+            return None
+
+    web.Application = _Application  # type: ignore[attr-defined]
+    web.Request = object  # type: ignore[attr-defined]
+    web.Response = _Response  # type: ignore[attr-defined]
+    web.StreamResponse = _StreamResponse  # type: ignore[attr-defined]
+    web.FileResponse = _FileResponse  # type: ignore[attr-defined]
+    web.AppRunner = _AppRunner  # type: ignore[attr-defined]
+    web.TCPSite = _TCPSite  # type: ignore[attr-defined]
+    web.json_response = _json_response  # type: ignore[attr-defined]
+    aio.web = web  # type: ignore[attr-defined]
+    aio.ClientTimeout = lambda **kw: types.SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    sys.modules["aiohttp"] = aio
+    sys.modules["aiohttp.web"] = web
+    return False
+
+
+def _ensure_aiosqlite_stub_if_missing() -> bool:
+    try:
+        importlib.import_module("aiosqlite")
+        return True
+    except ImportError:
+        pass
+    mod = types.ModuleType("aiosqlite")
+    mod.Row = sqlite3.Row  # type: ignore[attr-defined]
+    mod.Connection = sqlite3.Connection  # type: ignore[attr-defined]
+    sys.modules["aiosqlite"] = mod
+    return False
+
+
+def _ensure_dotenv_stub_if_missing() -> bool:
+    try:
+        importlib.import_module("dotenv")
+        return True
+    except ImportError:
+        pass
+    mod = types.ModuleType("dotenv")
+    mod.load_dotenv = lambda *a, **kw: None  # type: ignore[attr-defined]
+    sys.modules["dotenv"] = mod
+    return False
+
+
+def _ensure_psutil_stub_if_missing() -> bool:
+    try:
+        importlib.import_module("psutil")
+        return True
+    except ImportError:
+        pass
+    mod = types.ModuleType("psutil")
+    mod.Error = Exception  # type: ignore[attr-defined]
+    mod.cpu_percent = lambda interval=None: 12.5  # type: ignore[attr-defined]
+    mod.virtual_memory = lambda: types.SimpleNamespace(used=1024**3, total=4 * 1024**3)  # type: ignore[attr-defined]
+    mod.Process = lambda pid=None: types.SimpleNamespace(  # type: ignore[attr-defined]
+        memory_info=lambda: types.SimpleNamespace(rss=128 * 1024**2),
+        num_threads=lambda: 2,
+        children=lambda recursive=True: [],
+    )
+    sys.modules["psutil"] = mod
+    return False
+
+
+def _ensure_hydrogram_stub_if_missing() -> bool:
+    try:
+        importlib.import_module("hydrogram.types")
+        return True
+    except ImportError:
+        pass
+    hydro = types.ModuleType("hydrogram")
+    hydro.__path__ = []  # type: ignore[attr-defined]
+    enums = types.ModuleType("hydrogram.enums")
+    errors = types.ModuleType("hydrogram.errors")
+    htypes = types.ModuleType("hydrogram.types")
+
+    class _ParseMode:
+        MARKDOWN = "markdown"
+        HTML = "html"
+        DISABLED = "disabled"
+
+    class _Placeholder:
+        def __init__(self, *a: object, **kw: object) -> None:
+            pass
+
+    enums.ParseMode = _ParseMode  # type: ignore[attr-defined]
+    errors.BadRequest = type("BadRequest", (Exception,), {})  # type: ignore[attr-defined]
+    errors.FloodWait = type("FloodWait", (Exception,), {})  # type: ignore[attr-defined]
+    errors.MessageNotModified = type("MessageNotModified", (Exception,), {})  # type: ignore[attr-defined]
+    htypes.InlineKeyboardButton = _Placeholder  # type: ignore[attr-defined]
+    htypes.InlineKeyboardMarkup = _Placeholder  # type: ignore[attr-defined]
+    htypes.Message = _Placeholder  # type: ignore[attr-defined]
+    htypes.CallbackQuery = _Placeholder  # type: ignore[attr-defined]
+    hydro.Client = _Placeholder  # type: ignore[attr-defined]
+    hydro.enums = enums  # type: ignore[attr-defined]
+    hydro.errors = errors  # type: ignore[attr-defined]
+    hydro.types = htypes  # type: ignore[attr-defined]
+    sys.modules["hydrogram"] = hydro
+    sys.modules["hydrogram.enums"] = enums
+    sys.modules["hydrogram.errors"] = errors
+    sys.modules["hydrogram.types"] = htypes
+    return False
+
+
+HAS_REAL_AIOHTTP = _ensure_aiohttp_stub_if_missing()
+_ensure_aiosqlite_stub_if_missing()
+_ensure_dotenv_stub_if_missing()
+_ensure_psutil_stub_if_missing()
+_ensure_hydrogram_stub_if_missing()
+
+from aiohttp import web  # noqa: E402
+from config import BotConfig, normalize_webapp_url  # noqa: E402
+from core.direct_link_store import DirectLinkStore  # noqa: E402
+from core.webapp_api import WebAppAPI  # noqa: E402
+from core.webapp_static import WebAppStaticServer, resolve_webapp_dist_dir  # noqa: E402
+from core.webapp_telegram import sync_telegram_menu_button  # noqa: E402
+
+TEST_TOKEN = "111222333:TEST_PHASE5_SECRET_TOKEN_DO_NOT_LOG"
+
+
+def _req(*, match_info: dict[str, str] | None = None) -> types.SimpleNamespace:
+    return types.SimpleNamespace(headers={}, query={}, match_info=dict(match_info or {}))
+
+
+class TestWebAppDeployPhase5(unittest.TestCase):
+    def test_normalize_webapp_url_rejects_query_and_fragment(self) -> None:
+        self.assertEqual(normalize_webapp_url("https://bot.example.com/webapp/"), "https://bot.example.com/webapp")
+        with self.assertRaises(ValueError):
+            normalize_webapp_url("https://bot.example.com/webapp?token=SECRET")
+        with self.assertRaises(ValueError):
+            normalize_webapp_url("https://bot.example.com/webapp#hash")
+        with self.assertRaises(ValueError):
+            normalize_webapp_url("http://bot.example.com/webapp")
+
+    def test_static_server_spa_fallback_and_private_file_blocking(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data_dir = root / "data"
+                dist_dir = root / "dist"
+                assets_dir = dist_dir / "assets"
+                data_dir.mkdir(parents=True)
+                assets_dir.mkdir(parents=True)
+
+                index_html = dist_dir / "index.html"
+                index_html.write_text("<html><body>MiniApp</body></html>", encoding="utf-8")
+                js_bundle = assets_dir / "index-abc123.js"
+                js_bundle.write_text("console.log('ok');", encoding="utf-8")
+                css_bundle = assets_dir / "index-abc123.css"
+                css_bundle.write_text("body{color:white;}", encoding="utf-8")
+                # Archivo .map y secreto .env dentro de dist no deben servirse
+                (assets_dir / "index-abc123.js.map").write_text("{}", encoding="utf-8")
+                (dist_dir / ".env").write_text("BOT_TOKEN=SECRET", encoding="utf-8")
+                (dist_dir / "bot.db").write_bytes(b"sqlite")
+                secret_out = root / "secret.js"
+                secret_out.write_text("alert(1)", encoding="utf-8")
+                sym_js = assets_dir / "evil.js"
+                os.symlink(secret_out, sym_js)
+
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    base_dir=root / "bot",
+                    data_dir=data_dir,
+                    workspace_dir=data_dir / "workspace",
+                    work_dir=root / "work",
+                    links_dir=root / "links",
+                    db_path=data_dir / "bot.db",
+                    webapp_enabled=True,
+                    webapp_url="https://bot.example.com/webapp",
+                    webapp_dist_dir=str(dist_dir),
+                )
+
+                self.assertEqual(resolve_webapp_dist_dir(cfg), dist_dir.resolve())
+                # Bloquea dist dentro de data_dir
+                cfg_bad_dist = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    base_dir=root / "bot",
+                    data_dir=data_dir,
+                    workspace_dir=data_dir / "workspace",
+                    work_dir=root / "work",
+                    links_dir=root / "links",
+                    db_path=data_dir / "bot.db",
+                    webapp_enabled=True,
+                    webapp_dist_dir=str(data_dir / "dist_inside"),
+                )
+                (data_dir / "dist_inside").mkdir()
+                (data_dir / "dist_inside" / "index.html").write_text("x", encoding="utf-8")
+                self.assertIsNone(resolve_webapp_dist_dir(cfg_bad_dist))
+
+                srv = WebAppStaticServer(cfg)
+                app = web.Application()
+                self.assertTrue(srv.register_routes(app))
+
+                # /webapp y rutas virtuales SPA devuelven index.html con CSP + frame-ancestors Telegram
+                r_idx = await srv.handle_spa_index(_req())
+                self.assertEqual(r_idx.status, 200)
+                self.assertIn("frame-ancestors", r_idx.headers.get("Content-Security-Policy", ""))
+                self.assertIn("telegram.org", r_idx.headers.get("Content-Security-Policy", ""))
+
+                r_spa = await srv.handle_webapp_tail(_req(match_info={"tail": "operations"}))
+                self.assertEqual(r_spa.status, 200)
+                self.assertTrue(str(r_spa.text).endswith("index.html"))
+
+                # Nunca hacer fallback SPA para /webapp/api/*
+                r_api_miss = await srv.handle_webapp_tail(_req(match_info={"tail": "api/unknown"}))
+                self.assertEqual(r_api_miss.status, 404)
+
+                # Assets legítimos servidos con immutable cache
+                r_js = await srv.handle_assets(_req(match_info={"rel": "index-abc123.js"}))
+                self.assertEqual(r_js.status, 200)
+                self.assertIn("immutable", r_js.headers.get("Cache-Control", ""))
+                r_css = await srv.handle_assets(_req(match_info={"rel": "index-abc123.css"}))
+                self.assertEqual(r_css.status, 200)
+
+                # Bloqueo de .map, traversal, symlinks y archivos privados (.env, bot.db)
+                for bad_asset in ("index-abc123.js.map", "../.env", "evil.js", "a\\b.js", ".hidden.js"):
+                    r_bad = await srv.handle_assets(_req(match_info={"rel": bad_asset}))
+                    self.assertEqual(r_bad.status, 404, f"Asset peligroso no bloqueado: {bad_asset}")
+
+                for bad_tail in (".env", "sub/.env", "../bot.db", "a\\b"):
+                    r_bt = await srv.handle_webapp_tail(_req(match_info={"tail": bad_tail}))
+                    self.assertEqual(r_bt.status, 403, f"Tail peligroso no bloqueado: {bad_tail}")
+
+                r_db = await srv.handle_webapp_tail(_req(match_info={"tail": "bot.db"}))
+                self.assertEqual(r_db.status, 404)
+
+                # Sin interceptar /health, /dl/, /agent/ ni / (Studio)
+                ds = DirectLinkStore(cfg)
+                ds.set_webapp_api(WebAppAPI(cfg))
+                await ds.start()
+                routes = {(m, p) for m, p, _ in ds._runner.app.router.routes}
+                self.assertIn(("GET", "/health"), routes)
+                self.assertIn(("GET", "/dl/{token}/{filename}"), routes)
+                self.assertIn(("GET", "/webapp"), routes)
+                self.assertIn(("GET", "/webapp/api/me"), routes)
+                self.assertIn(("GET", "/assets/{rel:.*}"), routes)
+                self.assertNotIn(("GET", "/"), routes)
+                await ds.stop()
+
+                # Cuando dist/ no existe, /webapp responde 503 sin romper arranque
+                cfg_nodist = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    base_dir=root / "empty_bot",
+                    data_dir=data_dir,
+                    workspace_dir=data_dir / "workspace",
+                    work_dir=root / "work",
+                    links_dir=root / "links",
+                    db_path=data_dir / "bot.db",
+                    webapp_enabled=True,
+                    webapp_url="https://bot.example.com/webapp",
+                    webapp_dist_dir=str(root / "missing_dist"),
+                )
+                srv_missing = WebAppStaticServer(cfg_nodist)
+                self.assertFalse(srv_missing.register_routes(web.Application()))
+                r_503 = await srv_missing.handle_spa_index(_req())
+                self.assertEqual(r_503.status, 503)
+
+        asyncio.run(_run())
+
+    def test_telegram_menu_button_native_fallback_disable_and_secret_redaction(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                data_dir.mkdir(parents=True)
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url="https://bot.example.com/webapp",
+                    webapp_menu_button_text="HydroCompress",
+                )
+
+                # Caso 1: disabled sin marcador -> no toca Telegram
+                cfg_off = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=False,
+                )
+                app_noop = types.SimpleNamespace(set_chat_menu_button=AsyncMock())
+                ok, reason = await sync_telegram_menu_button(app_noop, cfg_off)
+                self.assertTrue(ok)
+                self.assertEqual(reason, "disabled_unchanged")
+                app_noop.set_chat_menu_button.assert_not_called()
+
+                # Caso 2: HTTP / query string en WEBAPP_URL rechazado sin llamar API
+                cfg_bad_url = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url="http://bot.example.com/webapp",
+                )
+                ok_bad, _ = await sync_telegram_menu_button(app_noop, cfg_bad_url)
+                self.assertFalse(ok_bad)
+                app_noop.set_chat_menu_button.assert_not_called()
+
+                # Caso 3: Hydrogram nativo cuando existen MenuButtonWebApp y WebAppInfo
+                class _MenuBtn:
+                    def __init__(self, text: str, web_app: object) -> None:
+                        self.text = text
+                        self.web_app = web_app
+
+                class _WebInfo:
+                    def __init__(self, url: str) -> None:
+                        self.url = url
+
+                class _CmdBtn:
+                    pass
+
+                htypes = sys.modules["hydrogram.types"]
+                htypes.MenuButtonWebApp = _MenuBtn  # type: ignore[attr-defined]
+                htypes.WebAppInfo = _WebInfo  # type: ignore[attr-defined]
+                htypes.MenuButtonCommands = _CmdBtn  # type: ignore[attr-defined]
+
+                app_native = types.SimpleNamespace(set_chat_menu_button=AsyncMock())
+                ok_nat, reason_nat = await sync_telegram_menu_button(app_native, cfg)
+                self.assertTrue(ok_nat)
+                self.assertEqual(reason_nat, "enabled_hydrogram")
+                self.assertTrue((data_dir / ".webapp_menu_active").is_file())
+                btn_arg = app_native.set_chat_menu_button.call_args.kwargs["menu_button"]
+                self.assertEqual(btn_arg.web_app.url, "https://bot.example.com/webapp")
+
+                # Caso 4: Al desactivar con marcador activo, restaura commands y borra marcador
+                ok_rst, reason_rst = await sync_telegram_menu_button(app_native, cfg_off)
+                self.assertTrue(ok_rst)
+                self.assertEqual(reason_rst, "reset_hydrogram")
+                self.assertFalse((data_dir / ".webapp_menu_active").is_file())
+
+                # Caso 5: Fallback Bot API si Hydrogram no expone set_chat_menu_button y redacción de token en errores
+                app_no_native = types.SimpleNamespace()
+                with patch(
+                    "core.webapp_telegram._call_bot_api_set_menu_button",
+                    new=AsyncMock(return_value=(True, "ok")),
+                ) as mock_api:
+                    ok_fb, reason_fb = await sync_telegram_menu_button(app_no_native, cfg)
+                    self.assertTrue(ok_fb)
+                    self.assertEqual(reason_fb, "enabled_bot_api")
+                    payload = mock_api.call_args.args[1]
+                    self.assertEqual(payload["menu_button"]["type"], "web_app")
+                    self.assertEqual(payload["menu_button"]["web_app"]["url"], "https://bot.example.com/webapp")
+
+                with patch(
+                    "core.webapp_telegram._call_bot_api_set_menu_button",
+                    new=AsyncMock(side_effect=RuntimeError(f"boom {TEST_TOKEN}")),
+                ):
+                    ok_err, msg_err = await sync_telegram_menu_button(app_no_native, cfg)
+                    self.assertFalse(ok_err)
+                    self.assertNotIn(TEST_TOKEN, msg_err)
+
+                # Limpiar atributos añadidos al stub
+                delattr(htypes, "MenuButtonWebApp")
+                delattr(htypes, "WebAppInfo")
+                delattr(htypes, "MenuButtonCommands")
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

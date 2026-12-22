@@ -415,7 +415,6 @@ async def main() -> None:
         status_provider=_build_agent_status_snapshot,
         diagnostic_handler=self_healer.handle_agent_diagnostic,
     )
-
     restart_state = {"requested": False}
 
     async def _request_clean_restart() -> None:
@@ -424,6 +423,34 @@ async def main() -> None:
             os.kill(os.getpid(), signal.SIGINT)
         else:
             raise SystemExit(RESTART_EXIT_CODE)
+
+    if bool(getattr(config, "webapp_enabled", False)):
+        if not direct_store.enabled:
+            logger.warning(
+                "WEBAPP_ENABLED=1 pero DIRECT_LINK_ENABLED=0; el servidor HTTP no iniciará /webapp ni /webapp/api/*."
+            )
+        else:
+            if not str(getattr(config, "webapp_url", "") or "").strip():
+                logger.warning(
+                    "WEBAPP_ENABLED=1 pero WEBAPP_URL está vacío o es inválido "
+                    "(debe usar https:// sin credenciales, espacios ni query string)."
+                )
+            try:
+                from core.webapp_api import WebAppAPI
+
+                webapp_api = WebAppAPI(
+                    config,
+                    db=db,
+                    queue_mgr=queue_mgr,
+                    direct_store=direct_store,
+                    module_auditor=module_auditor,
+                    self_healer=self_healer,
+                    user_session=user_session,
+                    on_restart_requested=_request_clean_restart,
+                )
+                direct_store.set_webapp_api(webapp_api)
+            except Exception as webapp_exc:
+                logger.warning("No se pudo inicializar la Mini App; el bot tradicional continuará activo: %s", webapp_exc)
 
     health_monitor = HealthMonitor(
         client=app,
@@ -492,6 +519,12 @@ async def main() -> None:
         except Exception as exc:
             logger.debug("No se pudo precargar grupo destino %s: %s", config.default_output_channel_id, exc)
     await _sync_bot_commands(app, config.owner_id)
+    try:
+        from core.webapp_telegram import sync_telegram_menu_button
+
+        await sync_telegram_menu_button(app, config)
+    except Exception as menu_exc:
+        logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", menu_exc)
     await queue_mgr.start()
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()

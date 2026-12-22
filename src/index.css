@@ -5,6 +5,19 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+:root {
+  --tg-bg: #090e1a;
+  --tg-surface: #111827;
+  --tg-surface-2: #172033;
+  --tg-text: #f1f5f9;
+  --tg-hint: #94a3b8;
+  --tg-accent: #38bdf8;
+  --tg-accent-text: #082032;
+  --tg-border: rgba(148, 163, 184, 0.16);
+  --tg-danger: #fb7185;
+  --tg-vp-height: 100dvh;
+}
+
 @layer base {
   html,
   body {

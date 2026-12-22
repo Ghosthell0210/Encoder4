@@ -93,6 +93,7 @@ class DirectLinkStore:
         self._agent_db: Any | None = None
         self._agent_status_provider: Callable[[], dict[str, Any]] | None = None
         self._agent_diagnostic_handler: Callable[[Any], Awaitable[tuple[bool, dict[str, Any], str]]] | None = None
+        self._webapp_api: Any | None = None
         self._load_workspace_tokens()
 
     def set_agent_callbacks(
@@ -105,6 +106,10 @@ class DirectLinkStore:
         self._agent_db = db
         self._agent_status_provider = status_provider
         self._agent_diagnostic_handler = diagnostic_handler
+
+    def set_webapp_api(self, webapp_api: Any | None) -> None:
+        """Registra el router opcional de la Telegram Mini App sobre el mismo servidor aiohttp."""
+        self._webapp_api = webapp_api
 
     def _load_workspace_tokens(self) -> None:
         if not self._ws_links_file.is_file():
@@ -253,6 +258,8 @@ class DirectLinkStore:
             app.router.add_get("/agent/incidents", self._handle_agent_incidents)
             app.router.add_get("/agent/logs", self._handle_agent_logs)
             app.router.add_post("/agent/diagnostics", self._handle_agent_diagnostics)
+        if self._webapp_api is not None and hasattr(self._webapp_api, "register_routes"):
+            self._webapp_api.register_routes(app)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         host = str(getattr(self.config, "direct_link_host", "0.0.0.0") or "0.0.0.0")

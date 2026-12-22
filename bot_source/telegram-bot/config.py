@@ -74,6 +74,29 @@ def normalize_public_base_url(raw: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc}{parsed.path.rstrip('/')}".rstrip("/")
 
 
+def normalize_webapp_url(raw: str) -> str:
+    """Valida y normaliza WEBAPP_URL exigiendo HTTPS estricto y sin credenciales ni espacios."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("WEBAPP_URL no debe contener espacios ni saltos de línea.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("WEBAPP_URL debe usar https:// e incluir un dominio válido.")
+    if parsed.username or parsed.password:
+        raise ValueError("WEBAPP_URL no debe contener credenciales.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("WEBAPP_URL no debe contener query string (?...) ni fragmento (#...).")
+    netloc = parsed.hostname
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    path = (parsed.path or "").rstrip("/")
+    return f"https://{netloc}{path}"
+
+
 def resolve_direct_link_port() -> tuple[int, str]:
     """Resuelve el puerto HTTP del servidor priorizando env explícito y SERVER_PORT de Pelican."""
     for env_key in ("DIRECT_LINK_PORT", "SERVER_PORT", "PORT"):
@@ -313,6 +336,12 @@ class BotConfig:
     agent_log_max_mb: float = 2.0
     agent_api_enabled: bool = False
 
+    webapp_enabled: bool = False
+    webapp_url: str = ""
+    webapp_initdata_max_age: int = 3600
+    webapp_dist_dir: str = ""
+    webapp_menu_button_text: str = "HydroCompress"
+
     @classmethod
     def from_env(cls) -> BotConfig:
         base_dir = Path(__file__).resolve().parent
@@ -405,6 +434,15 @@ class BotConfig:
             public_base_url = ""
         dl_port, dl_port_source = resolve_direct_link_port()
         dl_enabled = _env_bool("DIRECT_LINK_ENABLED", True)
+        webapp_enabled = _env_bool("WEBAPP_ENABLED", False)
+        raw_webapp_url = _env_str("WEBAPP_URL")
+        try:
+            webapp_url = normalize_webapp_url(raw_webapp_url)
+        except ValueError:
+            webapp_url = ""
+        webapp_initdata_max_age = max(60, min(86400, _env_int("WEBAPP_INITDATA_MAX_AGE", 3600)))
+        webapp_dist_dir = _env_str("WEBAPP_DIST_DIR")
+        webapp_menu_button_text = (_env_str("WEBAPP_MENU_BUTTON_TEXT", "HydroCompress") or "HydroCompress")[:32]
 
         return cls(
             api_id=api_id,
@@ -460,6 +498,11 @@ class BotConfig:
             agent_dedup_window_sec=max(10, _env_int("AGENT_DEDUP_WINDOW_SEC", 300)),
             agent_log_max_mb=max(0.25, min(20.0, _env_float("AGENT_LOG_MAX_MB", 2.0))),
             agent_api_enabled=_env_bool("AGENT_API_ENABLED", False),
+            webapp_enabled=webapp_enabled,
+            webapp_url=webapp_url,
+            webapp_initdata_max_age=webapp_initdata_max_age,
+            webapp_dist_dir=webapp_dist_dir,
+            webapp_menu_button_text=webapp_menu_button_text,
         )
 
 

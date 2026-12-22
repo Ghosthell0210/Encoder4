@@ -67,6 +67,7 @@ def run_probe(
     duration_sec: int = 120,
     exit_after_self_test: bool = False,
     allow_primary: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, object]:
     if not (1 <= port <= 65535):
         raise ValueError(f"Puerto inválido: {port}")
@@ -131,10 +132,14 @@ def run_probe(
                 )
                 deadline = time.monotonic() + duration_sec
                 while time.monotonic() < deadline:
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     time.sleep(0.25)
             else:
                 print("[ESPERA] Manteniendo abierto hasta Ctrl+C...", flush=True)
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     time.sleep(0.5)
     except KeyboardInterrupt:
         print("\n[DETENIDO] Prueba detenida por el usuario.", flush=True)

@@ -534,6 +534,86 @@ async def main() -> None:
     startup_audit_task = asyncio.create_task(self_healer.handle_startup_notices(module_auditor))
     heavy_bootstrap_task = asyncio.create_task(_bootstrap_heavy_packages(config))
 
+    async def _run_startup_port_probe() -> None:
+        raw_port = os.getenv("PORT_PROBE_PORT", "").strip()
+        if not raw_port:
+            return
+        try:
+            probe_port = int(raw_port)
+        except ValueError:
+            logger.warning("PORT_PROBE_PORT inválido (%r); se omite autoprueba.", raw_port)
+            return
+        raw_dur = os.getenv("PORT_PROBE_DURATION", "0").strip()
+        try:
+            duration_sec = max(0, min(300, int(raw_dur or "0")))
+        except ValueError:
+            logger.warning("PORT_PROBE_DURATION inválido (%r); usando 0s.", raw_dur)
+            duration_sec = 0
+        pub_ip = os.getenv("PORT_PROBE_PUBLIC_IP", "").strip()
+        if not pub_ip:
+            from urllib.parse import urlparse
+
+            base_url = str(getattr(config, "public_download_base_url", "") or "").strip()
+            if base_url:
+                pub_ip = str(urlparse(base_url).hostname or "").strip()
+            if not pub_ip:
+                pub_ip = str(getattr(direct_store, "detected_public_ip", "") or "").strip()
+
+        import threading
+        from check_port import run_probe
+
+        stop_ev = threading.Event()
+        try:
+            res = await asyncio.to_thread(
+                run_probe,
+                host="0.0.0.0",
+                port=probe_port,
+                public_ip=pub_ip,
+                duration_sec=duration_sec,
+                exit_after_self_test=(duration_sec <= 0),
+                allow_primary=False,
+                stop_event=stop_ev,
+            )
+        except asyncio.CancelledError:
+            stop_ev.set()
+            raise
+        except Exception as probe_exc:
+            logger.warning("Error ejecutando autoprueba de puerto %s: %s", probe_port, probe_exc)
+            return
+
+        loop_ok = isinstance(res.get("loopback_test"), dict) and bool(res["loopback_test"].get("ok"))
+        pub_info = res.get("public_self_test")
+        pub_line = (
+            f"OK ({pub_info.get('status')})"
+            if isinstance(pub_info, dict) and pub_info.get("ok")
+            else (
+                f"ERROR ({pub_info.get('error') or pub_info.get('status')})"
+                if isinstance(pub_info, dict)
+                else "omitida"
+            )
+        )
+        msg = (
+            f"Autoprueba puerto {probe_port}\n"
+            f"- Bind: {'OK' if res.get('bind_ok') else 'ERROR'}\n"
+            f"- Local (127.0.0.1): {'OK' if loop_ok else 'ERROR'}\n"
+            f"- Pública ({pub_ip or 'sin IP'}): {pub_line}\n"
+            f"- Hits externos: {int(res.get('external_hits') or 0)}"
+        )
+        if res.get("error"):
+            msg += f"\n- Detalle: {res['error']}"
+        if res.get("ok"):
+            logger.info("%s", msg.replace("\n", " | "))
+        else:
+            logger.warning("%s", msg.replace("\n", " | "))
+        owner_id = int(getattr(config, "owner_id", 0) or 0)
+        if owner_id > 0:
+            try:
+                await app.send_message(owner_id, msg)
+            except Exception as notify_exc:
+                logger.warning("No se pudo enviar resultado de autoprueba al owner: %s", notify_exc)
+
+    port_probe_task = asyncio.create_task(_run_startup_port_probe())
+
     me = await app.get_me()
     cpu_tag = " auto" if config.cpu_auto_detected else ""
     ram_tag = " auto" if config.ram_auto_detected else ""
@@ -567,6 +647,7 @@ async def main() -> None:
         await idle()
     finally:
         logger.info("Deteniendo bot y limpiando recursos...")
+        port_probe_task.cancel()
         heavy_bootstrap_task.cancel()
         startup_audit_task.cancel()
         console_task.cancel()

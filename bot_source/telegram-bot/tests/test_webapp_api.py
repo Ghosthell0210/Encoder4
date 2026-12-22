@@ -580,12 +580,25 @@ class TestWebAppApiAndSSE(unittest.TestCase):
                 self.assertEqual(d_auth_ops["counts"]["active"], 1)
                 self.assertEqual(d_auth_ops["active"][0]["job_id"], "j_auth")
 
-                # 10. Historial sin query params (?token=... / ?sig=...)
-                r_hist = await api.handle_history(_fake_request(headers=auth_hdr, query={"limit": "10"}))
-                self.assertEqual(r_hist.status, 200)
-                hist_txt = r_hist.text
+                # 10. Privacidad del historial: solo owner (403 para authorized/denied, 401 sin auth)
+                r_hist_auth = await api.handle_history(_fake_request(headers=auth_hdr, query={"limit": "10"}))
+                self.assertEqual(r_hist_auth.status, 403)
+                r_hist_den = await api.handle_history(_fake_request(headers=denied_hdr, query={"limit": "10"}))
+                self.assertEqual(r_hist_den.status, 403)
+                r_hist_unauth = await api.handle_history(_fake_request(headers={}, query={"limit": "10"}))
+                self.assertEqual(r_hist_unauth.status, 401)
+                self.assertNotIn("history:read", _parse_json(r_auth_me)["user"]["permissions"])
+                self.assertIn("history:read", d_owner_me["user"]["permissions"])
+
+                # Owner sí puede consultar historial, sin query params (?token=... / ?sig=...)
+                r_hist_owner = await api.handle_history(_fake_request(headers=owner_hdr, query={"limit": "10"}))
+                self.assertEqual(r_hist_owner.status, 200)
+                hist_txt = r_hist_owner.text
                 self.assertNotIn("SECRET_Q_TOKEN", hist_txt)
                 self.assertNotIn("HIDE_ME", hist_txt)
+                # /overview del usuario autorizado no filtra filas de processed_history
+                self.assertNotIn("SECRET_Q_TOKEN", r_auth_ov.text)
+                self.assertNotIn("HIDE_ME", r_auth_ov.text)
 
                 # 9. /fs/list válido y bloqueo estricto de path traversal
                 r_fs_ok = await api.handle_fs_list(_fake_request(headers=auth_hdr, query={"path": "Series", "filter": "video"}))

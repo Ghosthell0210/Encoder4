@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import secrets
+import tempfile
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -69,6 +71,7 @@ _PROTECTED_NAMES = frozenset({
     "workspace_pins.json",
     "workspace_ttl.json",
     "webapp_audit.log",
+    "webapp_artifacts_registry.json",
 })
 _PROTECTED_SUFFIXES = (
     ".session",
@@ -829,6 +832,118 @@ class WebAppActions:
         return self.api._json(request, {"error": "missing_target", "message": "Debes indicar 'token' o 'path'."}, status=400)
 
     # ------------------------------------------------------------------
+    # REGISTRO PERSISTENTE DE PROPIEDAD DE ARTEFACTOS MULTIMEDIA
+    # ------------------------------------------------------------------
+    def _artifacts_registry_path(self) -> Path:
+        data_dir = Path(getattr(self.api.config, "data_dir", Path(".")))
+        art_dir = _private_subdir(data_dir, "webapp_artifacts")
+        return art_dir.parent / "webapp_artifacts_registry.json"
+
+    def _load_artifacts_registry(self) -> dict[str, dict[str, Any]]:
+        reg_path = self._artifacts_registry_path()
+        if not reg_path.exists():
+            return {}
+        try:
+            raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("No se pudo leer el registro de artefactos multimedia (%s); denegando por defecto: %s", reg_path.name, exc)
+            return {}
+        if not isinstance(raw, dict):
+            logger.warning("Formato inválido en el registro de artefactos multimedia (%s); denegando por defecto.", reg_path.name)
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for key, val in raw.items():
+            if isinstance(key, str) and _SAFE_ARTIFACT_RE.fullmatch(key) and isinstance(val, dict):
+                out[key] = val
+        return out
+
+    def _save_artifacts_registry(self, data: dict[str, dict[str, Any]]) -> None:
+        reg_path = self._artifacts_registry_path()
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+        tmp_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(reg_path.parent),
+                prefix=".artreg_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_name = tmp_f.name
+                tmp_f.write(payload)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_name, reg_path)
+            tmp_name = None
+            try:
+                os.chmod(reg_path, 0o600)
+            except OSError as exc:
+                logger.warning("No se pudieron ajustar permisos 0600 en %s: %s", reg_path.name, exc)
+        finally:
+            if tmp_name is not None:
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("No se pudo limpiar temporal del registro de artefactos (%s): %s", tmp_name, exc)
+
+    def register_artifact(
+        self,
+        *,
+        filename: str,
+        task_id: str,
+        owner_id: int,
+        rel_path: str = "",
+        status: str = "available",
+    ) -> dict[str, Any]:
+        if not _SAFE_ARTIFACT_RE.fullmatch(filename):
+            raise ValueError("Nombre de artefacto inválido.")
+        oid = int(owner_id)
+        if oid <= 0:
+            raise ValueError("owner_id inválido para el artefacto.")
+        record: dict[str, Any] = {
+            "filename": filename,
+            "task_id": str(task_id or "").strip(),
+            "owner_id": oid,
+            "created_at": int(time.time()),
+            "status": str(status or "available").strip(),
+            "rel_path": str(rel_path or "").strip(),
+        }
+        registry = self._load_artifacts_registry()
+        registry[filename] = record
+        self._save_artifacts_registry(registry)
+        return record
+
+    def _cleanup_missing_artifact(self, filename: str) -> None:
+        registry = self._load_artifacts_registry()
+        if filename in registry:
+            registry.pop(filename, None)
+            self._save_artifacts_registry(registry)
+
+    def delete_artifact(self, filename: str) -> bool:
+        if not _SAFE_ARTIFACT_RE.fullmatch(filename):
+            return False
+        data_dir = Path(getattr(self.api.config, "data_dir", Path(".")))
+        art_dir = _private_subdir(data_dir, "webapp_artifacts")
+        raw_candidate = art_dir / filename
+        removed_file = False
+        if raw_candidate.exists() and not raw_candidate.is_symlink():
+            candidate = raw_candidate.resolve()
+            try:
+                candidate.relative_to(art_dir.resolve())
+                if candidate.is_file():
+                    candidate.unlink(missing_ok=True)
+                    removed_file = True
+            except ValueError as exc:
+                logger.warning("Intento de eliminar artefacto fuera de directorio permitido (%s): %s", filename, exc)
+        registry = self._load_artifacts_registry()
+        removed_entry = registry.pop(filename, None) is not None
+        if removed_entry:
+            self._save_artifacts_registry(registry)
+        return removed_file or removed_entry
+
+    # ------------------------------------------------------------------
     # HERRAMIENTAS MULTIMEDIA (reutiliza media_probe, remux_planner, media_tools)
     # ------------------------------------------------------------------
     async def handle_media_tasks(self, request: web.Request) -> web.Response:
@@ -866,6 +981,29 @@ class WebAppActions:
             return self.api._json(request, {"error": "not_found", "message": "Tarea multimedia no encontrada."}, status=404)
         if identity.role != "owner" and info["user_id"] != identity.user_id:
             return self.api._json(request, {"error": "forbidden", "message": "No puedes cancelar tareas ajenas."}, status=403)
+        current_status = str(info.get("status") or "")
+        if current_status in {"completed", "failed", "cancelled"}:
+            return self.api._json(
+                request,
+                {
+                    "status": "ok",
+                    "task_id": task_id,
+                    "task_status": current_status,
+                    "already_finished": True,
+                    "message": "La tarea ya había finalizado.",
+                },
+            )
+        if current_status == "cancelling":
+            return self.api._json(
+                request,
+                {
+                    "status": "ok",
+                    "task_id": task_id,
+                    "task_status": "cancelling",
+                    "already_cancelling": True,
+                    "message": "La cancelación ya está en curso.",
+                },
+            )
         ev = info.get("cancel_event")
         if ev is not None:
             ev.set()
@@ -873,7 +1011,15 @@ class WebAppActions:
         info["message"] = "Cancelación solicitada..."
         self._audit(identity, "media:cancel", task_id, "ok")
         self.api.notify_sse_update()
-        return self.api._json(request, {"status": "ok", "task_id": task_id})
+        return self.api._json(
+            request,
+            {
+                "status": "ok",
+                "task_id": task_id,
+                "task_status": "cancelling",
+                "message": "Cancelación solicitada.",
+            },
+        )
 
     async def handle_media_mediainfo(self, request: web.Request) -> web.Response:
         identity, denied = await self.api._require_identity(request)
@@ -943,25 +1089,50 @@ class WebAppActions:
         dup = self._begin_inflight(request, dedup_key)
         if dup is not None:
             return dup
+        out_img: Path | None = None
         try:
             info = await probe_media(target, include_sha256=False)
             if not info.video_streams:
                 return self.api._json(request, {"error": "not_a_video", "message": "El archivo no contiene pista de video."}, status=400)
             art_dir = _private_subdir(data_dir, "webapp_artifacts")
-            art_name = f"grid_{int(time.time())}_{secrets.token_hex(4)}.jpg"
+            registry = self._load_artifacts_registry()
+            task_id = f"ss_{secrets.token_hex(6)}"
+            art_name = ""
+            for _ in range(10):
+                cand_name = f"grid_{int(time.time())}_{secrets.token_hex(8)}.jpg"
+                if cand_name not in registry and not (art_dir / cand_name).exists():
+                    art_name = cand_name
+                    break
+            if not art_name:
+                return self.api._json(request, {"error": "artifact_collision", "message": "No se pudo asignar un nombre único."}, status=500)
             out_img = art_dir / art_name
             await generate_screenshot_grid(target, out_img, float(info.duration or 60.0), cols=3, rows=3)
+            if not out_img.is_file():
+                raise RuntimeError("No se generó la imagen de capturas.")
+            self.register_artifact(
+                filename=art_name,
+                task_id=task_id,
+                owner_id=identity.user_id,
+                rel_path=rel_path,
+                status="available",
+            )
             self._audit(identity, "media:screenshots", rel_path, "ok")
             return self.api._json(
                 request,
                 {
                     "status": "ok",
+                    "task_id": task_id,
                     "rel_path": rel_path,
                     "artifact_name": art_name,
                     "artifact_url": f"/webapp/api/media/artifact/{art_name}",
                 },
             )
         except Exception as exc:
+            if out_img is not None:
+                try:
+                    out_img.unlink(missing_ok=True)
+                except OSError as rm_exc:
+                    logger.warning("No se pudo limpiar captura parcial (%s): %s", out_img.name, rm_exc)
             logger.warning("Error generando capturas 3x3 en Mini App (%s): %s", rel_path, exc)
             return self.api._json(request, {"error": "screenshots_failed", "message": f"No se pudieron generar las capturas: {exc}"}, status=500)
         finally:
@@ -984,8 +1155,20 @@ class WebAppActions:
             candidate.relative_to(art_dir.resolve())
         except ValueError:
             return self.api._json(request, {"error": "forbidden", "message": "Acceso denegado."}, status=403)
-        if candidate.is_symlink() or not candidate.is_file():
+        registry = self._load_artifacts_registry()
+        record = registry.get(name)
+        if record is None or str(record.get("status") or "") != "available":
             return self.api._json(request, {"error": "not_found", "message": "Recurso no encontrado."}, status=404)
+        if candidate.is_symlink() or not candidate.is_file():
+            self._cleanup_missing_artifact(name)
+            return self.api._json(request, {"error": "not_found", "message": "Recurso no encontrado."}, status=404)
+        try:
+            art_owner_id = int(record.get("owner_id") or 0)
+        except (TypeError, ValueError):
+            art_owner_id = 0
+        if identity.role != "owner" and (art_owner_id <= 0 or art_owner_id != identity.user_id):
+            self._audit(identity, "media:artifact", name, "denied_other_user")
+            return self.api._json(request, {"error": "forbidden", "message": "No tienes permiso para acceder a este recurso."}, status=403)
         ctype = "image/png" if candidate.suffix.lower() == ".png" else "image/jpeg"
         return web.FileResponse(
             candidate,
@@ -1033,8 +1216,8 @@ class WebAppActions:
             "kind": f"remux_{container}",
             "source_path": rel_path,
             "output_path": "",
-            "status": "running",
-            "message": f"Preparando remux a {container.upper()}...",
+            "status": "queued",
+            "message": f"Remux a {container.upper()} en cola...",
             "created_at": int(time.time()),
             "finished_at": 0,
             "cancel_event": cancel_event,
@@ -1043,7 +1226,16 @@ class WebAppActions:
         async def _worker() -> None:
             out_path: Path | None = None
             try:
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Remux cancelado antes de iniciar.")
+                self._media_tasks[task_id].update({
+                    "status": "running",
+                    "message": f"Preparando remux a {container.upper()}...",
+                })
+                self.api.notify_sse_update()
                 info = await probe_media(target, include_sha256=False)
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Remux cancelado antes de ejecutar FFmpeg.")
                 if not info.video_streams:
                     raise ValueError("El archivo no contiene pista de video.")
                 plan = build_default_remux_plan(info, preferred_container=container)
@@ -1056,10 +1248,12 @@ class WebAppActions:
                     self._media_tasks[task_id]["message"] = f"Remuxeando sin recodificar a {container.upper()}..."
                 cmd, _ = build_remux_ffmpeg_cmd(target, out_path, info, plan)
                 await remux_container(target, out_path, ffmpeg_cmd=cmd, cancel_event=cancel_event)
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Remux cancelado al finalizar.")
                 await asyncio.to_thread(register_workspace_ttl, ws_root, data_dir, out_path)
                 out_rel = out_path.resolve().relative_to(ws_root.resolve()).as_posix()
                 self._media_tasks[task_id].update({
-                    "status": "done",
+                    "status": "completed",
                     "output_path": out_rel,
                     "message": f"Remux completado: {out_path.name}",
                     "finished_at": int(time.time()),
@@ -1070,6 +1264,7 @@ class WebAppActions:
                     out_path.unlink(missing_ok=True)
                 self._media_tasks[task_id].update({
                     "status": "cancelled",
+                    "output_path": "",
                     "message": "Remux cancelado.",
                     "finished_at": int(time.time()),
                 })
@@ -1078,13 +1273,15 @@ class WebAppActions:
                 if out_path is not None:
                     out_path.unlink(missing_ok=True)
                 self._media_tasks[task_id].update({
-                    "status": "error",
+                    "status": "failed",
+                    "output_path": "",
                     "message": redact_secrets(str(exc))[:220],
                     "finished_at": int(time.time()),
                 })
                 logger.warning("Error en remux Mini App (%s): %s", rel_path, exc)
-                self._audit(identity, "media:remux", rel_path, "error", str(exc))
+                self._audit(identity, "media:remux", rel_path, "failed", str(exc))
             finally:
+                self._media_tasks[task_id]["cancel_event"] = None
                 self._end_inflight(dedup_key)
                 self.api.notify_sse_update()
 
@@ -1121,43 +1318,66 @@ class WebAppActions:
             return dup
 
         task_id = f"au_{secrets.token_hex(4)}"
+        cancel_event = asyncio.Event()
         self._media_tasks[task_id] = {
             "task_id": task_id,
             "user_id": identity.user_id,
             "kind": f"audio_{codec}",
             "source_path": rel_path,
             "output_path": "",
-            "status": "running",
-            "message": f"Extrayendo audio ({codec.upper()})...",
+            "status": "queued",
+            "message": f"Extracción de audio ({codec.upper()}) en cola...",
             "created_at": int(time.time()),
             "finished_at": 0,
+            "cancel_event": cancel_event,
         }
 
         async def _worker() -> None:
             out_path: Path | None = None
             try:
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Extracción de audio cancelada antes de iniciar.")
+                self._media_tasks[task_id].update({
+                    "status": "running",
+                    "message": f"Extrayendo audio ({codec.upper()})...",
+                })
+                self.api.notify_sse_update()
                 out_path = unique_workspace_path(target.parent, f"{target.stem}.{codec}")
-                await extract_audio_track(target, out_path, codec=codec)
+                await extract_audio_track(target, out_path, codec=codec, cancel_event=cancel_event)
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Extracción de audio cancelada al finalizar.")
                 await asyncio.to_thread(register_workspace_ttl, ws_root, data_dir, out_path)
                 out_rel = out_path.resolve().relative_to(ws_root.resolve()).as_posix()
                 self._media_tasks[task_id].update({
-                    "status": "done",
+                    "status": "completed",
                     "output_path": out_rel,
                     "message": f"Audio extraído: {out_path.name}",
                     "finished_at": int(time.time()),
                 })
                 self._audit(identity, "media:audio", f"{rel_path} -> {out_rel}", "ok")
+            except asyncio.CancelledError:
+                if out_path is not None:
+                    out_path.unlink(missing_ok=True)
+                self._media_tasks[task_id].update({
+                    "status": "cancelled",
+                    "output_path": "",
+                    "message": "Extracción de audio cancelada.",
+                    "finished_at": int(time.time()),
+                })
+                self._audit(identity, "media:audio", rel_path, "cancelled")
             except Exception as exc:
                 if out_path is not None:
                     out_path.unlink(missing_ok=True)
                 self._media_tasks[task_id].update({
-                    "status": "error",
+                    "status": "failed",
+                    "output_path": "",
                     "message": redact_secrets(str(exc))[:220],
                     "finished_at": int(time.time()),
                 })
                 logger.warning("Error extrayendo audio Mini App (%s): %s", rel_path, exc)
-                self._audit(identity, "media:audio", rel_path, "error", str(exc))
+                self._audit(identity, "media:audio", rel_path, "failed", str(exc))
             finally:
+                self._media_tasks[task_id]["cancel_event"] = None
                 self._end_inflight(dedup_key)
                 self.api.notify_sse_update()
 

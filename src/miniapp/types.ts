@@ -342,7 +342,7 @@ export interface MediaTaskItem {
   source_path: string;
   output_path: string;
   artifact_url: string;
-  status: 'running' | 'cancelling' | 'cancelled' | 'done' | 'error';
+  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed';
   message: string;
   created_at: number;
   finished_at: number;

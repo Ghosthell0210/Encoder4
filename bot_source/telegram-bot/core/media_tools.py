@@ -7,9 +7,99 @@ import hashlib
 import json
 import logging
 import math
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("hydrocompress.media_tools")
+
+
+async def _terminate_subprocess(proc: asyncio.subprocess.Process, *, timeout_sec: float = 5.0) -> None:
+    """Detiene de forma controlada un subproceso FFmpeg propio y espera su finalización."""
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        await proc.wait()
+
+
+async def _run_cancellable_ffmpeg(
+    cmd: list[str],
+    output_path: Path,
+    *,
+    cancel_event: asyncio.Event | None,
+    label: str,
+) -> tuple[int, bytes]:
+    """Ejecuta FFmpeg sin shell con soporte de cancelación real antes, durante y al cierre."""
+    if cancel_event is not None and cancel_event.is_set():
+        output_path.unlink(missing_ok=True)
+        raise asyncio.CancelledError(f"{label} cancelado antes de iniciar.")
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    if cancel_event is None:
+        _, err = await proc.communicate()
+        return int(proc.returncode or 0), err or b""
+
+    comm_task = asyncio.create_task(proc.communicate())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {comm_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done and cancel_event.is_set():
+            await _terminate_subprocess(proc)
+            if not comm_task.done():
+                comm_task.cancel()
+            try:
+                await comm_task
+            except (asyncio.CancelledError, OSError):
+                pass
+            output_path.unlink(missing_ok=True)
+            raise asyncio.CancelledError(f"{label} cancelado por el usuario.")
+
+        cancel_task.cancel()
+        try:
+            await cancel_task
+        except asyncio.CancelledError:
+            pass
+        _, err = await comm_task
+        if cancel_event.is_set():
+            output_path.unlink(missing_ok=True)
+            raise asyncio.CancelledError(f"{label} cancelado por el usuario.")
+        return int(proc.returncode or 0), err or b""
+    except asyncio.CancelledError:
+        await _terminate_subprocess(proc)
+        if not comm_task.done():
+            comm_task.cancel()
+        try:
+            await comm_task
+        except (asyncio.CancelledError, OSError):
+            pass
+        output_path.unlink(missing_ok=True)
+        raise
+    finally:
+        for tk in (comm_task, cancel_task):
+            if not tk.done():
+                tk.cancel()
+                try:
+                    await tk
+                except (asyncio.CancelledError, OSError):
+                    pass
 
 
 async def generate_screenshot_grid(
@@ -19,17 +109,19 @@ async def generate_screenshot_grid(
     cols: int = 3,
     rows: int = 3,
 ) -> Path:
-    """Genera una cuadrícula 3x3 con marcas de tiempo sobre el video."""
+    """Genera una cuadrícula 3x3 con temporales aislados por operación."""
     output_image.parent.mkdir(parents=True, exist_ok=True)
     total = max(1, cols * rows)
     dur = max(10.0, duration_sec)
     step = dur / (total + 1)
-    temp_frames: list[Path] = []
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ss_grid_", dir=str(output_image.parent)))
+    extracted_count = 0
 
     try:
         for i in range(1, total + 1):
             ts = step * i
-            frame_path = output_image.parent / f"_ss_frame_{i}.jpg"
+            next_idx = extracted_count + 1
+            frame_path = tmp_dir / f"frame_{next_idx}.jpg"
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -50,13 +142,16 @@ async def generate_screenshot_grid(
                 *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
             )
             await proc.wait()
-            if frame_path.is_file():
-                temp_frames.append(frame_path)
+            if proc.returncode == 0 and frame_path.is_file() and frame_path.stat().st_size > 0:
+                extracted_count = next_idx
+            else:
+                frame_path.unlink(missing_ok=True)
 
-        if not temp_frames:
+        if extracted_count == 0:
             raise RuntimeError("No se pudieron extraer capturas del video.")
 
-        pattern = str(output_image.parent / "_ss_frame_%d.jpg")
+        pattern = str(tmp_dir / "frame_%d.jpg")
+        tmp_out = tmp_dir / "grid_out.jpg"
         tile_cmd = [
             "ffmpeg",
             "-y",
@@ -67,18 +162,18 @@ async def generate_screenshot_grid(
             f"tile={cols}x{rows}:padding=6:color=black",
             "-q:v",
             "2",
-            str(output_image),
+            str(tmp_out),
         ]
         proc = await asyncio.create_subprocess_exec(
             *tile_cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
         )
         _, err = await proc.communicate()
-        if proc.returncode != 0 or not output_image.is_file():
+        if proc.returncode != 0 or not tmp_out.is_file():
             raise RuntimeError(f"Error creando mosaico 3×3: {err.decode('utf-8', errors='replace')[:200]}")
+        os.replace(tmp_out, output_image)
         return output_image
     finally:
-        for fp in temp_frames:
-            fp.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 async def generate_hd_frames(
@@ -142,56 +237,48 @@ async def remux_container(
         else:
             cmd.extend(["-map", "0:s?", "-c:s", "copy"])
         cmd.append(str(output_path))
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+    rc, err = await _run_cancellable_ffmpeg(
+        cmd,
+        output_path,
+        cancel_event=cancel_event,
+        label="Remux",
     )
-    if cancel_event is not None:
-        comm_task = asyncio.create_task(proc.communicate())
-        cancel_task = asyncio.create_task(cancel_event.wait())
-        try:
-            done, pending = await asyncio.wait(
-                {comm_task, cancel_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if cancel_task in done and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-                comm_task.cancel()
-                output_path.unlink(missing_ok=True)
-                raise asyncio.CancelledError("Remux cancelado por el usuario.")
-            cancel_task.cancel()
-            _, err = await comm_task
-        finally:
-            for tk in (comm_task, cancel_task):
-                if not tk.done():
-                    tk.cancel()
-    else:
-        _, err = await proc.communicate()
-    if proc.returncode != 0 or not output_path.is_file():
+    if rc != 0 or not output_path.is_file():
+        output_path.unlink(missing_ok=True)
         err_txt = err.decode("utf-8", errors="replace").strip()
-        logger.warning("remux_container falló (rc=%s) para %s -> %s: %s", proc.returncode, input_path.name, output_path.name, err_txt[:300])
+        logger.warning("remux_container falló (rc=%s) para %s -> %s: %s", rc, input_path.name, output_path.name, err_txt[:300])
         raise RuntimeError(f"Remux falló: {err_txt[:240]}")
     return output_path
 
 
-async def extract_audio_track(input_path: Path, output_path: Path, codec: str = "opus") -> Path:
-    """Extrae únicamente la pista de audio en Opus o MP3."""
+async def extract_audio_track(
+    input_path: Path,
+    output_path: Path,
+    codec: str = "opus",
+    *,
+    cancel_event: asyncio.Event | None = None,
+) -> Path:
+    """Extrae únicamente la pista de audio en Opus o MP3 con cancelación real."""
+    clean_codec = str(codec or "opus").strip().lower()
+    if clean_codec not in {"opus", "mp3"}:
+        raise ValueError("Códec de audio inválido; usa 'opus' o 'mp3'.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if codec == "mp3":
+    if clean_codec == "mp3":
         a_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
     else:
         a_args = ["-c:a", "libopus", "-b:a", "128k"]
     cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(input_path), "-vn", *a_args, str(output_path)]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+    rc, err = await _run_cancellable_ffmpeg(
+        cmd,
+        output_path,
+        cancel_event=cancel_event,
+        label="Extracción de audio",
     )
-    _, err = await proc.communicate()
-    if proc.returncode != 0 or not output_path.is_file():
-        raise RuntimeError(f"Extracción de audio falló: {err.decode('utf-8', errors='replace')[:240]}")
+    if rc != 0 or not output_path.is_file():
+        output_path.unlink(missing_ok=True)
+        err_txt = err.decode("utf-8", errors="replace").strip()
+        logger.warning("extract_audio_track falló (rc=%s) para %s -> %s: %s", rc, input_path.name, output_path.name, err_txt[:300])
+        raise RuntimeError(f"Extracción de audio falló: {err_txt[:240]}")
     return output_path
 
 

@@ -46,7 +46,6 @@ AUTHORIZED_PERMISSIONS: tuple[str, ...] = (
     "overview:read",
     "operations:read",
     "operations:cancel_own",
-    "history:read",
     "fs:read",
     "fs:write",
     "links:manage",

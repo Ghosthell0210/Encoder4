@@ -6,7 +6,9 @@ import asyncio
 import importlib
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -624,13 +626,24 @@ class TestWebAppActionsPhase4(unittest.TestCase):
                 r_trav = await act.handle_media_mediainfo(_req(headers=ana_h, json_body={"path": "../outside.mp4"}))
                 self.assertEqual(r_trav.status, 403)
 
-                # Artefactos privados: regex estricta y bloqueo de symlink interno/externo
+                # Artefactos privados: regex estricta, bloqueo de symlink y propiedad obligatoria
                 art_dir = cfg.data_dir / "webapp_artifacts"
                 art_dir.mkdir(parents=True, exist_ok=True)
                 real_img = art_dir / "grid_1234567890_abcd1234.jpg"
                 real_img.write_bytes(b"\xff\xd8\xff\xd9")
                 sym_img = art_dir / "grid_1234567890_eeee1111.jpg"
                 os.symlink(real_img, sym_img)
+
+                # Sin registrar en el registro de propiedad -> 404 (nunca sirve archivos arbitrarios)
+                r_art_unreg = await act.handle_media_artifact(_req(headers=ana_h, match_info={"name": real_img.name}))
+                self.assertEqual(r_art_unreg.status, 404)
+
+                act.register_artifact(
+                    filename=real_img.name,
+                    task_id="ss_test_01",
+                    owner_id=AUTH_USER_ID,
+                    rel_path="sample.mp4",
+                )
 
                 r_art_bad = await act.handle_media_artifact(_req(headers=ana_h, match_info={"name": "../bot.db"}))
                 self.assertEqual(r_art_bad.status, 400)
@@ -798,6 +811,292 @@ class TestWebAppActionsPhase4(unittest.TestCase):
                 api.notify_sse_update()
                 self.assertTrue(w1.is_set())
                 self.assertTrue(w2.is_set())
+
+                await db.close()
+
+        asyncio.run(_run())
+
+    def test_audit_artifact_ownership_and_restart_persistence(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cfg = self._build_env(tmp_path)
+                db = Database(cfg.db_path)
+                await db.init(owner_id=OWNER_ID, default_access_mode="private", default_concurrent_jobs=2, default_max_threads=4, default_uploader="split")
+                await db.add_user(AUTH_USER_ID, added_by=OWNER_ID, username="ana")
+                await db.add_user(OTHER_USER_ID, added_by=OWNER_ID, username="luis")
+
+                api = WebAppAPI(cfg, db=db, direct_store=DirectLinkStore(cfg))
+                act = api.actions
+                owner_h = self._headers(OWNER_ID, "boss")
+                ana_h = self._headers(AUTH_USER_ID, "ana")
+                luis_h = self._headers(OTHER_USER_ID, "luis")
+                den_h = self._headers(DENIED_USER_ID, "no")
+
+                art_dir = cfg.data_dir / "webapp_artifacts"
+                art_dir.mkdir(parents=True, exist_ok=True)
+                ana_img = art_dir / "grid_1700000001_aaaa1111bbbb2222.jpg"
+                ana_img.write_bytes(b"\xff\xd8\xff\xe0ANA_GRID\xff\xd9")
+                unreg_img = art_dir / "grid_1700000002_cccc3333dddd4444.jpg"
+                unreg_img.write_bytes(b"\xff\xd8\xff\xe0UNREG\xff\xd9")
+                sym_img = art_dir / "grid_1700000003_eeee5555ffff6666.jpg"
+                os.symlink(ana_img, sym_img)
+
+                act.register_artifact(
+                    filename=ana_img.name,
+                    task_id="ss_ana_1",
+                    owner_id=AUTH_USER_ID,
+                    rel_path="ana/video.mp4",
+                )
+
+                # Propietario creador y owner descargan (200)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=ana_h, match_info={"name": ana_img.name}))).status, 200)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": ana_img.name}))).status, 200)
+                # Otro usuario autorizado -> 403; denegado -> 403
+                self.assertEqual((await act.handle_media_artifact(_req(headers=luis_h, match_info={"name": ana_img.name}))).status, 403)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=den_h, match_info={"name": ana_img.name}))).status, 403)
+                # Inexistente, arbitrario no registrado, traversal y symlink
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": "grid_1700000099_0000111122223333.jpg"}))).status, 404)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": unreg_img.name}))).status, 404)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": "../bot.db"}))).status, 400)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": sym_img.name}))).status, 403)
+
+                # El archivo de registro está protegido contra operaciones del explorador
+                r_del_reg = await act.handle_fs_delete(_req(headers=owner_h, json_body={"paths": ["webapp_artifacts_registry.json"], "confirm": True}))
+                self.assertEqual(r_del_reg.status, 403)
+
+                # Simulación de reinicio del bot: nueva instancia carga webapp_artifacts_registry.json
+                api_restarted = WebAppAPI(cfg, db=db, direct_store=DirectLinkStore(cfg))
+                act_r = api_restarted.actions
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=ana_h, match_info={"name": ana_img.name}))).status, 200)
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=owner_h, match_info={"name": ana_img.name}))).status, 200)
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=luis_h, match_info={"name": ana_img.name}))).status, 403)
+
+                # Eliminación del artefacto -> 404 y limpia registro
+                self.assertTrue(act_r.delete_artifact(ana_img.name))
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=owner_h, match_info={"name": ana_img.name}))).status, 404)
+                self.assertNotIn(ana_img.name, act_r._load_artifacts_registry())
+
+                # Si un archivo registrado desaparece en disco, devuelve 404 y limpia entrada obsoleta
+                gone_img = art_dir / "grid_1700000004_1234567890abcdef.jpg"
+                gone_img.write_bytes(b"\xff\xd8\xff\xd9")
+                act_r.register_artifact(filename=gone_img.name, task_id="ss_gone", owner_id=AUTH_USER_ID)
+                gone_img.unlink()
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=ana_h, match_info={"name": gone_img.name}))).status, 404)
+                self.assertNotIn(gone_img.name, act_r._load_artifacts_registry())
+
+                # Registro corrupto -> falla cerrado (404)
+                keep_img = art_dir / "grid_1700000005_fedcba9876543210.jpg"
+                keep_img.write_bytes(b"\xff\xd8\xff\xd9")
+                act_r.register_artifact(filename=keep_img.name, task_id="ss_keep", owner_id=AUTH_USER_ID)
+                act_r._artifacts_registry_path().write_text("{corrupt", encoding="utf-8")
+                self.assertEqual((await act_r.handle_media_artifact(_req(headers=owner_h, match_info={"name": keep_img.name}))).status, 404)
+
+                await db.close()
+
+        asyncio.run(_run())
+
+    def test_audit_audio_cancellation_and_lifecycle_real_ffmpeg(self) -> None:
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg no está instalado en este entorno.")
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cfg = self._build_env(tmp_path)
+                db = Database(cfg.db_path)
+                await db.init(owner_id=OWNER_ID, default_access_mode="private", default_concurrent_jobs=2, default_max_threads=4, default_uploader="split")
+                await db.add_user(AUTH_USER_ID, added_by=OWNER_ID, username="ana")
+                await db.add_user(OTHER_USER_ID, added_by=OWNER_ID, username="luis")
+
+                api = WebAppAPI(cfg, db=db, direct_store=DirectLinkStore(cfg))
+                act = api.actions
+                ana_h = self._headers(AUTH_USER_ID, "ana")
+                luis_h = self._headers(OTHER_USER_ID, "luis")
+
+                # Generar media real: corto (1s) para éxito y largo (45s) para cancelación en curso
+                short_mkv = cfg.workspace_dir / "short.mkv"
+                long_mkv = cfg.workspace_dir / "long.mkv"
+                bad_mkv = cfg.workspace_dir / "bad.mkv"
+                bad_mkv.write_bytes(b"NOT_A_REAL_MEDIA_FILE")
+
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                        "-c:a", "pcm_s16le", str(short_mkv),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=45",
+                        "-c:a", "pcm_s16le", str(long_mkv),
+                    ],
+                    check=True,
+                )
+
+                async def _wait_terminal(task_id: str, timeout: float = 15.0) -> dict[str, object]:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        info = act._media_tasks[task_id]
+                        if info["status"] in {"completed", "failed", "cancelled"}:
+                            return info
+                        await asyncio.sleep(0.05)
+                    self.fail(f"La tarea {task_id} no terminó en {timeout}s (estado={act._media_tasks[task_id]['status']})")
+
+                # 1. Cancelación en curso con FFmpeg real + bloqueo de cancelación ajena + idempotencia
+                r_start = await act.handle_media_audio(_req(headers=ana_h, json_body={"path": "long.mkv", "codec": "mp3"}))
+                self.assertEqual(r_start.status, 202)
+                tid_long = str(_json(r_start)["task_id"])
+                self.assertEqual(act._media_tasks[tid_long]["status"], "queued")
+
+                # Esperar a que pase a running (FFmpeg lanzado)
+                deadline = time.monotonic() + 5.0
+                while act._media_tasks[tid_long]["status"] != "running" and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                self.assertEqual(act._media_tasks[tid_long]["status"], "running")
+
+                # Otro usuario no puede cancelar
+                r_other = await act.handle_media_task_cancel(_req(headers=luis_h, json_body={"task_id": tid_long}))
+                self.assertEqual(r_other.status, 403)
+                self.assertEqual(act._media_tasks[tid_long]["status"], "running")
+
+                # Cancelar por su dueña -> pasa a 'cancelling', NO directamente a 'cancelled'
+                r_cancel = await act.handle_media_task_cancel(_req(headers=ana_h, json_body={"task_id": tid_long}))
+                self.assertEqual(r_cancel.status, 200)
+                self.assertEqual(_json(r_cancel)["task_status"], "cancelling")
+                self.assertEqual(act._media_tasks[tid_long]["status"], "cancelling")
+
+                # Cancelación repetida mientras cancela -> idempotente
+                r_cancel_dup = await act.handle_media_task_cancel(_req(headers=ana_h, json_body={"task_id": tid_long}))
+                self.assertEqual(r_cancel_dup.status, 200)
+                self.assertTrue(_json(r_cancel_dup).get("already_cancelling"))
+
+                final_long = await _wait_terminal(tid_long)
+                self.assertEqual(final_long["status"], "cancelled")
+                self.assertEqual(final_long["output_path"], "")
+                self.assertIsNone(final_long["cancel_event"])
+                self.assertFalse((cfg.workspace_dir / "long.mp3").exists())
+
+                # Cancelación repetida tras terminar -> no revierte estado
+                r_cancel_after = await act.handle_media_task_cancel(_req(headers=ana_h, json_body={"task_id": tid_long}))
+                self.assertEqual(r_cancel_after.status, 200)
+                self.assertTrue(_json(r_cancel_after).get("already_finished"))
+                self.assertEqual(act._media_tasks[tid_long]["status"], "cancelled")
+
+                # 2. Cancelación antes de iniciar (cuando todavía está en 'queued')
+                r_pre = await act.handle_media_audio(_req(headers=ana_h, json_body={"path": "short.mkv", "codec": "opus"}))
+                self.assertEqual(r_pre.status, 202)
+                tid_pre = str(_json(r_pre)["task_id"])
+                r_pre_c = await act.handle_media_task_cancel(_req(headers=ana_h, json_body={"task_id": tid_pre}))
+                self.assertEqual(r_pre_c.status, 200)
+                final_pre = await _wait_terminal(tid_pre)
+                self.assertEqual(final_pre["status"], "cancelled")
+                self.assertFalse((cfg.workspace_dir / "short.opus").exists())
+
+                # 3. Extracción normal completada (y no afectada por cancelaciones previas)
+                r_ok = await act.handle_media_audio(_req(headers=ana_h, json_body={"path": "short.mkv", "codec": "opus"}))
+                self.assertEqual(r_ok.status, 202)
+                tid_ok = str(_json(r_ok)["task_id"])
+                final_ok = await _wait_terminal(tid_ok)
+                self.assertEqual(final_ok["status"], "completed")
+                out_opus = cfg.workspace_dir / str(final_ok["output_path"])
+                self.assertTrue(out_opus.is_file())
+                self.assertGreater(out_opus.stat().st_size, 0)
+
+                # Cancelación tardía sobre tarea completada no cambia el estado ni borra el archivo
+                r_late = await act.handle_media_task_cancel(_req(headers=ana_h, json_body={"task_id": tid_ok}))
+                self.assertEqual(r_late.status, 200)
+                self.assertTrue(_json(r_late).get("already_finished"))
+                self.assertEqual(act._media_tasks[tid_ok]["status"], "completed")
+                self.assertTrue(out_opus.is_file())
+
+                # 4. Error real de FFmpeg -> estado 'failed' y sin archivo residual
+                r_err = await act.handle_media_audio(_req(headers=ana_h, json_body={"path": "bad.mkv", "codec": "mp3"}))
+                self.assertEqual(r_err.status, 202)
+                tid_err = str(_json(r_err)["task_id"])
+                final_err = await _wait_terminal(tid_err)
+                self.assertEqual(final_err["status"], "failed")
+                self.assertFalse((cfg.workspace_dir / "bad.mp3").exists())
+
+                await db.close()
+
+        asyncio.run(_run())
+
+    def test_audit_concurrent_screenshots_isolated_real_ffmpeg(self) -> None:
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe no están instalados en este entorno.")
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cfg = self._build_env(tmp_path)
+                db = Database(cfg.db_path)
+                await db.init(owner_id=OWNER_ID, default_access_mode="private", default_concurrent_jobs=2, default_max_threads=4, default_uploader="split")
+                await db.add_user(AUTH_USER_ID, added_by=OWNER_ID, username="ana")
+                await db.add_user(OTHER_USER_ID, added_by=OWNER_ID, username="luis")
+
+                api = WebAppAPI(cfg, db=db, direct_store=DirectLinkStore(cfg))
+                act = api.actions
+                ana_h = self._headers(AUTH_USER_ID, "ana")
+                luis_h = self._headers(OTHER_USER_ID, "luis")
+                owner_h = self._headers(OWNER_ID, "boss")
+
+                # Dos videos reales visualmente distintos
+                vid_red = cfg.workspace_dir / "red_video.mp4"
+                vid_blue = cfg.workspace_dir / "blue_video.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=red:s=320x240:d=10",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "10", str(vid_red),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=10",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "10", str(vid_blue),
+                    ],
+                    check=True,
+                )
+
+                r1, r2 = await asyncio.gather(
+                    act.handle_media_screenshots(_req(headers=ana_h, json_body={"path": "red_video.mp4"})),
+                    act.handle_media_screenshots(_req(headers=luis_h, json_body={"path": "blue_video.mp4"})),
+                )
+                self.assertEqual(r1.status, 200)
+                self.assertEqual(r2.status, 200)
+
+                d1, d2 = _json(r1), _json(r2)
+                n1, n2 = str(d1["artifact_name"]), str(d2["artifact_name"])
+                self.assertNotEqual(n1, n2)
+                self.assertTrue(str(d1["task_id"]).startswith("ss_"))
+                self.assertTrue(str(d2["task_id"]).startswith("ss_"))
+
+                art_dir = cfg.data_dir / "webapp_artifacts"
+                p1, p2 = art_dir / n1, art_dir / n2
+                self.assertTrue(p1.is_file())
+                self.assertTrue(p2.is_file())
+
+                h1 = hashlib.sha256(p1.read_bytes()).hexdigest()
+                h2 = hashlib.sha256(p2.read_bytes()).hexdigest()
+                self.assertNotEqual(h1, h2)
+
+                # Sin directorios ni frames temporales huérfanos
+                leftovers = [p.name for p in art_dir.iterdir() if p.name.startswith(("ss_grid_", "_ss_frame_"))]
+                self.assertEqual(leftovers, [])
+
+                # Control de propiedad sobre las capturas recién creadas
+                self.assertEqual((await act.handle_media_artifact(_req(headers=ana_h, match_info={"name": n1}))).status, 200)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=luis_h, match_info={"name": n1}))).status, 403)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=luis_h, match_info={"name": n2}))).status, 200)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=ana_h, match_info={"name": n2}))).status, 403)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": n1}))).status, 200)
+                self.assertEqual((await act.handle_media_artifact(_req(headers=owner_h, match_info={"name": n2}))).status, 200)
 
                 await db.close()
 

@@ -128,6 +128,7 @@ export function OperationsScreen({
   >(null);
 
   const loadHistory = useCallback(async () => {
+    if (!isOwner) return;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
@@ -142,7 +143,7 @@ export function OperationsScreen({
     } finally {
       setHistoryLoading(false);
     }
-  }, [onAuthError]);
+  }, [isOwner, onAuthError]);
 
   const loadMediaTasks = useCallback(async () => {
     try {
@@ -156,17 +157,25 @@ export function OperationsScreen({
   }, [onAuthError]);
 
   useEffect(() => {
-    if (subTab === 'history' && history.length === 0 && !historyLoading) {
+    if (!isOwner && subTab === 'history') {
+      setSubTab('active');
+    }
+  }, [isOwner, subTab]);
+
+  useEffect(() => {
+    if (isOwner && subTab === 'history' && history.length === 0 && !historyLoading) {
       loadHistory();
     }
-  }, [subTab, history.length, historyLoading, loadHistory]);
+  }, [isOwner, subTab, history.length, historyLoading, loadHistory]);
 
   useEffect(() => {
     if (subTab !== 'active') return;
     loadMediaTasks();
   }, [subTab, loadMediaTasks]);
 
-  const hasRunningMediaTask = mediaTasks.some((t) => t.status === 'running' || t.status === 'cancelling');
+  const hasRunningMediaTask = mediaTasks.some(
+    (t) => t.status === 'queued' || t.status === 'running' || t.status === 'cancelling'
+  );
   useEffect(() => {
     if (!hasRunningMediaTask || subTab !== 'active') return;
     const id = window.setInterval(loadMediaTasks, 2500);
@@ -237,12 +246,16 @@ export function OperationsScreen({
       {notice && <ActionNotice kind={notice.kind} message={notice.message} onDismiss={() => setNotice(null)} />}
 
       <div className="flex items-center justify-between gap-3">
-        <div className="grid flex-1 grid-cols-3 gap-1 rounded-xl bg-[var(--tg-surface)] p-1 border border-[var(--tg-border)]">
+        <div
+          className={`grid flex-1 gap-1 rounded-xl bg-[var(--tg-surface)] p-1 border border-[var(--tg-border)] ${
+            isOwner ? 'grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
           {(
             [
               { id: 'active', label: `Activas (${activeItems.length})` },
               { id: 'pending', label: `Cola (${pendingItems.length})` },
-              { id: 'history', label: 'Historial' },
+              ...(isOwner ? [{ id: 'history' as const, label: 'Historial' }] : []),
             ] as const
           ).map((tab) => {
             const active = subTab === tab.id;
@@ -363,7 +376,8 @@ export function OperationsScreen({
                         {actionKindLabel(mt.kind)} · {mt.status} · {mt.message}
                       </p>
                     </div>
-                    {mt.status === 'running' && (mt.kind.startsWith('remux_')) && (
+                    {(mt.status === 'queued' || mt.status === 'running') &&
+                      (mt.kind.startsWith('remux_') || mt.kind.startsWith('audio_')) && (
                       <button
                         type="button"
                         disabled={busyKey === `mt:${mt.task_id}`}
@@ -403,7 +417,7 @@ export function OperationsScreen({
           </div>
         ))}
 
-      {subTab === 'history' && (
+      {isOwner && subTab === 'history' && (
         <div className="space-y-3">
           {historyError && <ErrorBanner message={historyError} onRetry={loadHistory} />}
           {historyLoading && history.length === 0 ? (

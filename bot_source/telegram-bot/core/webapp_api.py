@@ -447,7 +447,7 @@ class WebAppAPI:
         return self._json(request, self._build_operations_payload(identity))
 
     async def handle_history(self, request: web.Request) -> web.Response:
-        identity, denied = await self._require_identity(request)
+        identity, denied = await self._require_identity(request, require_owner=True)
         if denied is not None or identity is None:
             return denied  # type: ignore[return-value]
         limit = _safe_int_param(request.query.get("limit"), default=20, min_val=1, max_val=100)

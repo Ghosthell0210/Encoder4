@@ -424,13 +424,20 @@ async def main() -> None:
         else:
             raise SystemExit(RESTART_EXIT_CODE)
 
+    webapp_api = None
+    webapp_tunnel = None
+    webapp_port_cfg = int(getattr(config, "webapp_port", 0) or 0)
     if bool(getattr(config, "webapp_enabled", False)):
-        if not direct_store.enabled:
+        if webapp_port_cfg <= 0 and not direct_store.enabled:
             logger.warning(
-                "WEBAPP_ENABLED=1 pero DIRECT_LINK_ENABLED=0; el servidor HTTP no iniciará /webapp ni /webapp/api/*."
+                "WEBAPP_ENABLED=1 pero DIRECT_LINK_ENABLED=0 y WEBAPP_PORT no está definido; "
+                "el servidor HTTP no iniciará /webapp ni /webapp/api/*."
             )
         else:
-            if not str(getattr(config, "webapp_url", "") or "").strip():
+            if (
+                not str(getattr(config, "webapp_url", "") or "").strip()
+                and not bool(getattr(config, "webapp_cloudflared_enabled", False))
+            ):
                 logger.warning(
                     "WEBAPP_ENABLED=1 pero WEBAPP_URL está vacío o es inválido "
                     "(debe usar https:// sin credenciales, espacios ni query string)."
@@ -448,7 +455,14 @@ async def main() -> None:
                     user_session=user_session,
                     on_restart_requested=_request_clean_restart,
                 )
-                direct_store.set_webapp_api(webapp_api)
+                if webapp_port_cfg > 0:
+                    logger.info(
+                        "Mini App configurada en servidor aislado (WEBAPP_PORT=%s); puerto %s queda exclusivo para /ls.",
+                        webapp_port_cfg,
+                        config.direct_link_port,
+                    )
+                else:
+                    direct_store.set_webapp_api(webapp_api)
             except Exception as webapp_exc:
                 logger.warning("No se pudo inicializar la Mini App; el bot tradicional continuará activo: %s", webapp_exc)
 
@@ -512,6 +526,16 @@ async def main() -> None:
     register_site_handler(LaCartoonsHandler())
 
     await direct_store.start()
+    webapp_standalone_ok = False
+    if webapp_api is not None and webapp_port_cfg > 0:
+        try:
+            webapp_standalone_ok = await webapp_api.start_standalone_server(
+                str(getattr(config, "webapp_host", "127.0.0.1") or "127.0.0.1"),
+                webapp_port_cfg,
+            )
+        except Exception as wa_start_exc:
+            logger.warning("No se pudo iniciar servidor aislado de la Mini App: %s", wa_start_exc)
+
     await app.start()
     if getattr(config, "default_output_channel_id", 0):
         try:
@@ -525,6 +549,46 @@ async def main() -> None:
         await sync_telegram_menu_button(app, config)
     except Exception as menu_exc:
         logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", menu_exc)
+
+    if webapp_api is not None and bool(getattr(config, "webapp_cloudflared_enabled", False)):
+        tunnel_target_port = webapp_api.standalone_port if webapp_standalone_ok else (
+            int(getattr(config, "direct_link_port", 0) or 0) if webapp_port_cfg <= 0 and direct_store.enabled else 0
+        )
+        if tunnel_target_port > 0:
+            try:
+                from core.webapp_tunnel import WebAppTunnelManager
+                from core.webapp_telegram import sync_telegram_menu_button as _sync_menu_btn
+
+                async def _on_tunnel_url_ready(public_url: str) -> None:
+                    try:
+                        normalized = webapp_api.set_allowed_origin(public_url)
+                    except ValueError as url_exc:
+                        logger.warning("URL del túnel rechazada por validación: %s", url_exc)
+                        return
+                    try:
+                        await _sync_menu_btn(app, config)
+                    except Exception as btn_exc:
+                        logger.warning("No se pudo actualizar botón de menú tras iniciar cloudflared: %s", btn_exc)
+                    owner_id = int(getattr(config, "owner_id", 0) or 0)
+                    if owner_id > 0:
+                        try:
+                            await app.send_message(
+                                owner_id,
+                                f"Mini App lista (HTTPS): {normalized}/webapp\n"
+                                f"Botón de menú actualizado automáticamente.",
+                            )
+                        except Exception as notify_exc:
+                            logger.warning("No se pudo notificar URL de Mini App al owner: %s", notify_exc)
+
+                webapp_tunnel = WebAppTunnelManager(config)
+                await webapp_tunnel.start(
+                    f"http://127.0.0.1:{tunnel_target_port}",
+                    on_url_ready=_on_tunnel_url_ready,
+                )
+            except Exception as tunnel_exc:
+                logger.warning("No se pudo iniciar túnel cloudflared; el bot y /ls seguirán activos: %s", tunnel_exc)
+        else:
+            logger.warning("WEBAPP_CLOUDFLARED_ENABLED=1 pero no hay puerto HTTP de Mini App disponible para el túnel.")
     await queue_mgr.start()
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
@@ -669,6 +733,10 @@ async def main() -> None:
         await close_shared_compucalitv_sessions()
         await close_shared_megamkv_sessions()
         await close_shared_uploader_sessions()
+        if webapp_tunnel is not None:
+            await webapp_tunnel.stop()
+        if webapp_api is not None:
+            await webapp_api.stop_standalone_server()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

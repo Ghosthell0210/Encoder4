@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from aiohttp import web
+
+from config import normalize_webapp_url
 
 from core.archive_tools import (
     filter_workspace_entries,
@@ -141,6 +144,10 @@ class WebAppAPI:
         self._allowed_origin = _parse_origin(str(getattr(config, "webapp_url", "") or ""))
         self.actions = WebAppActions(self)
         self.static_server = WebAppStaticServer(config)
+        self._standalone_runner: web.AppRunner | None = None
+        self._standalone_site: web.TCPSite | None = None
+        self._standalone_port: int = 0
+        self._standalone_error: str = ""
 
     def notify_sse_update(self) -> None:
         """Despierta inmediatamente a todos los streams SSE activos tras una mutación."""
@@ -179,6 +186,101 @@ class WebAppAPI:
             self.user_session = user_session
         if on_restart_requested is not None:
             self.on_restart_requested = on_restart_requested
+
+    def set_allowed_origin(self, webapp_url: str) -> str:
+        """Actualiza y valida en vivo WEBAPP_URL y el origen CORS permitido (ej. tras iniciar cloudflared)."""
+        normalized = normalize_webapp_url(webapp_url)
+        self.config.webapp_url = normalized
+        self._allowed_origin = _parse_origin(normalized)
+        return normalized
+
+    @property
+    def standalone_port(self) -> int:
+        return self._standalone_port
+
+    @property
+    def standalone_error(self) -> str:
+        return self._standalone_error
+
+    async def start_standalone_server(self, host: str = "127.0.0.1", port: int = 30035) -> bool:
+        """Inicia un servidor aiohttp aislado solo para la Mini App (sin exponer /dl/ ni /agent/)."""
+        if not self.is_enabled():
+            logger.info("Servidor aislado Mini App omitido (WEBAPP_ENABLED=0).")
+            return False
+        if not (1 <= int(port) <= 65535):
+            self._standalone_error = f"Puerto inválido para Mini App: {port}"
+            logger.warning("%s", self._standalone_error)
+            return False
+
+        target_port = int(port)
+        protected_ports = set()
+        dl_port = int(getattr(self.config, "direct_link_port", 0) or 0)
+        if dl_port > 0:
+            protected_ports.add(dl_port)
+        env_srv_port = os.getenv("SERVER_PORT", "").strip()
+        if env_srv_port.isdigit():
+            protected_ports.add(int(env_srv_port))
+        if target_port in protected_ports:
+            self._standalone_error = (
+                f"WEBAPP_PORT ({target_port}) coincide con el puerto principal de /ls; "
+                "elige un puerto distinto (ej. 30035)."
+            )
+            logger.warning("%s", self._standalone_error)
+            return False
+
+        if self._standalone_runner is not None:
+            return True
+
+        app = web.Application()
+
+        async def _webapp_health(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {"status": "ok", "service": "webapp", "port": self._standalone_port or target_port},
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+        async def _root_redirect(_request: web.Request) -> web.Response:
+            return web.Response(
+                status=302,
+                headers={"Location": "/webapp", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+        app.router.add_get("/health", _webapp_health)
+        app.router.add_get("/", _root_redirect)
+        self.register_routes(app)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        bind_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+        site = web.TCPSite(runner, host=bind_host, port=target_port)
+        try:
+            await site.start()
+        except OSError as exc:
+            self._standalone_error = f"No se pudo enlazar Mini App en {bind_host}:{target_port}: {exc}"
+            logger.warning("%s", self._standalone_error)
+            try:
+                await runner.cleanup()
+            except Exception as cleanup_exc:
+                logger.warning("Error limpiando AppRunner de Mini App: %s", cleanup_exc)
+            return False
+
+        self._standalone_runner = runner
+        self._standalone_site = site
+        self._standalone_port = target_port
+        self._standalone_error = ""
+        logger.info("Servidor aislado Mini App activo en %s:%s (separado de /ls).", bind_host, target_port)
+        return True
+
+    async def stop_standalone_server(self) -> None:
+        runner = self._standalone_runner
+        self._standalone_runner = None
+        self._standalone_site = None
+        self._standalone_port = 0
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception as exc:
+                logger.warning("Error deteniendo servidor aislado Mini App: %s", exc)
 
     def register_routes(self, app: web.Application) -> None:
         """Registra las rutas /webapp/api/* (lectura, acciones controladas y SSE) en aiohttp."""

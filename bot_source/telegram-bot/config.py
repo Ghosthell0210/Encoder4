@@ -341,6 +341,11 @@ class BotConfig:
     webapp_initdata_max_age: int = 3600
     webapp_dist_dir: str = ""
     webapp_menu_button_text: str = "HydroCompress"
+    webapp_host: str = "127.0.0.1"
+    webapp_port: int = 0
+    webapp_cloudflared_enabled: bool = False
+    webapp_cloudflared_token: str = ""
+    webapp_cloudflared_bin: str = ""
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -443,6 +448,19 @@ class BotConfig:
         webapp_initdata_max_age = max(60, min(86400, _env_int("WEBAPP_INITDATA_MAX_AGE", 3600)))
         webapp_dist_dir = _env_str("WEBAPP_DIST_DIR")
         webapp_menu_button_text = (_env_str("WEBAPP_MENU_BUTTON_TEXT", "HydroCompress") or "HydroCompress")[:32]
+        webapp_host = _env_str("WEBAPP_HOST", "127.0.0.1") or "127.0.0.1"
+        raw_webapp_port = _env_str("WEBAPP_PORT")
+        webapp_port = 0
+        if raw_webapp_port and raw_webapp_port.lower() not in {"0", "off", "none", "auto"}:
+            try:
+                parsed_wp = int(raw_webapp_port)
+                if 1 <= parsed_wp <= 65535:
+                    webapp_port = parsed_wp
+            except ValueError:
+                webapp_port = 0
+        webapp_cloudflared_enabled = _env_bool("WEBAPP_CLOUDFLARED_ENABLED", False)
+        webapp_cloudflared_token = _env_str("WEBAPP_CLOUDFLARED_TOKEN")
+        webapp_cloudflared_bin = _env_str("WEBAPP_CLOUDFLARED_BIN")
 
         return cls(
             api_id=api_id,
@@ -503,6 +521,11 @@ class BotConfig:
             webapp_initdata_max_age=webapp_initdata_max_age,
             webapp_dist_dir=webapp_dist_dir,
             webapp_menu_button_text=webapp_menu_button_text,
+            webapp_host=webapp_host,
+            webapp_port=webapp_port,
+            webapp_cloudflared_enabled=webapp_cloudflared_enabled,
+            webapp_cloudflared_token=webapp_cloudflared_token,
+            webapp_cloudflared_bin=webapp_cloudflared_bin,
         )
 
 

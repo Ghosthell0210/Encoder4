@@ -8,7 +8,9 @@ import os
 import platform
 import re
 import shutil
+import socket
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable
@@ -25,6 +27,7 @@ _TRYCLOUDFLARE_RE = re.compile(r"https://([a-z0-9][a-z0-9-]{2,80}\.trycloudflare
 _CLOUDFLARED_BASE_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download"
 _DOWNLOAD_TIMEOUT_SEC = 120.0
 _STOP_TIMEOUT_SEC = 5.0
+_ALLOWED_PROTOCOLS = frozenset({"http2", "quic", "auto"})
 
 
 def extract_trycloudflare_url(line: str) -> str | None:
@@ -103,16 +106,39 @@ def _validate_local_target_url(raw_url: str) -> str:
     return f"http://{host}:{port}"
 
 
-class WebAppTunnelManager:
-    """Administra un proceso cloudflared (Quick Tunnel o túnel con token) sin requerir root."""
+def _resolve_hostname_sync(hostname: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+        return bool(infos)
+    except OSError:
+        return False
 
-    def __init__(self, config: Any) -> None:
+
+class WebAppTunnelManager:
+    """Administra y supervisa un proceso cloudflared (Quick Tunnel o túnel con token) sin root."""
+
+    def __init__(
+        self,
+        config: Any,
+        *,
+        dns_wait_timeout_sec: float = 12.0,
+        restart_backoff_base_sec: float = 5.0,
+        restart_backoff_max_sec: float = 45.0,
+    ) -> None:
         self.config = config
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._supervisor_task: asyncio.Task[None] | None = None
         self._url_ready = asyncio.Event()
+        self._edge_connected = asyncio.Event()
+        self._stopping = False
         self._public_url: str = ""
         self._last_error: str = ""
+        self._last_exit_code: int | None = None
+        self._restart_count: int = 0
+        self._dns_wait_timeout_sec = max(0.0, float(dns_wait_timeout_sec))
+        self._restart_backoff_base_sec = max(0.05, float(restart_backoff_base_sec))
+        self._restart_backoff_max_sec = max(self._restart_backoff_base_sec, float(restart_backoff_max_sec))
 
     @property
     def public_url(self) -> str:
@@ -123,8 +149,20 @@ class WebAppTunnelManager:
         return self._last_error
 
     @property
+    def last_exit_code(self) -> int | None:
+        return self._last_exit_code
+
+    @property
+    def restart_count(self) -> int:
+        return self._restart_count
+
+    @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    def _selected_protocol(self) -> str:
+        raw = str(getattr(self.config, "webapp_cloudflared_protocol", "http2") or "http2").strip().lower()
+        return raw if raw in _ALLOWED_PROTOCOLS else "http2"
 
     def _resolve_existing_binary(self) -> Path | None:
         custom = str(getattr(self.config, "webapp_cloudflared_bin", "") or "").strip()
@@ -157,36 +195,64 @@ class WebAppTunnelManager:
         logger.info("Descargando binario cloudflared en %s (sin root)...", dest)
         return await asyncio.to_thread(_download_binary_sync, url, dest)
 
-    async def start(
+    async def _check_dns_ready(self, hostname: str) -> bool:
+        return await asyncio.to_thread(_resolve_hostname_sync, hostname)
+
+    async def _wait_until_url_reachable(self, proc: asyncio.subprocess.Process, public_url: str) -> bool:
+        """Espera brevemente conexión edge o propagación DNS antes de anunciar el túnel Quick."""
+        if self._dns_wait_timeout_sec <= 0:
+            return proc.returncode is None
+        parsed = urlparse(public_url)
+        hostname = str(parsed.hostname or "").strip()
+        deadline = time.monotonic() + self._dns_wait_timeout_sec
+        dns_ok = False
+        while time.monotonic() < deadline:
+            if self._stopping or proc.returncode is not None:
+                return False
+            if hostname and await self._check_dns_ready(hostname):
+                dns_ok = True
+                break
+            if self._edge_connected.is_set() and (deadline - time.monotonic()) <= max(0.0, self._dns_wait_timeout_sec - 2.0):
+                # Si la conexión edge está registrada pero el resolver local tarda, dejamos margen de 2s.
+                await asyncio.sleep(0.5)
+                if hostname and await self._check_dns_ready(hostname):
+                    dns_ok = True
+                break
+            await asyncio.sleep(0.5)
+        if proc.returncode is not None or self._stopping:
+            return False
+        if not dns_ok and hostname:
+            logger.warning(
+                "El subdominio %s aún no resuelve en DNS local tras %.0fs; "
+                "si persiste NXDOMAIN revisa la conexión edge de cloudflared.",
+                hostname,
+                self._dns_wait_timeout_sec,
+            )
+        return True
+
+    async def _spawn_once(
         self,
-        local_url: str,
+        bin_path: Path,
+        target_url: str,
         *,
         on_url_ready: Callable[[str], Awaitable[None]] | None = None,
     ) -> bool:
-        if self.is_running:
-            return True
-        target_url = _validate_local_target_url(local_url)
         token = str(getattr(self.config, "webapp_cloudflared_token", "") or "").strip()
+        protocol = self._selected_protocol()
         self._url_ready = asyncio.Event()
+        self._edge_connected = asyncio.Event()
         self._public_url = ""
-        self._last_error = ""
-
-        try:
-            bin_path = await self.ensure_binary()
-        except Exception as exc:
-            self._last_error = redact_secrets(str(exc))
-            logger.warning("No se pudo preparar cloudflared; el bot y /ls seguirán activos: %s", self._last_error)
-            return False
 
         env = dict(os.environ)
+        proto_args = ["--protocol", protocol] if protocol in {"http2", "quic"} else []
         if token:
             # El token se entrega por variable de entorno (nunca por argv ni logs).
             env["TUNNEL_TOKEN"] = token
-            cmd = [str(bin_path), "tunnel", "--no-autoupdate", "run"]
-            mode_label = "túnel con token"
+            cmd = [str(bin_path), "tunnel", "--no-autoupdate", *proto_args, "run"]
+            mode_label = f"túnel con token (protocolo={protocol})"
         else:
-            cmd = [str(bin_path), "tunnel", "--no-autoupdate", "--url", target_url]
-            mode_label = "Quick Tunnel gratuito (trycloudflare.com)"
+            cmd = [str(bin_path), "tunnel", "--no-autoupdate", *proto_args, "--url", target_url]
+            mode_label = f"Quick Tunnel gratuito (trycloudflare.com, protocolo={protocol})"
 
         try:
             self._proc = await asyncio.create_subprocess_exec(
@@ -200,7 +266,7 @@ class WebAppTunnelManager:
             logger.warning("No se pudo lanzar cloudflared: %s", self._last_error)
             return False
 
-        logger.info("cloudflared iniciado (%s -> %s).", mode_label, target_url)
+        logger.info("cloudflared iniciado (pid=%s, %s -> %s).", getattr(self._proc, "pid", "?"), mode_label, target_url)
         if token:
             configured_url = str(getattr(self.config, "webapp_url", "") or "").strip()
             if configured_url:
@@ -215,6 +281,85 @@ class WebAppTunnelManager:
         self._reader_task = asyncio.create_task(self._read_output(self._proc, on_url_ready=on_url_ready, named=bool(token)))
         return True
 
+    async def start(
+        self,
+        local_url: str,
+        *,
+        on_url_ready: Callable[[str], Awaitable[None]] | None = None,
+    ) -> bool:
+        if self.is_running:
+            return True
+        target_url = _validate_local_target_url(local_url)
+        self._stopping = False
+        self._last_error = ""
+        self._last_exit_code = None
+
+        try:
+            bin_path = await self.ensure_binary()
+        except Exception as exc:
+            self._last_error = redact_secrets(str(exc))
+            logger.warning("No se pudo preparar cloudflared; el bot y /ls seguirán activos: %s", self._last_error)
+            return False
+
+        if not await self._spawn_once(bin_path, target_url, on_url_ready=on_url_ready):
+            return False
+
+        self._supervisor_task = asyncio.create_task(
+            self._supervise(bin_path, target_url, on_url_ready=on_url_ready)
+        )
+        return True
+
+    async def _supervise(
+        self,
+        bin_path: Path,
+        target_url: str,
+        *,
+        on_url_ready: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        backoff = self._restart_backoff_base_sec
+        try:
+            while not self._stopping:
+                proc = self._proc
+                if proc is None:
+                    break
+                rc = await proc.wait()
+                self._last_exit_code = rc
+                if self._stopping:
+                    break
+                reader = self._reader_task
+                self._reader_task = None
+                if reader is not None and not reader.done():
+                    try:
+                        await asyncio.wait_for(reader, timeout=2.0)
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass
+                    except Exception as exc:
+                        logger.warning("Error finalizando lector de cloudflared: %s", redact_secrets(str(exc)))
+                self._proc = None
+                self._public_url = ""
+                self._url_ready.clear()
+                self._edge_connected.clear()
+                self._last_error = f"cloudflared finalizó inesperadamente (código={rc})"
+                logger.warning(
+                    "Proceso cloudflared cayó o se desconectó (código=%s); reiniciando túnel en %.1fs...",
+                    rc,
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+                if self._stopping:
+                    break
+                self._restart_count += 1
+                if await self._spawn_once(bin_path, target_url, on_url_ready=on_url_ready):
+                    backoff = self._restart_backoff_base_sec
+                else:
+                    backoff = min(self._restart_backoff_max_sec, backoff * 2.0)
+                    await asyncio.sleep(backoff)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._last_error = redact_secrets(str(exc))
+            logger.warning("Supervisor de cloudflared detenido por error: %s", self._last_error)
+
     async def _read_output(
         self,
         proc: asyncio.subprocess.Process,
@@ -225,44 +370,73 @@ class WebAppTunnelManager:
         stream = proc.stdout
         if stream is None:
             return
+        pending_announce: asyncio.Task[None] | None = None
         try:
             while True:
                 raw_line = await stream.readline()
                 if not raw_line:
+                    if not self._stopping:
+                        logger.warning("Flujo de salida de cloudflared cerrado (EOF); verificando estado del proceso.")
                     break
                 line = redact_secrets(raw_line.decode("utf-8", errors="replace").strip())
                 if not line:
                     continue
+                upper = line.upper()
+                if "REGISTERED TUNNEL CONNECTION" in upper:
+                    self._edge_connected.set()
+                    logger.info("cloudflared conectado al borde de Cloudflare.")
                 if not named and not self._public_url:
                     detected = extract_trycloudflare_url(line)
                     if detected:
                         self._public_url = detected
-                        self._url_ready.set()
-                        logger.info("Túnel HTTPS Mini App listo: %s/webapp", detected)
-                        if on_url_ready is not None:
-                            try:
-                                await on_url_ready(detected)
-                            except Exception as cb_exc:
-                                logger.warning("Error en callback on_url_ready: %s", redact_secrets(str(cb_exc)))
-                elif any(tag in line.upper() for tag in ("ERR ", "ERROR", "WRN ")):
+
+                        async def _announce_when_ready(url_found: str) -> None:
+                            ok = await self._wait_until_url_reachable(proc, url_found)
+                            if not ok or self._stopping or self._proc is not proc:
+                                return
+                            self._url_ready.set()
+                            logger.info("Túnel HTTPS Mini App listo: %s/webapp", url_found)
+                            if on_url_ready is not None:
+                                try:
+                                    await on_url_ready(url_found)
+                                except Exception as cb_exc:
+                                    logger.warning("Error en callback on_url_ready: %s", redact_secrets(str(cb_exc)))
+
+                        pending_announce = asyncio.create_task(_announce_when_ready(detected))
+                        continue
+                if any(tag in upper for tag in ("FTL ", "ERR ", "ERROR", "WRN ", "FAILED", "UNREGISTERED")):
                     logger.warning("cloudflared: %s", line[:240])
         except asyncio.CancelledError:
+            if pending_announce is not None and not pending_announce.done():
+                pending_announce.cancel()
             raise
         except Exception as exc:
             self._last_error = redact_secrets(str(exc))
             logger.warning("Error leyendo salida de cloudflared: %s", self._last_error)
 
     async def wait_for_url(self, timeout_sec: float = 30.0) -> str:
-        if self._public_url:
+        if self._url_ready.is_set() and self._public_url:
             return self._public_url
         try:
             await asyncio.wait_for(self._url_ready.wait(), timeout=max(1.0, float(timeout_sec)))
         except TimeoutError:
-            logger.warning("cloudflared no devolvió URL HTTPS en %.0fs.", timeout_sec)
+            logger.warning("cloudflared no devolvió URL HTTPS lista en %.0fs.", timeout_sec)
             return ""
         return self._public_url
 
     async def stop(self) -> None:
+        self._stopping = True
+        sup = self._supervisor_task
+        self._supervisor_task = None
+        if sup is not None and not sup.done():
+            sup.cancel()
+            try:
+                await sup
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("Error deteniendo supervisor de cloudflared: %s", exc)
+
         reader = self._reader_task
         self._reader_task = None
         if reader is not None and not reader.done():
@@ -276,6 +450,7 @@ class WebAppTunnelManager:
 
         proc = self._proc
         self._proc = None
+        self._public_url = ""
         if proc is None or proc.returncode is not None:
             return
         try:

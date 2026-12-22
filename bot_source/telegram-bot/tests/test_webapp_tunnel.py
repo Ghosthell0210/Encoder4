@@ -201,6 +201,7 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
             "WEBAPP_CLOUDFLARED_ENABLED": "1",
             "WEBAPP_CLOUDFLARED_TOKEN": "SECRET_CF_TOKEN_DO_NOT_LOG",
             "WEBAPP_CLOUDFLARED_BIN": "/opt/bin/cloudflared",
+            "WEBAPP_CLOUDFLARED_PROTOCOL": "http2",
         }
         with patch.dict(os.environ, env, clear=True):
             cfg = BotConfig.from_env()
@@ -210,6 +211,10 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
         self.assertTrue(cfg.webapp_cloudflared_enabled)
         self.assertEqual(cfg.webapp_cloudflared_token, "SECRET_CF_TOKEN_DO_NOT_LOG")
         self.assertEqual(cfg.webapp_cloudflared_bin, "/opt/bin/cloudflared")
+        self.assertEqual(cfg.webapp_cloudflared_protocol, "http2")
+
+        with patch.dict(os.environ, {**env, "WEBAPP_CLOUDFLARED_PROTOCOL": "invalid"}, clear=True):
+            self.assertEqual(BotConfig.from_env().webapp_cloudflared_protocol, "http2")
 
     def test_standalone_server_isolation_collision_block_and_dynamic_cors(self) -> None:
         async def _run() -> None:
@@ -257,9 +262,10 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                     self.assertIn("/webapp/api/me", paths)
                     self.assertFalse(any(p.startswith("/dl/") or p.startswith("/agent/") for p in paths))
 
-                # Actualización dinámica de origen CORS
-                norm = api.set_allowed_origin("https://test-mini.trycloudflare.com/")
-                self.assertEqual(norm, "https://test-mini.trycloudflare.com")
+                # Actualización dinámica de origen CORS (incluyendo URL directa /webapp)
+                norm = api.set_allowed_origin("https://test-mini.trycloudflare.com/webapp")
+                self.assertEqual(norm, "https://test-mini.trycloudflare.com/webapp")
+                self.assertEqual(cfg.webapp_url, "https://test-mini.trycloudflare.com/webapp")
                 req_ok = types.SimpleNamespace(headers={"Origin": "https://test-mini.trycloudflare.com"})
                 req_bad = types.SimpleNamespace(headers={"Origin": "https://evil.example.com"})
                 self.assertEqual(api._cors_origin(req_ok), "https://test-mini.trycloudflare.com")
@@ -313,14 +319,19 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                     bin_dir=tmp_path,
                     webapp_cloudflared_bin=str(fake_bin),
                     webapp_cloudflared_token="",
+                    webapp_cloudflared_protocol="http2",
                     webapp_url="",
                 )
-                mgr = WebAppTunnelManager(cfg_quick)
+                mgr = WebAppTunnelManager(cfg_quick, dns_wait_timeout_sec=0.0)
                 started = await mgr.start("http://127.0.0.1:30035", on_url_ready=_on_ready)
                 self.assertTrue(started)
                 url = await mgr.wait_for_url(timeout_sec=5.0)
                 self.assertEqual(url, "https://hydro-quick-99.trycloudflare.com")
                 self.assertEqual(received, ["https://hydro-quick-99.trycloudflare.com"])
+                await asyncio.sleep(0.1)
+                info_q = json.loads(report_file.read_text(encoding="utf-8"))
+                self.assertIn("--protocol", info_q["argv"])
+                self.assertIn("http2", info_q["argv"])
                 await mgr.stop()
                 self.assertFalse(mgr.is_running)
 
@@ -330,12 +341,13 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                     bin_dir=tmp_path,
                     webapp_cloudflared_bin=str(fake_bin),
                     webapp_cloudflared_token=secret_tok,
-                    webapp_url="https://mini.midominio.com",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="https://mini.midominio.com/webapp",
                 )
-                mgr_n = WebAppTunnelManager(cfg_named)
+                mgr_n = WebAppTunnelManager(cfg_named, dns_wait_timeout_sec=0.0)
                 started_n = await mgr_n.start("http://127.0.0.1:30035")
                 self.assertTrue(started_n)
-                self.assertEqual(await mgr_n.wait_for_url(timeout_sec=5.0), "https://mini.midominio.com")
+                self.assertEqual(await mgr_n.wait_for_url(timeout_sec=5.0), "https://mini.midominio.com/webapp")
                 await asyncio.sleep(0.15)
                 await mgr_n.stop()
                 self.assertFalse(mgr_n.is_running)
@@ -343,6 +355,64 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                 info = json.loads(report_file.read_text(encoding="utf-8"))
                 self.assertTrue(info["has_token_env"])
                 self.assertNotIn(secret_tok, " ".join(info["argv"]))
+
+                # 3. Caída inesperada + espera DNS + reinicio automático con nueva URL
+                counter_file = tmp_path / "run_count.txt"
+                crash_bin = tmp_path / "cloudflared_crash_then_ok"
+                crash_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import pathlib, signal, sys, time\n"
+                    f"cf = pathlib.Path({str(counter_file)!r})\n"
+                    "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+                    "cf.write_text(str(n))\n"
+                    "if n == 1:\n"
+                    "    print('INF | https://dead-first-11.trycloudflare.com |', flush=True)\n"
+                    "    print('FTL failed to register edge connection', flush=True)\n"
+                    "    sys.exit(1)\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF | https://alive-second-22.trycloudflare.com |', flush=True)\n"
+                    "print('INF Registered tunnel connection connIndex=0', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                crash_bin.chmod(crash_bin.stat().st_mode | stat.S_IXUSR)
+
+                urls_seen: list[str] = []
+
+                async def _on_restarted(u: str) -> None:
+                    urls_seen.append(u)
+
+                cfg_sup = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_cloudflared_bin=str(crash_bin),
+                    webapp_cloudflared_token="",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="",
+                )
+                mgr_sup = WebAppTunnelManager(
+                    cfg_sup,
+                    dns_wait_timeout_sec=3.0,
+                    restart_backoff_base_sec=0.1,
+                    restart_backoff_max_sec=0.2,
+                )
+
+                # La primera URL nunca resuelve en DNS y el proceso muere al instante; la segunda sí resuelve
+                async def _fake_dns(hostname: str) -> bool:
+                    return hostname == "alive-second-22.trycloudflare.com"
+
+                with patch.object(mgr_sup, "_check_dns_ready", side_effect=_fake_dns):
+                    self.assertTrue(await mgr_sup.start("http://127.0.0.1:30035", on_url_ready=_on_restarted))
+                    deadline = asyncio.get_running_loop().time() + 6.0
+                    while "https://alive-second-22.trycloudflare.com" not in urls_seen and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.05)
+
+                self.assertEqual(urls_seen, ["https://alive-second-22.trycloudflare.com"])
+                self.assertGreaterEqual(mgr_sup.restart_count, 1)
+                self.assertEqual(mgr_sup.last_exit_code, 1)
+                await mgr_sup.stop()
+                self.assertFalse(mgr_sup.is_running)
 
         asyncio.run(_run())
 

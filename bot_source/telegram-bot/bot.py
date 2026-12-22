@@ -560,8 +560,10 @@ async def main() -> None:
                 from core.webapp_telegram import sync_telegram_menu_button as _sync_menu_btn
 
                 async def _on_tunnel_url_ready(public_url: str) -> None:
+                    base_or_full = public_url.rstrip("/")
+                    target_webapp_url = base_or_full if base_or_full.endswith("/webapp") else f"{base_or_full}/webapp"
                     try:
-                        normalized = webapp_api.set_allowed_origin(public_url)
+                        normalized = webapp_api.set_allowed_origin(target_webapp_url)
                     except ValueError as url_exc:
                         logger.warning("URL del túnel rechazada por validación: %s", url_exc)
                         return
@@ -574,7 +576,7 @@ async def main() -> None:
                         try:
                             await app.send_message(
                                 owner_id,
-                                f"Mini App lista (HTTPS): {normalized}/webapp\n"
+                                f"Mini App lista (HTTPS): {normalized}\n"
                                 f"Botón de menú actualizado automáticamente.",
                             )
                         except Exception as notify_exc:

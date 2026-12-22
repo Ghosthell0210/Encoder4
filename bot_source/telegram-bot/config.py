@@ -346,6 +346,7 @@ class BotConfig:
     webapp_cloudflared_enabled: bool = False
     webapp_cloudflared_token: str = ""
     webapp_cloudflared_bin: str = ""
+    webapp_cloudflared_protocol: str = "http2"
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -461,6 +462,8 @@ class BotConfig:
         webapp_cloudflared_enabled = _env_bool("WEBAPP_CLOUDFLARED_ENABLED", False)
         webapp_cloudflared_token = _env_str("WEBAPP_CLOUDFLARED_TOKEN")
         webapp_cloudflared_bin = _env_str("WEBAPP_CLOUDFLARED_BIN")
+        raw_cf_proto = _env_str("WEBAPP_CLOUDFLARED_PROTOCOL", "http2").lower()
+        webapp_cloudflared_protocol = raw_cf_proto if raw_cf_proto in {"http2", "quic", "auto"} else "http2"
 
         return cls(
             api_id=api_id,
@@ -526,6 +529,7 @@ class BotConfig:
             webapp_cloudflared_enabled=webapp_cloudflared_enabled,
             webapp_cloudflared_token=webapp_cloudflared_token,
             webapp_cloudflared_bin=webapp_cloudflared_bin,
+            webapp_cloudflared_protocol=webapp_cloudflared_protocol,
         )
 
 

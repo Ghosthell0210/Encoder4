@@ -1,6 +1,10 @@
 node_modules/
 build/
 dist/
+!bot_source/telegram-bot/dist/
+!bot_source/telegram-bot/dist/**
+bot_source/telegram-bot/dist/assets/aistudio/
+bot_source/telegram-bot/dist/**/*.map
 coverage/
 .DS_Store
 *.log

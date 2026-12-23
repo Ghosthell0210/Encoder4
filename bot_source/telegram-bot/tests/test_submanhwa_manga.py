@@ -885,6 +885,56 @@ class TestSubmanhwaManga(unittest.TestCase):
             self.assertFalse(ffmpeg_bootstrap.is_patchright_available(tmp_p / "bin"))
             self.assertIsNone(ffmpeg_bootstrap.find_full_chromium_executable(tmp_p / "bin"))
 
+            # Chromium completo usa --headless=new sin --no-zygote en el intento principal,
+            # mientras headless-shell mantiene --headless y reserva --no-zygote como fallback
+            full_fake = tmp_p / "chromium-1248" / "chrome-linux64" / "chrome"
+            shell_fake = tmp_p / "chromium_headless_shell-1259" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+            full_attempts = ffmpeg_bootstrap._build_chromium_smoke_attempts(full_fake, tmp_p / "prof")
+            shell_attempts = ffmpeg_bootstrap._build_chromium_smoke_attempts(shell_fake, tmp_p / "prof")
+
+            self.assertIn("--headless=new", full_attempts[0][1])
+            self.assertNotIn("--no-zygote", full_attempts[0][1])
+            self.assertTrue(any(a.startswith("--user-data-dir=") for a in full_attempts[0][1]))
+            self.assertIn("--disable-crash-reporter", full_attempts[0][1])
+            self.assertIn("--headless", shell_attempts[0][1])
+            self.assertIn("--no-zygote", shell_attempts[1][1])
+
+            # Subproceso real que exige --headless=new y rechaza --no-zygote (fallaba con código viejo)
+            full_fake.parent.mkdir(parents=True, exist_ok=True)
+            full_fake.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--no-zygote' in args or '--headless' in args or '--headless=new' not in args:\n"
+                "    sys.stderr.write('unsupported legacy headless/no-zygote\\n')\n"
+                "    sys.exit(2)\n"
+                "print('<html><body></body></html>')\n",
+                encoding="utf-8",
+            )
+            full_fake.chmod(0o755)
+            smoke_env = ffmpeg_bootstrap.build_disk_safe_env(tmp_p / "bin")
+            self.assertEqual(smoke_env.get("DBUS_SESSION_BUS_ADDRESS"), "disabled:")
+            ok_full, msg_full = ffmpeg_bootstrap._smoke_test_chromium(full_fake, smoke_env, timeout_sec=5)
+            self.assertTrue(ok_full, msg_full)
+            self.assertIn("headless=new", msg_full)
+
+            # Subproceso real que se cuelga: TimeoutExpired debe reportar el motivo y stderr, nunca cortarse en '--dum'
+            hang_exe = tmp_p / "chromium-1248" / "chrome-linux64" / "chrome_hang"
+            hang_exe.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "sys.stderr.write('stuck waiting dbus\\n')\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(5)\n",
+                encoding="utf-8",
+            )
+            hang_exe.chmod(0o755)
+            ok_hang, msg_hang = ffmpeg_bootstrap._smoke_test_chromium(hang_exe, smoke_env, timeout_sec=1)
+            self.assertFalse(ok_hang)
+            self.assertIn("Timeout tras 1s", msg_hang)
+            self.assertIn("stuck waiting dbus", msg_hang)
+            self.assertNotIn("--dum", msg_hang)
+
 
 if __name__ == "__main__":
     unittest.main()

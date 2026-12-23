@@ -280,6 +280,7 @@ from core.ui_helpers import (
     build_youtube_search_keyboard,
     format_apk_ficha_caption,
     format_compucali_ficha_caption,
+    compute_bot_disk_snapshot,
     format_disk_usage_bar,
     format_help_card,
     format_home_card,
@@ -1623,9 +1624,21 @@ def register_user_handlers(
         pinned_cnt = sum(1 for e in all_entries if getattr(e, "is_pinned", False))
         disk_line = ""
         try:
-            du = shutil.disk_usage(config.workspace_dir)
-            bar = format_disk_usage_bar(int(du.used), int(du.total), width=10)
-            disk_line = f"├ **Disco:** `{bar}` · Libre: `{human_size(du.free)}`\n"
+            snap = compute_bot_disk_snapshot(
+                config,
+                config.workspace_dir,
+                workspace_bytes=ws_total_bytes,
+            )
+            bar = format_disk_usage_bar(int(snap["used_bytes"]), int(snap["total_bytes"]), width=10)
+            if snap["is_manual"]:
+                cap_note = " (tope host)" if snap["capped_by_host"] else ""
+                disk_line = (
+                    f"├ **Disco (límite bot):** `{bar}` · "
+                    f"Usado: `{human_size(snap['used_bytes'])} / {human_size(snap['total_bytes'])}` · "
+                    f"Libre: `{human_size(snap['free_bytes'])}{cap_note}`\n"
+                )
+            else:
+                disk_line = f"├ **Disco:** `{bar}` · Libre: `{human_size(snap['free_bytes'])}`\n"
         except OSError as exc:
             logger.warning("No se pudo consultar espacio libre en disco para /ls: %s", exc)
 
@@ -4072,7 +4085,8 @@ def register_user_handlers(
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "lsmodo", "pack", "zip", "rar", "7z", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
-                "seturl", "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
+                "seturl", "setduckdns", "webapptls", "tasas", "eltoque", "settasas",
+                "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
             ]
         )
     )

@@ -37,7 +37,7 @@ from core.archive_tools import (
 )
 from core.database import Database
 from core.error_classify import classify_download_error
-from core.error_dossier import record_error_entry
+from core.error_dossier import describe_user_error_sentence, record_error_entry
 from core.fast_transfer import FastTransferPool
 from core.ffmpeg_engine import (
     CompressionBloatedError,
@@ -3234,30 +3234,55 @@ class QueueManager:
                 if job.preferred_source_label
                 else ""
             )
-            err_card_text = (
-                f"❌ **Error en el trabajo `{job.job_id}`**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Archivo:** `{safe_code(job.filename, 46)}`"
-                f"{srv_failed_line}\n"
-                f"├ **Etapa:** `{safe_code(job.stage, 48)}`\n"
-                f"├ **Motivo:** `{err_category}` (`{'pasajero' if is_transient else 'definitivo'}`)"
-                f"{retry_hint_line}\n"
-                f"└ **Detalle:** `{err_clean}`"
+            user_reason = describe_user_error_sentence(
+                err_clean,
+                exc_type=type(exc).__name__,
+                category=err_category,
             )
+            owner_id = int(getattr(self.config, "owner_id", 0) or 0)
+            is_owner_job = bool(owner_id and int(getattr(job, "user_id", 0) or 0) == owner_id)
+            if is_owner_job:
+                err_card_text = (
+                    f"❌ **Error en el trabajo `{job.job_id}`**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(job.filename, 46)}`"
+                    f"{srv_failed_line}\n"
+                    f"├ **Resumen:** {user_reason}\n"
+                    f"├ **Etapa:** `{safe_code(job.stage, 48)}`\n"
+                    f"├ **Motivo:** `{err_category}` (`{'pasajero' if is_transient else 'definitivo'}`)"
+                    f"{retry_hint_line}\n"
+                    f"└ **Detalle:** `{err_clean}`"
+                )
+            else:
+                err_card_text = (
+                    f"❌ **No se pudo completar `{job.job_id}`**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{safe_code(job.filename, 46)}`"
+                    f"{srv_failed_line}"
+                    f"{retry_hint_line}\n"
+                    f"└ **Problema:** {user_reason}"
+                )
             if updater.message is not None:
                 await updater.update(
                     err_card_text,
                     reply_markup=retry_kb,
                     force=True,
                 )
-            elif retry_kb is not None and job.chat_id:
-                with contextlib.suppress(Exception):
+            elif job.chat_id:
+                try:
                     await safe_send_message(
                         self.client,
                         job.chat_id,
                         err_card_text,
                         reply_markup=retry_kb,
                         disable_web_page_preview=True,
+                    )
+                except Exception as notify_exc:
+                    logger.warning(
+                        "No se pudo notificar el error al chat %s (%s): %s",
+                        job.chat_id,
+                        job.job_id,
+                        notify_exc,
                     )
             if collector.has_issues:
                 report_path = collector.save_report(
@@ -3323,9 +3348,12 @@ class QueueManager:
             if failed_items or cancelled_cnt:
                 lines.append(f"├ **Fallidos/Cancelados:** `{len(failed_items)} fallidos · {cancelled_cnt} cancelados`")
                 for fit in failed_items[:6]:
-                    cat_tag = f"[{fit.error_category}] " if fit.error_category else ""
+                    fit_reason = describe_user_error_sentence(
+                        fit.error_summary,
+                        category=fit.error_category,
+                    )
                     lines.append(
-                        f"• `{safe_code(fit.job.filename, 34)}`: `{cat_tag}{safe_code(fit.error_summary, 70)}`"
+                        f"• `{safe_code(fit.job.filename, 34)}`: {fit_reason}"
                     )
             else:
                 lines.append("└ Todos los capítulos se descargaron y subieron en orden.")

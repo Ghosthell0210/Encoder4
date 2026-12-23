@@ -124,10 +124,12 @@ from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
 from sites.gatonplayseries import GatonplayseriesHandler
+from sites.ankergames_site import AnkerGamesHandler
 from sites.dodi_site import DodiRepacksHandler
 from sites.gamezfull_site import GamezfullHandler
 from sites.lacartoons_site import LaCartoonsHandler
 from sites.mega_mkv import MegaMkvHandler
+from sites.pivigames_site import PiviGamesHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
 from sites.xiansear import XiansearHandler
@@ -180,6 +182,8 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("users", "Gestionar lista blanca de acceso"),
     BotCommand("proxy", "Configurar o probar proxies web"),
     BotCommand("settasas", "Configurar Clave API de elTOQUE"),
+    BotCommand("setduckdns", "Configurar DuckDNS + HTTPS Mini App (30035)"),
+    BotCommand("webapptls", "Diagnosticar o probar HTTPS de la Mini App"),
     BotCommand("seturl", "URL pública para enlaces directos /ls"),
     BotCommand("setdump", "Canal puente para archivos 2–4 GB"),
     BotCommand("login", "Vincular cuenta Telegram (4 GB / Auto-Live)"),
@@ -433,6 +437,14 @@ async def main() -> None:
     webapp_tls_enabled = bool(getattr(config, "webapp_tls_enabled", False))
     webapp_port_cfg = int(getattr(config, "webapp_port", 0) or 0)
     if bool(getattr(config, "webapp_enabled", False)):
+        try:
+            from core.webapp_tls import inspect_webapp_env_preflight
+
+            wa_preflight = inspect_webapp_env_preflight(config)
+            for wa_issue in wa_preflight.get("issues") or []:
+                logger.warning("Preflight Mini App (.env): %s", wa_issue)
+        except Exception as pf_exc:
+            logger.warning("No se pudo ejecutar preflight de Mini App: %s", pf_exc)
         if webapp_port_cfg <= 0 and not direct_store.enabled:
             logger.warning(
                 "WEBAPP_ENABLED=1 pero DIRECT_LINK_ENABLED=0 y WEBAPP_PORT no está definido; "
@@ -472,6 +484,11 @@ async def main() -> None:
             except Exception as webapp_exc:
                 logger.warning("No se pudo inicializar la Mini App; el bot tradicional continuará activo: %s", webapp_exc)
 
+    webapp_runtime: dict[str, object] = {
+        "api": webapp_api,
+        "tls": None,
+        "tunnel": None,
+    }
     health_monitor = HealthMonitor(
         client=app,
         config=config,
@@ -489,6 +506,7 @@ async def main() -> None:
         on_restart_requested=_request_clean_restart,
         direct_store=direct_store,
         health_monitor=health_monitor,
+        webapp_runtime=webapp_runtime,
     )
     register_user_handlers(
         app,
@@ -530,6 +548,8 @@ async def main() -> None:
     register_site_handler(AnimeFLVHandler())
     register_site_handler(GamezfullHandler())
     register_site_handler(DodiRepacksHandler())
+    register_site_handler(PiviGamesHandler())
+    register_site_handler(AnkerGamesHandler())
     register_site_handler(LaCartoonsHandler())
 
     await direct_store.start()
@@ -670,10 +690,14 @@ async def main() -> None:
                         f"http://127.0.0.1:{tunnel_target_port}",
                         on_url_ready=_on_tunnel_url_ready,
                     )
+                    webapp_runtime["tunnel"] = webapp_tunnel
                 except Exception as tunnel_exc:
                     logger.warning("No se pudo iniciar túnel cloudflared; el bot y /ls seguirán activos: %s", tunnel_exc)
             else:
                 logger.warning("WEBAPP_CLOUDFLARED_ENABLED=1 pero no hay puerto HTTP de Mini App disponible para el túnel.")
+    webapp_runtime["api"] = webapp_api
+    webapp_runtime["tls"] = webapp_tls
+    webapp_runtime["tunnel"] = webapp_tunnel
     await queue_mgr.start()
     await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
@@ -818,12 +842,15 @@ async def main() -> None:
         await close_shared_compucalitv_sessions()
         await close_shared_megamkv_sessions()
         await close_shared_uploader_sessions()
-        if webapp_tls is not None:
-            await webapp_tls.stop()
-        if webapp_tunnel is not None:
-            await webapp_tunnel.stop()
-        if webapp_api is not None:
-            await webapp_api.stop_standalone_server()
+        active_tls = webapp_runtime.get("tls") or webapp_tls
+        active_tunnel = webapp_runtime.get("tunnel") or webapp_tunnel
+        active_wa_api = webapp_runtime.get("api") or webapp_api
+        if active_tls is not None:
+            await active_tls.stop()
+        if active_tunnel is not None:
+            await active_tunnel.stop()
+        if active_wa_api is not None:
+            await active_wa_api.stop_standalone_server()
         await direct_store.stop()
         await db.close()
         logger.info("Apagado limpio completado.")

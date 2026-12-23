@@ -230,6 +230,13 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
     )
     ff = str(config.bin_dir / "ffmpeg") if (config.bin_dir / "ffmpeg").is_file() else shutil.which("ffmpeg")
     fp = str(config.bin_dir / "ffprobe") if (config.bin_dir / "ffprobe").is_file() else shutil.which("ffprobe")
+    webapp_preflight: dict[str, Any] = {}
+    try:
+        from core.webapp_tls import inspect_webapp_env_preflight
+
+        webapp_preflight = inspect_webapp_env_preflight(config)
+    except Exception as exc:
+        logger.warning("Preflight Mini App no disponible en doctor: %s", exc)
     return {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "tmpdir": str(tmpdir),
@@ -246,6 +253,7 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
         "pw_root": str(pw_root),
         "pw_outside_tmp": pw_outside_tmp,
         "missing_so": missing_so,
+        "webapp_preflight": webapp_preflight,
     }
 
 
@@ -269,14 +277,23 @@ def format_doctor_report(doc: dict[str, Any]) -> str:
 
     missing_so = doc.get("missing_so") or []
     so_lbl = "OK" if not missing_so else f"Faltan {len(missing_so)} ({', '.join(missing_so[:5])})"
-    return (
-        "[DOCTOR PTERODACTYL]\n"
-        f"  Python / Disco       : v{doc['python']} · escritura={'OK' if doc['disk_writable'] else 'ERROR'}\n"
-        f"  TMPDIR fuera /tmp    : {'OK' if doc['tmp_outside_ram'] else 'AVISO'} ({doc['tmpdir']})\n"
-        f"  Binarios multimedia  : FFmpeg={_yn(doc['ffmpeg'])} · yt-dlp={_yn(doc['ytdlp'])} · 7zz={_yn(doc['sevenzip'])}\n"
-        f"  Paquetes clave       : TgCrypto={_yn(doc['tgcrypto'])} · curl-cffi={_yn(doc['curl_cffi'])} · MegaAES={_yn(doc['mega_crypto'])}\n"
-        f"  Playwright/Chromium  : pkg={_yn(doc['playwright_pkg'])} · exe={'OK' if doc['chromium_exe'] else 'FALTA'} · libs={so_lbl}"
-    )
+    lines = [
+        "[DOCTOR PTERODACTYL]",
+        f"  Python / Disco       : v{doc['python']} · escritura={'OK' if doc['disk_writable'] else 'ERROR'}",
+        f"  TMPDIR fuera /tmp    : {'OK' if doc['tmp_outside_ram'] else 'AVISO'} ({doc['tmpdir']})",
+        f"  Binarios multimedia  : FFmpeg={_yn(doc['ffmpeg'])} · yt-dlp={_yn(doc['ytdlp'])} · 7zz={_yn(doc['sevenzip'])}",
+        f"  Paquetes clave       : TgCrypto={_yn(doc['tgcrypto'])} · curl-cffi={_yn(doc['curl_cffi'])} · MegaAES={_yn(doc['mega_crypto'])}",
+        f"  Playwright/Chromium  : pkg={_yn(doc['playwright_pkg'])} · exe={'OK' if doc['chromium_exe'] else 'FALTA'} · libs={so_lbl}",
+    ]
+    wp = doc.get("webapp_preflight") or {}
+    if wp:
+        mode = str(wp.get("mode") or "disabled")
+        dist_lbl = "OK" if wp.get("dist_ready") else "FALTA"
+        port_lbl = str(wp.get("webapp_port") or "no_def")
+        issues = wp.get("issues") or []
+        issue_txt = f" | Avisos: {'; '.join(issues[:2])}" if issues else " | OK"
+        lines.append(f"  Mini App / TLS       : modo={mode} · puerto={port_lbl} · dist={dist_lbl}{issue_txt}")
+    return "\n".join(lines)
 
 
 class ModuleAuditor:

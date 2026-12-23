@@ -14,6 +14,15 @@ from hydrogram import Client, filters
 from hydrogram.enums import ParseMode
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from core.ankergames import (
+    AnkerDownloadOption,
+    AnkerPost,
+    AnkerSearchResult,
+    build_ankergames_filename,
+    fetch_ankergames_post,
+    is_ankergames_url,
+    search_ankergames,
+)
 from core.database import make_canonical_item_key
 from core.dodi_repacks import (
     DodiDownloadOption,
@@ -24,6 +33,7 @@ from core.dodi_repacks import (
     is_dodi_url,
     search_dodi_repacks,
 )
+from core.error_dossier import describe_user_error_sentence
 from core.ffmpeg_engine import CompressionOptions
 from core.gamezfull import (
     GamezfullDownloadOption,
@@ -33,6 +43,17 @@ from core.gamezfull import (
     fetch_gamezfull_post,
     is_gamezfull_url,
     search_gamezfull,
+)
+from core.pivigames import (
+    PiviDownloadOption,
+    PiviPost,
+    PiviSearchResult,
+    build_pivigames_filename,
+    fetch_pivigames_post,
+    is_pastevi_url,
+    is_pivigames_url,
+    resolve_pastevi_links,
+    search_pivigames,
 )
 from core.queue_manager import CompressionJob
 
@@ -58,21 +79,51 @@ def _item_source(item: Any) -> str:
     src = str(getattr(item, "source_site", "") or "").lower().strip()
     if src:
         return src
-    return "dodi" if is_dodi_url(str(getattr(item, "url", "") or "")) else "gamezfull"
+    raw_u = str(getattr(item, "url", "") or "")
+    if is_dodi_url(raw_u):
+        return "dodi"
+    if is_pivigames_url(raw_u):
+        return "pivigames"
+    if is_ankergames_url(raw_u):
+        return "ankergames"
+    return "gamezfull"
+
+
+_SOURCE_META: dict[str, tuple[str, str]] = {
+    "gamezfull": ("🎮", "Gamezfull"),
+    "dodi": ("💿", "DODI Repacks"),
+    "pivigames": ("🟣", "PiviGames"),
+    "ankergames": ("⚓", "AnkerGames"),
+}
+
+
+def _source_badge(src: str) -> str:
+    icon, lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
+    short_lbl = "DODI" if src == "dodi" else lbl
+    return f"{icon} {short_lbl}"
+
+
+def _source_display_name(src: str) -> str:
+    return _SOURCE_META.get(src, ("🎮", "Gamezfull"))[1]
 
 
 def _interleave_pc_results(
     gz_items: list[GamezfullSearchResult],
     dodi_items: list[DodiSearchResult],
+    pivi_items: list[PiviSearchResult] | None = None,
+    anker_items: list[AnkerSearchResult] | None = None,
     *,
     limit: int = 0,
-) -> list[GamezfullSearchResult | DodiSearchResult]:
+) -> list[Any]:
     max_results = int(limit or 0)
-    out: list[GamezfullSearchResult | DodiSearchResult] = []
+    buckets = [b for b in (gz_items, dodi_items, pivi_items or [], anker_items or []) if b]
+    if not buckets:
+        return []
+    out: list[Any] = []
     seen: set[str] = set()
-    max_len = max(len(gz_items), len(dodi_items))
+    max_len = max(len(b) for b in buckets)
     for i in range(max_len):
-        for bucket in (gz_items, dodi_items):
+        for bucket in buckets:
             if i >= len(bucket):
                 continue
             item = bucket[i]
@@ -88,13 +139,13 @@ def _interleave_pc_results(
 
 def _format_pcgames_search_summary(
     query: str,
-    results: list[GamezfullSearchResult | DodiSearchResult],
+    results: list[Any],
     page: int = 0,
     active_filter: str = "all",
 ) -> str:
     safe_q = html.escape(query or "")
     lines = [
-        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI Repacks)</b>",
+        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI + PiviGames + AnkerGames*)</b>",
         f"🔎 Búsqueda: <code>{safe_q}</code>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
@@ -113,8 +164,8 @@ def _format_pcgames_search_summary(
 
     for idx, item in enumerate(page_items, start=start_idx + 1):
         src = _item_source(item)
-        src_badge = "💿 DODI" if src == "dodi" else "🎮 Gamezfull"
-        rel = f" [{html.escape(item.release_tag)}]" if item.release_tag and src != "dodi" else ""
+        src_badge = _source_badge(src)
+        rel = f" [{html.escape(item.release_tag)}]" if item.release_tag and src == "gamezfull" else ""
         sz = f" · 📦 <b>{html.escape(item.size_text)}</b>" if item.size_text else ""
         safe_url = html.escape(item.url, quote=True)
         safe_title = html.escape(item.title)
@@ -126,7 +177,7 @@ def _format_pcgames_search_summary(
 
 def build_pcgames_search_keyboard(
     search_id: str,
-    results: list[GamezfullSearchResult | DodiSearchResult],
+    results: list[Any],
     page: int = 0,
     active_filter: str = "all",
 ) -> InlineKeyboardMarkup:
@@ -144,8 +195,14 @@ def build_pcgames_search_keyboard(
     rows: list[list[InlineKeyboardButton]] = []
     sources_present = {_item_source(it) for it in results}
     if len(sources_present) > 1 or active_filter != "all":
-        flt_defs = [("all", "Todos"), ("gamezfull", "🎮 Gamezfull"), ("dodi", "💿 DODI")]
-        flt_row = [
+        flt_defs = [
+            ("all", "Todos"),
+            ("gamezfull", "🎮 Gamezfull"),
+            ("dodi", "💿 DODI"),
+            ("pivigames", "🟣 Pivi"),
+            ("ankergames", "⚓ Anker"),
+        ]
+        flt_btns = [
             InlineKeyboardButton(
                 f"✓ {lbl}" if active_filter == f_key else lbl,
                 callback_data=f"pcgames:flt:{search_id}:{f_key}",
@@ -153,11 +210,14 @@ def build_pcgames_search_keyboard(
             for f_key, lbl in flt_defs
             if f_key == "all" or f_key in sources_present
         ]
-        if flt_row:
-            rows.append(flt_row)
+        for i in range(0, len(flt_btns), 3):
+            rows.append(flt_btns[i : i + 3])
 
     for disp_pos, (global_idx, item) in enumerate(page_items, start=start_idx + 1):
-        icon = "💿" if _item_source(item) == "dodi" else "🕹️"
+        src = _item_source(item)
+        icon = _SOURCE_META.get(src, ("🕹️", "Gamezfull"))[0]
+        if src == "gamezfull":
+            icon = "🕹️"
         short_title = item.title[:34] + ("…" if len(item.title) > 34 else "")
         rows.append([InlineKeyboardButton(f"{icon} {disp_pos}. {short_title}", callback_data=f"pcgames:sel:{search_id}:{global_idx}")])
 
@@ -179,10 +239,9 @@ def build_pcgames_search_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost) -> str:
+def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | AnkerPost) -> str:
     src = _item_source(details)
-    src_lbl = "DODI Repacks" if src == "dodi" else "Gamezfull"
-    icon = "💿" if src == "dodi" else "🎮"
+    icon, src_lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
     lines = [
         f"{icon} <b>{html.escape(details.title)}</b>",
         f"🌐 <b>Fuente:</b> {src_lbl}",
@@ -217,7 +276,7 @@ def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost) -> str:
 
 def build_pcgames_details_keyboard(
     details_id: str,
-    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption],
+    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption] | list[PiviDownloadOption] | list[AnkerDownloadOption],
     search_id: str = "",
     fallback_size: str = "",
 ) -> InlineKeyboardMarkup:
@@ -337,9 +396,19 @@ def register_pcgames_handlers(
         search_id: str = "",
         edit_msg: Message | None = None,
     ) -> None:
-        is_dodi = is_dodi_url(url)
-        site_lbl = "DODI Repacks" if is_dodi else "Gamezfull"
-        details = await (fetch_dodi_post(url) if is_dodi else fetch_gamezfull_post(url))
+        if is_dodi_url(url):
+            site_lbl = "DODI Repacks"
+            details = await fetch_dodi_post(url)
+        elif is_pivigames_url(url):
+            site_lbl = "PiviGames"
+            details = await fetch_pivigames_post(url)
+        elif is_ankergames_url(url):
+            site_lbl = "AnkerGames"
+            bin_d = getattr(config, "bin_dir", None) if config is not None else None
+            details = await fetch_ankergames_post(url, bin_dir=bin_d)
+        else:
+            site_lbl = "Gamezfull"
+            details = await fetch_gamezfull_post(url)
         if not details or not details.downloads:
             err_txt = f"❌ No se encontraron enlaces de descarga válidos para este juego en {site_lbl}."
             if edit_msg is not None:
@@ -387,8 +456,20 @@ def register_pcgames_handlers(
     async def _run_pcgames_search(message: Message, query: str) -> None:
         _cleanup_pcgames_caches()
         clean_q = " ".join((query or "").split()).strip()
-        if is_gamezfull_url(clean_q) or is_dodi_url(clean_q):
-            site_lbl = "DODI Repacks" if is_dodi_url(clean_q) else "Gamezfull"
+        if (
+            is_gamezfull_url(clean_q)
+            or is_dodi_url(clean_q)
+            or is_pivigames_url(clean_q)
+            or is_ankergames_url(clean_q)
+        ):
+            if is_dodi_url(clean_q):
+                site_lbl = "DODI Repacks"
+            elif is_pivigames_url(clean_q):
+                site_lbl = "PiviGames"
+            elif is_ankergames_url(clean_q):
+                site_lbl = "AnkerGames"
+            else:
+                site_lbl = "Gamezfull"
             status_msg = await message.reply_text(
                 f"🎮 <b>Cargando ficha del juego en {site_lbl}...</b>",
                 parse_mode=ParseMode.HTML,
@@ -398,9 +479,13 @@ def register_pcgames_handlers(
                 await _open_ficha_for_url(message, uid, clean_q, edit_msg=status_msg)
             except Exception as exc:
                 logger.exception("Error cargando URL %s: %s", site_lbl, exc)
+                uid_err = message.from_user.id if message.from_user else 0
+                is_owner = bool(config and getattr(config, "owner_id", 0) and uid_err == config.owner_id)
+                friendly = describe_user_error_sentence(str(exc), exc_type=type(exc).__name__)
+                detail_line = f"\nDetalle: <code>{html.escape(str(exc)[:180])}</code>" if is_owner else ""
                 await _safe_edit_panel(
                     status_msg,
-                    f"⚠️ Error al obtener ficha de {site_lbl}: <code>{html.escape(str(exc)[:180])}</code>",
+                    f"⚠️ No se pudo abrir la ficha de {site_lbl}.\n{html.escape(friendly)}{detail_line}",
                 )
             return
 
@@ -409,40 +494,50 @@ def register_pcgames_handlers(
             return
 
         status_msg = await message.reply_text(
-            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull y DODI Repacks...",
+            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull, DODI, PiviGames y AnkerGames...",
             parse_mode=ParseMode.HTML,
         )
         try:
-            gz_raw, dodi_raw = await asyncio.gather(
-                search_gamezfull(clean_q, limit=0),
-                search_dodi_repacks(clean_q, limit=0),
+            bin_d = getattr(config, "bin_dir", None) if config is not None else None
+            gz_raw, dodi_raw, pivi_raw, anker_raw = await asyncio.gather(
+                asyncio.wait_for(search_gamezfull(clean_q, limit=0), timeout=18.0),
+                asyncio.wait_for(search_dodi_repacks(clean_q, limit=0), timeout=18.0),
+                asyncio.wait_for(search_pivigames(clean_q, limit=15), timeout=18.0),
+                asyncio.wait_for(search_ankergames(clean_q, limit=8, bin_dir=bin_d), timeout=26.0),
                 return_exceptions=True,
             )
             gz_items: list[GamezfullSearchResult] = []
             dodi_items: list[DodiSearchResult] = []
+            pivi_items: list[PiviSearchResult] = []
+            anker_items: list[AnkerSearchResult] = []
             errs: list[str] = []
-            if isinstance(gz_raw, BaseException):
-                logger.warning("Búsqueda Gamezfull falló (%s): %s", clean_q[:40], gz_raw)
-                errs.append(f"Gamezfull: {str(gz_raw)[:80]}")
-            else:
-                gz_items = list(gz_raw or [])
-            if isinstance(dodi_raw, BaseException):
-                logger.warning("Búsqueda DODI Repacks falló (%s): %s", clean_q[:40], dodi_raw)
-                errs.append(f"DODI: {str(dodi_raw)[:80]}")
-            else:
-                dodi_items = list(dodi_raw or [])
+            for lbl, raw, target in (
+                ("Gamezfull", gz_raw, gz_items),
+                ("DODI", dodi_raw, dodi_items),
+                ("PiviGames", pivi_raw, pivi_items),
+                ("AnkerGames", anker_raw, anker_items),
+            ):
+                if isinstance(raw, BaseException):
+                    logger.warning("Búsqueda %s falló (%s): %s", lbl, clean_q[:40], raw)
+                    errs.append(f"{lbl}: {str(raw)[:80]}")
+                else:
+                    target.extend(list(raw or []))
 
-            results = _interleave_pc_results(gz_items, dodi_items, limit=0)
+            results = _interleave_pc_results(gz_items, dodi_items, pivi_items, anker_items, limit=0)
             if not results:
-                if errs and len(errs) == 2:
+                if errs and len(errs) >= 3:
+                    uid_err = message.from_user.id if message.from_user else 0
+                    is_owner = bool(config and getattr(config, "owner_id", 0) and uid_err == config.owner_id)
+                    friendly = describe_user_error_sentence(" · ".join(errs))
+                    detail_line = f"\n<code>{html.escape(' · '.join(errs))}</code>" if is_owner else ""
                     await _safe_edit_panel(
                         status_msg,
-                        f"⚠️ Error buscando juegos PC: <code>{html.escape(' · '.join(errs))}</code>",
+                        f"⚠️ Error buscando juegos PC.\n{html.escape(friendly)}{detail_line}",
                     )
                 else:
                     await _safe_edit_panel(
                         status_msg,
-                        f"❌ No se encontraron juegos de PC para <code>{html.escape(clean_q)}</code> en Gamezfull ni DODI Repacks.",
+                        f"❌ No se encontraron juegos de PC para <code>{html.escape(clean_q)}</code> en los catálogos disponibles.",
                     )
                 return
 
@@ -462,9 +557,10 @@ def register_pcgames_handlers(
             await _safe_edit_panel(status_msg, text, reply_markup=kb)
         except Exception as exc:
             logger.exception("Error en búsqueda PC Games: %s", exc)
+            friendly = describe_user_error_sentence(str(exc), exc_type=type(exc).__name__)
             await _safe_edit_panel(
                 status_msg,
-                f"⚠️ Error al buscar juegos de PC: <code>{html.escape(str(exc)[:180])}</code>",
+                f"⚠️ Error al buscar juegos de PC.\n{html.escape(friendly)}",
             )
 
     @app.on_message(filters.command(["pcgames", "dodi"]))
@@ -480,10 +576,10 @@ def register_pcgames_handlers(
 
         awaiting_pcgames_search_users.add(uid)
         await message.reply_text(
-            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI Repacks)</b>\n"
+            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + PiviGames + AnkerGames*)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Envía ahora el nombre del juego que deseas buscar (ej. <i>GTA V, Cyberpunk 2077, Resident Evil</i>) "
-            "o pega un enlace directo de Gamezfull o DODI Repacks.",
+            "o pega un enlace directo de Gamezfull, DODI, PiviGames o AnkerGames.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
@@ -559,7 +655,7 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Filtro inválido", show_alert=True)
                 return
             search_id = parts[2]
-            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi"} else "all"
+            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "pivigames", "ankergames"} else "all"
             s_ctx = pending_pcgames_searches.get(search_id)
             if not s_ctx:
                 await _safe_answer_cb(query, "Búsqueda expirada. Usa /pcgames de nuevo.", show_alert=True)
@@ -645,11 +741,14 @@ def register_pcgames_handlers(
                     edit_msg=loading_msg,
                 )
             except Exception as exc:
-                item_src = "DODI Repacks" if _item_source(item) == "dodi" else "Gamezfull"
+                item_src = _source_display_name(_item_source(item))
                 logger.exception("Error al obtener ficha PC Games (%s): %s", item_src, exc)
+                friendly = describe_user_error_sentence(str(exc), exc_type=type(exc).__name__)
+                is_owner = bool(config and getattr(config, "owner_id", 0) and uid == config.owner_id)
+                detail_line = f"\n<code>{html.escape(str(exc)[:180])}</code>" if is_owner else ""
                 await _safe_edit_panel(
                     loading_msg,
-                    f"⚠️ Error al obtener ficha de {item_src}: <code>{html.escape(str(exc)[:180])}</code>",
+                    f"⚠️ No se pudo obtener la ficha de {item_src}.\n{html.escape(friendly)}{detail_line}",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver a resultados", callback_data=f"pcgames:back:{search_id}")]]),
                 )
             return
@@ -731,7 +830,14 @@ def register_pcgames_handlers(
 
             try:
                 src_site = _item_source(details)
-                fname_fn = build_dodi_filename if src_site == "dodi" else build_gamezfull_filename
+                if src_site == "dodi":
+                    fname_fn = build_dodi_filename
+                elif src_site == "pivigames":
+                    fname_fn = build_pivigames_filename
+                elif src_site == "ankergames":
+                    fname_fn = build_ankergames_filename
+                else:
+                    fname_fn = build_gamezfull_filename
                 fname = fname_fn(
                     details.title,
                     release_tag=opt.release_tag or details.release_tag,
@@ -743,16 +849,105 @@ def register_pcgames_handlers(
                 is_photo_card = bool(getattr(query.message, "photo", None) or getattr(query.message, "caption", None) is not None)
                 dest_lbl = "💾 Servidor (/ls)" if save_to_server else "📥 Telegram"
                 pw_lbl = ", ".join(f"<code>{html.escape(p)}</code>" for p in details.passwords[:2])
+
+                status_target: Message | None = None
+                target_source_url = details.url
+                target_pref_url = opt.option_id
+                target_pref_label = opt.label
+                target_pref_provider = opt.provider
+
+                if src_site in {"pivigames", "ankergames"} and opt.urls:
+                    raw_target = opt.urls[0]
+                    if getattr(opt, "needs_browser_resolve", False) and is_pastevi_url(raw_target):
+                        resolving_txt = (
+                            f"🧩 <b>Resolviendo enlace protegido de pastevi.com...</b>\n\n"
+                            f"🎮 <b>{html.escape(details.title)}</b>\n"
+                            f"⏳ Esto puede tardar unos segundos mientras se verifica la protección anti-bot."
+                        )
+                        if is_photo_card and hasattr(query.message, "reply_text"):
+                            with contextlib.suppress(Exception):
+                                await query.message.edit_reply_markup(None)
+                            status_target = await query.message.reply_text(
+                                resolving_txt,
+                                parse_mode=ParseMode.HTML,
+                                disable_web_page_preview=True,
+                            )
+                        else:
+                            status_target = await _safe_edit_panel(query.message, resolving_txt)
+
+                        bin_d = getattr(config, "bin_dir", None) if config is not None else None
+                        resolved_urls, resolve_err = await resolve_pastevi_links(raw_target, bin_dir=bin_d)
+                        if not resolved_urls:
+                            friendly = describe_user_error_sentence(resolve_err or "cloudflare turnstile")
+                            safe_paste = html.escape(raw_target, quote=True)
+                            fail_txt = (
+                                f"⚠️ <b>No se pudo abrir pastevi.com automáticamente</b>\n"
+                                f"{html.escape(friendly)}\n\n"
+                                f"🔗 Puedes abrir el enlace manualmente: <a href=\"{safe_paste}\">Abrir pastevi</a>"
+                            )
+                            await _safe_edit_panel(
+                                status_target,
+                                fail_txt,
+                                reply_markup=InlineKeyboardMarkup(
+                                    [[InlineKeyboardButton("⬅️ Volver a opciones", callback_data=f"pcgames:nodec:{details_id}")]]
+                                ),
+                            )
+                            return
+                        if len(resolved_urls) > 1:
+                            # Añadir opciones resueltas a la ficha para que el usuario elija servidor
+                            existing_urls = {u for o in details.downloads for u in (o.urls or [])}
+                            added = 0
+                            for r_idx, r_url in enumerate(resolved_urls[:8], start=1):
+                                if r_url in existing_urls:
+                                    continue
+                                r_host = (r_url.split("/")[2] if "://" in r_url else "host").replace("www.", "")
+                                details.downloads.append(
+                                    PiviDownloadOption(
+                                        option_id=f"pivr_{secrets.token_hex(3)}",
+                                        provider=r_host.split(".")[0],
+                                        label=f"{r_host} #{r_idx}",
+                                        kind="single",
+                                        urls=[r_url],
+                                        part_count=1,
+                                        size_text=opt.size_text or details.size_text,
+                                        release_tag=details.release_tag,
+                                        needs_browser_resolve=False,
+                                    )
+                                )
+                                added += 1
+                            if added > 0:
+                                await _safe_edit_panel(
+                                    status_target,
+                                    f"✅ <b>Se resolvieron {len(resolved_urls)} enlaces de pastevi.com.</b>\nElige un servidor:",
+                                    reply_markup=build_pcgames_details_keyboard(
+                                        details_id,
+                                        details.downloads,
+                                        search_id=d_ctx.get("search_id", ""),
+                                        fallback_size=details.size_text,
+                                    ),
+                                )
+                                return
+                        target_source_url = resolved_urls[0]
+                        target_pref_url = resolved_urls[0]
+                        target_pref_label = opt.label.replace(" (resolver)", "")
+                        target_pref_provider = "auto"
+                    else:
+                        target_source_url = raw_target
+                        target_pref_url = raw_target
+                        target_pref_provider = "auto"
+
                 summary_txt = (
                     f"⏳ <b>Encolando descarga...</b>\n\n"
                     f"🎮 <b>{html.escape(details.title)}</b>\n"
-                    f"📥 Opción: <b>{html.escape(opt.label)}</b>\n"
+                    f"📥 Opción: <b>{html.escape(target_pref_label)}</b>\n"
                     f"📂 Destino: <b>{dest_lbl}</b>"
                 )
                 if pw_lbl:
                     summary_txt += f"\n🔑 Contraseñas RAR: {pw_lbl}"
 
-                if is_photo_card and hasattr(query.message, "reply_text"):
+                if status_target is not None:
+                    status_target = await _safe_edit_panel(status_target, summary_txt)
+                elif is_photo_card and hasattr(query.message, "reply_text"):
                     with contextlib.suppress(Exception):
                         await query.message.edit_reply_markup(None)
                     status_target = await query.message.reply_text(
@@ -772,11 +967,11 @@ def register_pcgames_handlers(
                     filename=fname,
                     preserve_filename=True,
                     options=opts,
-                    source_url=details.url,
+                    source_url=target_source_url,
                     action_kind="leech",
                     expect_video=False,
                     save_to_server=save_to_server,
-                    dedup_key=make_canonical_item_key(f"{details.url}#{opt.option_id}"),
+                    dedup_key=make_canonical_item_key(f"{details.url}#{target_pref_url}"),
                     poster_url=details.poster_url or "",
                     media_meta={
                         "title": details.title,
@@ -788,16 +983,16 @@ def register_pcgames_handlers(
                         "game_languages": ", ".join(details.languages or []),
                         "passwords": list(details.passwords or []),
                     },
-                    preferred_source_url=opt.option_id,
-                    preferred_source_label=opt.label,
-                    preferred_provider=opt.provider,
+                    preferred_source_url=target_pref_url,
+                    preferred_source_label=target_pref_label,
+                    preferred_provider=target_pref_provider,
                     strict_resolution=False,
                 )
                 pos = await queue_mgr.enqueue(job)
                 queued_txt = (
                     f"✅ <b>Juego añadido a la cola (#{pos})</b>\n\n"
                     f"🎮 <b>{html.escape(details.title)}</b>\n"
-                    f"📥 Opción: <b>{html.escape(opt.label)}</b>\n"
+                    f"📥 Opción: <b>{html.escape(target_pref_label)}</b>\n"
                     f"📂 Destino: <b>{dest_lbl}</b>\n"
                     f"🆔 Trabajo: <code>{job_id}</code>"
                 )
@@ -805,6 +1000,7 @@ def register_pcgames_handlers(
                     queued_txt += f"\n🔑 Contraseñas RAR: {pw_lbl}"
                 await _safe_edit_panel(status_target, queued_txt)
             except Exception as exc:
-                logger.exception("Error al encolar juego de Gamezfull: %s", exc)
-                await _safe_answer_cb(query, f"Error al encolar descarga: {str(exc)[:140]}", show_alert=True)
+                logger.exception("Error al encolar juego PC: %s", exc)
+                friendly = describe_user_error_sentence(str(exc), exc_type=type(exc).__name__)
+                await _safe_answer_cb(query, friendly[:180], show_alert=True)
             return

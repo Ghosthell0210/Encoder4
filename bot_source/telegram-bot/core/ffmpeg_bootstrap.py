@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -109,6 +110,8 @@ def build_disk_safe_env(bin_dir: Path | None = None) -> dict[str, str]:
     env["PLAYWRIGHT_SKIP_BROWSER_GC"] = "1"
     # Previene que Node.js (driver interno de Playwright) use /tmp
     env["npm_config_cache"] = str(npm_cache)
+    # Evita bloqueos de Chromium/GLib intentando conectar a D-Bus de sesión en contenedores
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "disabled:")
 
     lib_dirs = _pw_libs_dirs(base)
     if lib_dirs:
@@ -1076,33 +1079,125 @@ def _ensure_chromium_shared_libs(exe_path: Path, bin_dir: Path | None = None) ->
     return True, f"Librerías Chromium instaladas sin root en {pw_libs}"
 
 
-def _smoke_test_chromium(exe_path: Path, env: dict[str, str]) -> tuple[bool, str]:
-    """Comprueba que el binario Chromium realmente arranca en el contenedor."""
-    try:
-        res = subprocess.run(
+def _coerce_proc_text(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _build_chromium_smoke_attempts(exe_path: Path, profile_base: Path) -> list[tuple[str, list[str]]]:
+    """Construye intentos de arranque seguros en contenedor distinguiendo Chromium completo vs headless-shell."""
+    exe_str = str(exe_path)
+    low_str = exe_str.lower()
+    is_shell = "headless_shell" in low_str or "headless-shell" in exe_path.name.lower()
+
+    common_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-crash-reporter",
+        "--disable-breakpad",
+        "--disable-background-networking",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if is_shell:
+        p1 = profile_base / "p1"
+        p2 = profile_base / "p2"
+        p1.mkdir(parents=True, exist_ok=True)
+        p2.mkdir(parents=True, exist_ok=True)
+        return [
+            (
+                "headless-shell",
+                [exe_str, "--headless", *common_args, f"--user-data-dir={p1}", "--dump-dom", "about:blank"],
+            ),
+            (
+                "headless-shell+no-zygote",
+                [exe_str, "--headless", *common_args, "--no-zygote", f"--user-data-dir={p2}", "--dump-dom", "about:blank"],
+            ),
+        ]
+
+    # Chromium completo (ej. Patchright chromium-1248): --headless=new sin --no-zygote evita bloqueos de arranque
+    p1 = profile_base / "full_p1"
+    p2 = profile_base / "full_p2"
+    p1.mkdir(parents=True, exist_ok=True)
+    p2.mkdir(parents=True, exist_ok=True)
+    return [
+        (
+            "headless=new",
             [
-                str(exe_path),
-                "--headless",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--no-zygote",
+                exe_str,
+                "--headless=new",
+                *common_args,
+                "--disable-features=Vulkan,Translate,BackForwardCache",
+                f"--user-data-dir={p1}",
                 "--dump-dom",
                 "about:blank",
             ],
-            env=env,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=18,
-        )
-        if res.returncode == 0 or "<html>" in (res.stdout or "").lower():
-            return True, "Chromium smoke-test OK"
-        err_tail = (res.stderr or res.stdout or "").strip().splitlines()
-        return False, " | ".join(err_tail[-3:])[:240]
-    except Exception as exc:
-        return False, str(exc)[:200]
+        ),
+        (
+            "headless=new+single-process",
+            [
+                exe_str,
+                "--headless=new",
+                *common_args,
+                "--single-process",
+                "--no-zygote",
+                "--disable-features=Vulkan,Translate,BackForwardCache",
+                f"--user-data-dir={p2}",
+                "--dump-dom",
+                "about:blank",
+            ],
+        ),
+    ]
+
+
+def _smoke_test_chromium(exe_path: Path, env: dict[str, str], *, timeout_sec: int = 22) -> tuple[bool, str]:
+    """Comprueba que el binario Chromium realmente arranca en el contenedor con captura clara de timeouts."""
+    run_env = dict(env or {})
+    run_env.setdefault("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+    tmp_parent = run_env.get("TMPDIR") or None
+    last_err = "sin detalle"
+
+    with tempfile.TemporaryDirectory(dir=tmp_parent, prefix="chr_smoke_") as tmp_dir:
+        attempts = _build_chromium_smoke_attempts(exe_path, Path(tmp_dir))
+        for label, cmd in attempts:
+            try:
+                res = subprocess.run(
+                    cmd,
+                    env=run_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+                if res.returncode == 0 or "<html>" in (res.stdout or "").lower():
+                    return True, f"Chromium smoke-test OK ({label})"
+                err_lines = [
+                    ln.strip()
+                    for ln in f"{res.stderr or ''}\n{res.stdout or ''}".splitlines()
+                    if ln.strip()
+                ]
+                tail = " | ".join(err_lines[-3:])[:200]
+                last_err = f"{label} rc={res.returncode}: {tail or 'sin salida'}"
+            except subprocess.TimeoutExpired as exc:
+                raw_tail = (
+                    _coerce_proc_text(getattr(exc, "stderr", None))
+                    + "\n"
+                    + _coerce_proc_text(getattr(exc, "stdout", None))
+                )
+                err_lines = [ln.strip() for ln in raw_tail.splitlines() if ln.strip()]
+                tail = " | ".join(err_lines[-3:])[:160]
+                last_err = f"Timeout tras {timeout_sec}s ({label}): {tail or 'proceso colgado sin stderr'}"
+            except Exception as exc:
+                last_err = f"{label}: {type(exc).__name__}: {str(exc)[:180]}"
+
+    return False, last_err[:240]
 
 
 def ensure_playwright_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:

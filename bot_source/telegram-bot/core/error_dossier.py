@@ -99,6 +99,59 @@ def classify_error_cause(
     return "Excepción interna o fallo inesperado durante la ejecución."
 
 
+def describe_user_error_sentence(
+    error_text: str,
+    *,
+    exc_type: str = "",
+    category: str = "",
+) -> str:
+    """Devuelve una sola oración clara en español para explicar el fallo a usuarios normales."""
+    low = f"{exc_type} {category} {error_text}".lower()
+    cat_low = str(category or "").strip().lower()
+
+    if any(k in low for k in ("chat_admin_required", "right_forbidden", "groupcall_forbidden", "groupcall", "videochat")):
+        if "login" in low or "sesión" in low or "session" in low:
+            return "Falta vincular la cuenta /login para gestionar o grabar la transmisión."
+        return "La cuenta vinculada no tiene permisos suficientes en el canal o grupo."
+    if "no hay cuenta" in low or ("/login" in low and ("falta" in low or "requiere" in low or "activa" in low)):
+        return "Se requiere vincular la cuenta de usuario (/login) para completar esta acción."
+    if any(k in low for k in ("po token", "botguard", "missing a po token", "sign in to confirm you", "not a bot", "bot detection", "youtube bloqueó")):
+        return "YouTube bloqueó temporalmente la descarga desde el servidor."
+    if any(k in low for k in ("cookies are no longer valid", "cookies expiraron", "cookies inválidas")):
+        return "La sesión de YouTube expiró y no se pudo completar la descarga."
+    if any(k in low for k in ("nsig extraction failed", "signature extraction failed", "unable to extract")):
+        return "YouTube cambió su reproductor temporalmente y la descarga no está disponible ahora."
+    if cat_low == "not_found" or any(k in low for k in ("404", "410", "not found", "no encontrado", "fue eliminado", "archivo eliminado", "eliminado", "gone", "expirado o inexistente", "transfer has expired", "enlace expiró", "enlace expiro")):
+        return "El archivo o enlace fue eliminado o ya no está disponible en el servidor."
+    if any(k in low for k in ("429", "too many requests", "floodwait", "flood_wait", "rate limit", "está saturado", "esta saturado", "demasiadas conexiones")):
+        return "El servidor limitó temporalmente las peticiones; intenta de nuevo en unos minutos."
+    if cat_low == "antibot" or any(k in low for k in ("403", "forbidden", "cloudflare", "turnstile", "just a moment", "anti-bot", "antibot", "captcha", "access denied", "verify you are human")):
+        return "El servidor bloqueó el acceso temporalmente por protección anti-bot."
+    if any(k in low for k in ("401", "unauthorized", "invalid token", "expired token")):
+        return "El enlace o permiso de acceso venció o no está autorizado."
+    if any(k in low for k in ("htmlinsteadof", "página html", "pagina html", "devolvió html", "devolvio html", "not a zip", "<!doctype html", "en lugar del archivo")):
+        return "El servidor devolvió una página web en lugar del archivo descargable."
+    if any(k in low for k in ("wrong password", "needs_password", "contraseña", "contrasena", "encrypted", "bad password")):
+        return "El archivo está protegido con contraseña o la clave no funcionó."
+    if any(k in low for k in ("missing_volume", "missing volume", "falta una parte", "falta parte", "next volume", ".part2", ".r00")):
+        return "El archivo multiparte está incompleto; falta alguna parte para extraerlo."
+    if any(k in low for k in ("corrupt", "dañado", "danado", "badzipfile", "truncated", "unexpected end", "moov atom", "descarga incompleta", "firma zip/apk")):
+        return "El archivo descargado parece dañado o incompleto."
+    if any(k in low for k in ("no space left", "espacio insuficiente", "enospc", "sin espacio")):
+        return "No hay suficiente espacio disponible en el bot para completar la operación."
+    if any(k in low for k in ("out of memory", "memoryerror", "killed", "sigkill", "oom")):
+        return "La tarea superó la memoria disponible y tuvo que detenerse."
+    if cat_low in {"dns", "timeout"} or any(k in low for k in ("timed out", "timeout", "tiempo límite", "tiempo limite", "gaierror", "dns", "name resolution", "connection reset", "connecterror", "ssl", "clientconnectorerror", "could not resolve host", "err_name_not_resolved")):
+        return "No se pudo conectar con el servidor o la descarga tardó demasiado en responder."
+    if cat_low == "no_players" or any(k in low for k in ("unsupported url", "sin fuentes disponibles", "sin streams", "sin servidores", "sin reproductor", "no se encontró el enlace directo", "no se encontro el enlace directo")):
+        return "No se encontró un enlace de descarga o reproductor válido en esta página."
+    if any(k in low for k in ("ffmpeg", "ffprobe", "rtmp", "broken pipe", "invalid data found")):
+        return "Hubo un problema al procesar o transmitir el video."
+    if any(k in low for k in ("torrent", "magnet")) and any(k in low for k in ("desactiv", "bloque", "disabled")):
+        return "Las descargas por torrent o magnet están desactivadas en el servidor."
+    return "Ocurrió un fallo inesperado al procesar tu solicitud; el dueño ya recibió el aviso técnico."
+
+
 def _prune_old_error_logs(logs_dir: Path, keep_days: int = _DEFAULT_RETENTION_DAYS) -> None:
     try:
         files = sorted(logs_dir.glob("errors_*.log"), key=lambda p: p.name, reverse=True)

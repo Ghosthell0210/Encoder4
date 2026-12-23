@@ -60,6 +60,7 @@ from core.ui_helpers import (
     safe_code,
     safe_edit_text,
     safe_reply_text,
+    safe_send_message,
 )
 from core.user_session import UserSessionManager
 from core.web_sniffer import clear_failed_dns_cache
@@ -207,8 +208,10 @@ def register_admin_handlers(
     on_restart_requested: Callable[[], Awaitable[None]] | None = None,
     direct_store: Any | None = None,
     health_monitor: HealthMonitor | None = None,
+    webapp_runtime: dict[str, Any] | None = None,
 ) -> None:
     """Registra todos los comandos y callbacks de administración exclusivos para OWNER_ID."""
+    _wa_runtime = webapp_runtime if webapp_runtime is not None else {}
 
     async def _is_owner(msg_or_cb: Message | CallbackQuery) -> bool:
         user = msg_or_cb.from_user
@@ -1061,6 +1064,172 @@ def register_admin_handlers(
             f"💾 **URL Pública Actualizada:** `{safe_code(norm, 96)}`\n"
             f"├ **Estado:** `{badge}` (`{ms} ms`)\n"
             f"└ **Detalle:** `{safe_code(detail, 140)}`",
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command(["setduckdns", "webapptls"]))
+    async def cmd_setduckdns(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        from core.webapp_tls import (
+            _sanitize_tls_text,
+            activate_duckdns_tls_runtime,
+            disable_duckdns_tls_runtime,
+            run_webapp_tls_diagnostics,
+        )
+
+        raw_text = str(getattr(message, "text", None) or "").strip()
+        parts = raw_text.split(None, 1)
+        arg = parts[1].strip() if len(parts) >= 2 else ""
+        tokens = arg.split() if arg else []
+
+        # Si trae token (3+ argumentos: dominio token email [ip]), borrar mensaje al instante
+        deleted_secret_msg = False
+        if len(tokens) >= 3 and hasattr(message, "delete"):
+            try:
+                await message.delete()
+                deleted_secret_msg = True
+            except Exception as del_exc:
+                logger.warning("No se pudo borrar el mensaje con token en /setduckdns: %s", del_exc)
+
+        if not arg or arg.lower() in {"status", "estado", "info", "test", "probar", "check"}:
+            run_live = arg.lower() in {"test", "probar", "check"}
+            wait = await safe_reply_text(
+                message,
+                "🧪 **Probando configuración DuckDNS + TLS y `.env`...**"
+                if run_live
+                else "🔎 **Inspeccionando configuración Mini App HTTPS (`.env`)...**",
+            )
+            diag = await run_webapp_tls_diagnostics(config, webapp_api=_wa_runtime.get("api"))
+            pf = diag["preflight"]
+            cert_lbl = (
+                f"✅ Válido ({pf['cert_days_left']}d)"
+                if pf.get("cert_valid") and pf.get("cert_days_left") is not None
+                else ("✅ Válido" if pf.get("cert_valid") else f"⚠️ {pf.get('cert_reason')}")
+            )
+            lines = [
+                "🔐 **Mini App HTTPS (DuckDNS + Let's Encrypt)**",
+                f"`{DIVIDER}`",
+                f"├ **Modo actual:** `{pf['mode']}` *(WEBAPP_ENABLED={'1' if pf['webapp_enabled'] else '0'})*",
+                f"├ **Puerto Mini App:** `{pf['webapp_port'] or 'no definido'}` *(/ls protegido en {pf['direct_link_port']})*",
+                f"├ **Dominio DuckDNS:** `{safe_code(pf['duckdns_domain'] or 'No configurado', 80)}`",
+                f"├ **Token DuckDNS:** `{pf['duckdns_token_masked'] or 'No configurado'}`",
+                f"├ **Correo ACME:** `{safe_code(pf['acme_email'] or 'No configurado', 80)}`",
+                f"├ **Frontend dist:** `{'✅ Compilado' if pf['dist_ready'] else '❌ Falta dist/index.html'}`",
+                f"├ **Certificado TLS:** `{cert_lbl}`",
+                f"├ **DNS IPv4:** `{'✅ ' + diag['dns_detail'] if diag['dns_ok'] else '⚠️ ' + diag['dns_detail']}`",
+            ]
+            if diag["listening_port"] > 0:
+                lines.append(f"├ **Servidor aislado:** `🟢 Activo en {diag['listening_port']}`")
+            if run_live and pf.get("tls_enabled"):
+                ext_badge = f"✅ {diag['external_detail']}" if diag["external_ok"] else f"⚠️ {diag['external_detail']}"
+                lines.append(f"├ **Prueba HTTPS externa:** `{safe_code(ext_badge, 120)}`")
+            if pf.get("issues"):
+                lines.append("├ **Diagnóstico `.env`:**")
+                for iss in pf["issues"][:4]:
+                    lines.append(f"│  • `{safe_code(iss, 140)}`")
+            lines.extend([
+                "└ **Uso:**",
+                "  • `/setduckdns tu-subdominio.duckdns.org TU_TOKEN tu@correo.com`",
+                "  • `/webapptls test` *(verificar DNS, certificado y HTTPS)*",
+                "  • `/setduckdns off` *(desactivar TLS DuckDNS sin tocar /ls)*",
+            ])
+            await safe_edit_text(wait, "\n".join(lines), disable_web_page_preview=True)
+            return
+
+        if arg.lower() in {"off", "disable", "desactivar"}:
+            env_path = await disable_duckdns_tls_runtime(
+                config,
+                webapp_tls=_wa_runtime.get("tls"),
+                webapp_api=_wa_runtime.get("api"),
+            )
+            _wa_runtime["tls"] = None
+            await safe_reply_text(
+                message,
+                f"🔌 **DuckDNS TLS desactivado** en `{safe_code(env_path.name, 40)}`.\n"
+                f"El servidor `/ls` en el puerto `{config.direct_link_port}` sigue intacto.",
+            )
+            return
+
+        if len(tokens) < 3:
+            await safe_reply_text(
+                message,
+                "⚠️ **Faltan parámetros.**\n"
+                "Formato exacto *(tu mensaje se borrará al instante)*:\n"
+                "`/setduckdns tu-subdominio.duckdns.org TU_TOKEN tu@correo.com`\n"
+                "Opcional IP fija al final: `/setduckdns subdominio TOKEN correo@dom.com 1.2.3.4`",
+            )
+            return
+
+        raw_domain, raw_token, raw_email = tokens[0], tokens[1], tokens[2]
+        explicit_ip = tokens[3] if len(tokens) >= 4 else ""
+        chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or config.owner_id)
+        if deleted_secret_msg:
+            wait = await safe_send_message(
+                _client,
+                chat_id,
+                "🔐 **Validando DuckDNS, guardando `.env`, emitiendo certificado TLS y levantando puerto `30035`...**",
+            )
+        else:
+            wait = await safe_reply_text(
+                message,
+                "🔐 **Validando DuckDNS, guardando `.env`, emitiendo certificado TLS y levantando puerto `30035`...**",
+            )
+        try:
+            res = await activate_duckdns_tls_runtime(
+                config,
+                raw_domain=raw_domain,
+                token=raw_token,
+                email=raw_email,
+                explicit_ip=explicit_ip,
+                direct_store=direct_store,
+                webapp_api=_wa_runtime.get("api"),
+                webapp_tls=_wa_runtime.get("tls"),
+                webapp_tunnel=_wa_runtime.get("tunnel"),
+                app=app,
+                db=db,
+                queue_mgr=queue_mgr,
+                module_auditor=module_auditor,
+                self_healer=self_healer,
+                user_session=user_session,
+                on_restart_requested=on_restart_requested,
+            )
+        except Exception as exc:
+            safe_err = _sanitize_tls_text(str(exc), raw_token)
+            await safe_edit_text(
+                wait,
+                f"❌ **No se pudo activar DuckDNS + TLS:**\n`{safe_code(safe_err, 220)}`",
+            )
+            return
+
+        _wa_runtime["api"] = res["webapp_api"]
+        _wa_runtime["tls"] = res["webapp_tls"]
+        _wa_runtime["tunnel"] = None
+
+        ext_txt = (
+            f"✅ Accesible ({res['external_detail']})"
+            if res["external_ok"]
+            else f"⚠️ Aún no responde desde fuera ({res['external_detail']}) — verifica que el puerto {res['port']} esté abierto en Network"
+        )
+        srv_txt = (
+            f"🟢 HTTPS activo en 0.0.0.0:{res['port']}"
+            if res["server_ok"]
+            else f"❌ Error en puerto {res['port']}: {res['server_error']}"
+        )
+        menu_txt = "✅ Actualizado" if res["menu_ok"] else f"⚠️ {res['menu_reason']}"
+        await safe_edit_text(
+            wait,
+            "\n".join([
+                "✅ **Mini App HTTPS (DuckDNS + Let's Encrypt) Configurada**",
+                f"`{DIVIDER}`",
+                f"├ **URL Mini App:** `{safe_code(res['webapp_url'], 96)}`",
+                f"├ **DuckDNS IP:** `{res['domain']} -> {res['ipv4']}`",
+                f"├ **Token en `.env`:** `{res['token_masked']}` *(túnel cloudflared desactivado)*",
+                f"├ **Servidor Mini App:** `{safe_code(srv_txt, 120)}`",
+                f"├ **Puerto `/ls` intacto:** `{res['direct_link_port']}`",
+                f"├ **Botón de menú TG:** `{safe_code(menu_txt, 90)}`",
+                f"└ **Prueba externa:** `{safe_code(ext_txt, 140)}`",
+            ]),
             disable_web_page_preview=True,
         )
 

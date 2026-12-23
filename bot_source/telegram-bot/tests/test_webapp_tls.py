@@ -19,7 +19,7 @@ import threading
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 BOT_ROOT = Path(__file__).resolve().parents[1]
 if str(BOT_ROOT) not in sys.path:
@@ -190,9 +190,15 @@ from core.webapp_tls import (  # noqa: E402
     WebAppTLSManager,
     _extract_lego_binary_from_tar,
     _sanitize_tls_text,
+    activate_duckdns_tls_runtime,
     build_ssl_context,
+    disable_duckdns_tls_runtime,
     inspect_certificate_sync,
+    inspect_webapp_env_preflight,
+    mask_secret_preview,
+    resolve_isolated_webapp_port,
     update_duckdns_record_sync,
+    upsert_env_vars_sync,
 )
 
 
@@ -471,6 +477,114 @@ subprocess.run(
         # Y sigue rechazando usar el puerto protegido 30034 (/ls)
         blocked = asyncio.run(api.start_standalone_server("0.0.0.0", 30034, ssl_context=ssl_ctx))
         self.assertFalse(blocked)
+
+    def test_upsert_env_preflight_and_duckdns_runtime_activation(self) -> None:
+        env_file = self.root / ".env"
+        env_file.write_text(
+            "# Config Bot\n"
+            "BOT_TOKEN=111222333:KEEP_ME_SAFE\n"
+            "WEBAPP_ENABLED=1\n"
+            "WEBAPP_CLOUDFLARED_ENABLED=1\n"
+            "SERVER_PORT=30034\n",
+            encoding="utf-8",
+        )
+
+        # Preflight inicial debe detectar cloudflared activo (NXDOMAIN) y falta de dist/TLS
+        cfg_stale = BotConfig(
+            api_id=123,
+            api_hash="HASH",
+            bot_token="111222333:TEST",
+            owner_id=1001,
+            base_dir=self.root,
+            data_dir=self.data_dir,
+            direct_link_port=30034,
+            webapp_enabled=True,
+            webapp_cloudflared_enabled=True,
+            webapp_tls_enabled=False,
+            webapp_port=0,
+            webapp_dist_dir=str(self.root / "missing_dist"),
+        )
+        pf_before = inspect_webapp_env_preflight(cfg_stale)
+        self.assertEqual(pf_before["mode"], "tunnel")
+        self.assertFalse(pf_before["dist_ready"])
+        self.assertTrue(any("trycloudflare.com" in msg for msg in pf_before["issues"]))
+
+        # Bloquear inyección de saltos de línea en .env
+        with self.assertRaises(ValueError):
+            upsert_env_vars_sync(env_file, {"WEBAPP_DUCKDNS_DOMAIN": "bad\nINJECT=1"})
+
+        # Certificado real generado previamente para hydroapp.duckdns.org
+        tls_dir = self.data_dir / "webapp_tls" / "certificates"
+        cert_file = tls_dir / "hydroapp.duckdns.org.crt"
+        key_file = tls_dir / "hydroapp.duckdns.org.key"
+        _generate_self_signed_cert(cert_file, key_file, domain="hydroapp.duckdns.org", days=60)
+
+        fake_tunnel = types.SimpleNamespace(stop=AsyncMock())
+        fake_menu_app = types.SimpleNamespace(set_chat_menu_button=AsyncMock())
+        secret_tok = "DUCK_LIVE_SECRET_ABC999"
+
+        class _DuckResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, _n: int = -1) -> bytes:
+                return b"OK"
+
+        # Evitar conflicto con puerto /ls (30034) aunque cfg tuviera 30034 o 0
+        cfg_stale.webapp_port = 30034
+        self.assertEqual(resolve_isolated_webapp_port(cfg_stale), 30035)
+
+        with patch("urllib.request.urlopen", return_value=_DuckResp()):
+            res = asyncio.run(
+                activate_duckdns_tls_runtime(
+                    cfg_stale,
+                    raw_domain="hydroapp",
+                    token=secret_tok,
+                    email="owner@example.com",
+                    explicit_ip="198.51.100.10",
+                    webapp_tunnel=fake_tunnel,
+                    app=fake_menu_app,
+                )
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["port"], 30035)
+        self.assertEqual(res["direct_link_port"], 30034)
+        self.assertEqual(res["webapp_url"], "https://hydroapp.duckdns.org:30035/webapp")
+        self.assertEqual(res["token_masked"], mask_secret_preview(secret_tok))
+        self.assertNotIn(secret_tok, str(res["token_masked"]))
+        fake_tunnel.stop.assert_awaited_once()
+
+        written_env = env_file.read_text(encoding="utf-8")
+        self.assertIn("# Config Bot", written_env)
+        self.assertIn("BOT_TOKEN=111222333:KEEP_ME_SAFE", written_env)
+        self.assertIn("SERVER_PORT=30034", written_env)
+        self.assertIn("WEBAPP_TLS_ENABLED=1", written_env)
+        self.assertIn("WEBAPP_CLOUDFLARED_ENABLED=0", written_env)
+        self.assertIn("WEBAPP_PORT=30035", written_env)
+        self.assertIn("WEBAPP_DUCKDNS_DOMAIN=hydroapp.duckdns.org", written_env)
+        self.assertIn("WEBAPP_URL=https://hydroapp.duckdns.org:30035/webapp", written_env)
+
+        pf_after = inspect_webapp_env_preflight(cfg_stale)
+        self.assertEqual(pf_after["mode"], "tls_direct")
+        self.assertTrue(pf_after["cert_valid"])
+        self.assertEqual(pf_after["duckdns_token_masked"], mask_secret_preview(secret_tok))
+
+        # Desactivar debe dejar WEBAPP_TLS_ENABLED=0 y SERVER_PORT intacto
+        asyncio.run(
+            disable_duckdns_tls_runtime(
+                cfg_stale,
+                webapp_tls=res["webapp_tls"],
+                webapp_api=res["webapp_api"],
+            )
+        )
+        self.assertIn("WEBAPP_TLS_ENABLED=0", env_file.read_text(encoding="utf-8"))
+        self.assertFalse(cfg_stale.webapp_tls_enabled)
 
 
 if __name__ == "__main__":

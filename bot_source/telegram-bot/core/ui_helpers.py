@@ -1567,6 +1567,87 @@ def format_disk_usage_bar(used_bytes: int, total_bytes: int, width: int = 10) ->
     return f"[{bar}] {ratio * 100:.0f}%"
 
 
+def compute_bot_disk_snapshot(
+    config: Any,
+    workspace_dir: Any = None,
+    *,
+    workspace_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Calcula uso, límite y libre efectivos del disco respetando max_disk_gb en modo manual.
+
+    Evita doble conteo si work_dir y workspace_dir/links_dir coinciden o uno contiene al otro.
+    """
+    import shutil
+    from pathlib import Path
+    from core.resource_monitor import fast_dir_bytes
+
+    ws_path = Path(workspace_dir or getattr(config, "workspace_dir", None) or getattr(config, "links_dir", ".")).resolve()
+    du = shutil.disk_usage(ws_path)
+    phys_total = max(1, int(du.total))
+    phys_used = max(0, int(du.used))
+    phys_free = max(0, int(du.free))
+
+    disk_mode = str(getattr(config, "disk_limit_mode", "auto") or "auto").strip().lower()
+    max_disk_gb = float(getattr(config, "max_disk_gb", 0.0) or 0.0)
+    reserve_bytes = max(0, int(float(getattr(config, "disk_reserve_gb", 0.0) or 0.0) * (1024**3)))
+
+    if disk_mode == "manual" and max_disk_gb > 0:
+        budget_total = max(1, int(max_disk_gb * (1024**3)))
+        candidate_dirs: list[Path] = []
+        for raw_d in (
+            getattr(config, "work_dir", None),
+            getattr(config, "links_dir", None),
+            ws_path,
+        ):
+            if not raw_d:
+                continue
+            try:
+                resolved = Path(raw_d).resolve()
+            except OSError:
+                continue
+            if resolved not in candidate_dirs:
+                candidate_dirs.append(resolved)
+
+        # Conservar solo las raíces independientes para evitar doble conteo de subcarpetas.
+        top_dirs: list[Path] = []
+        for cand in sorted(candidate_dirs, key=lambda p: len(p.parts)):
+            if any(cand == parent or parent in cand.parents for parent in top_dirs):
+                continue
+            top_dirs.append(cand)
+
+        used_bot = 0
+        for dpath in top_dirs:
+            if dpath == ws_path and workspace_bytes is not None:
+                used_bot += max(0, int(workspace_bytes))
+            else:
+                used_bot += max(0, int(fast_dir_bytes(dpath)))
+
+        phys_avail = max(0, phys_free - reserve_bytes)
+        budget_avail = max(0, budget_total - used_bot - reserve_bytes)
+        eff_free = min(phys_avail, budget_avail)
+        return {
+            "is_manual": True,
+            "used_bytes": used_bot,
+            "total_bytes": budget_total,
+            "free_bytes": eff_free,
+            "physical_free_bytes": phys_free,
+            "physical_total_bytes": phys_total,
+            "reserve_bytes": reserve_bytes,
+            "capped_by_host": phys_avail < budget_avail,
+        }
+
+    return {
+        "is_manual": False,
+        "used_bytes": phys_used,
+        "total_bytes": phys_total,
+        "free_bytes": phys_free,
+        "physical_free_bytes": phys_free,
+        "physical_total_bytes": phys_total,
+        "reserve_bytes": reserve_bytes,
+        "capped_by_host": False,
+    }
+
+
 def build_ls_keyboard(
     entries: list[WorkspaceEntry],
     rel_path: str,

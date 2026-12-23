@@ -169,6 +169,30 @@ def _sync_source_tree_with_files(src_root: Path, app_dir: Path) -> tuple[int, li
                         except OSError as exc:
                             logger.warning("No se pudo eliminar módulo obsoleto %s: %s", stale_file, exc)
 
+        # Podar assets compilados obsoletos dentro de dist/ (ej. hashes JS/CSS antiguos)
+        src_dist = src_resolved / "dist"
+        dst_dist = app_resolved / "dist"
+        if src_dist.is_dir() and dst_dist.is_dir():
+            for root, dirs, files in os.walk(dst_dist, topdown=False):
+                rel_dir = Path(root).relative_to(app_resolved)
+                for fn in files:
+                    rel_path = rel_dir / fn
+                    if not (src_resolved / rel_path).is_file():
+                        stale_asset = app_resolved / rel_path
+                        try:
+                            stale_asset.unlink()
+                            updated_files += 1
+                            changed_paths.append(rel_path.as_posix().lstrip("./"))
+                        except OSError as exc:
+                            logger.warning("No se pudo eliminar asset obsoleto de dist %s: %s", stale_asset, exc)
+                for dname in dirs:
+                    dpath = Path(root) / dname
+                    try:
+                        if dpath.is_dir() and not any(dpath.iterdir()):
+                            dpath.rmdir()
+                    except OSError as exc:
+                        logger.debug("No se pudo limpiar carpeta vacía de dist (%s): %s", dpath, exc)
+
     # También sincronizar los lanzadores raíz (bot.py, login_account.py, requirements.txt) si src_root tiene un padre con ellos
     parent_src = src_resolved.parent
     parent_app = app_resolved.parent

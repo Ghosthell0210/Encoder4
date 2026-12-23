@@ -690,6 +690,9 @@ async def _fetch_via_chromium_and_cookies(
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-crash-reporter",
+        "--disable-breakpad",
         "--window-size=1280,720",
         "--dns-result-order=ipv4first",
         "--no-first-run",
@@ -879,6 +882,9 @@ async def _fetch_binary_via_chromium(
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-crash-reporter",
+        "--disable-breakpad",
     ]
     if is_full_chrome:
         chrome_args.append("--headless=new")

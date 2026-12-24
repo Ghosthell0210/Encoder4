@@ -22,8 +22,93 @@ logger = logging.getLogger("hydrocompress.error_dossier")
 _DOSSIER_LOCK = threading.Lock()
 _RECENT_FINGERPRINTS: dict[str, float] = {}
 _URL_QUERY_STRIP_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#<>\]\"']+")
+_HTTP_MISSING_CODE_RE = re.compile(r"(?:\bhttp\s*(?:error\s*)?(?:404|410)\b|\bstatus\s*(?:code)?\s*(?:404|410)\b|\b(?:404|410)\b)")
 _ENTRY_HEADER_PREFIX = "[ERROR #"
 _DEFAULT_RETENTION_DAYS = 14
+
+_ACTIONABLE_EXCLUDED_EXC_TYPES = frozenset(
+    {
+        "filenotfounderror",
+        "modulenotfounderror",
+        "importerror",
+        "nameerror",
+        "typeerror",
+        "attributeerror",
+        "keyerror",
+        "syntaxerror",
+        "oserror",
+        "permissionerror",
+        "memoryerror",
+    }
+)
+_ACTIONABLE_EXCLUDED_TOKENS = (
+    "cookies are no longer valid",
+    "cookies expiraron",
+    "cookies inválidas",
+    "cookies invalidas",
+    "invalid token",
+    "expired token",
+    "no space left",
+    "enospc",
+    "out of memory",
+    "no such file or directory",
+    "ffmpeg",
+    "ffprobe",
+    "traceback (most recent call last)",
+)
+_REMOTE_MISSING_PHRASES = (
+    "archivo eliminado",
+    "fue eliminado",
+    "ha sido eliminado",
+    "file was deleted",
+    "file deleted",
+    "file has been removed",
+    "file removed",
+    "ya no existe",
+    "no longer exists",
+    "no longer available",
+    "ya no está disponible",
+    "ya no esta disponible",
+    "expirado o inexistente",
+    "transfer has expired",
+    "link has expired",
+    "enlace expiró",
+    "enlace expiro",
+    "enlace expirado",
+    "archivo expirado",
+    "enlace caído",
+    "enlace caido",
+    "file not found",
+    "no encontrado en el servidor",
+    "recurso no encontrado",
+    "410 gone",
+    "does not exist",
+)
+
+
+def is_non_actionable_missing_error(
+    error_text: str,
+    *,
+    exc_type: str = "",
+    category: str = "",
+) -> bool:
+    """Devuelve True solo para archivos o enlaces remotos eliminados, 404/410 o expirados."""
+    cat_low = str(category or "").strip().lower()
+    type_low = str(exc_type or "").strip().lower()
+    low = f"{type_low} {cat_low} {error_text or ''}".lower()
+
+    if cat_low != "not_found" and type_low in _ACTIONABLE_EXCLUDED_EXC_TYPES:
+        return False
+    if any(tok in low for tok in _ACTIONABLE_EXCLUDED_TOKENS):
+        return False
+    if cat_low == "not_found":
+        return True
+    if any(phrase in low for phrase in _REMOTE_MISSING_PHRASES):
+        return True
+    # Solo tratar 404/410 como archivo/enlace eliminado si no es un error de otra categoría explícita
+    if cat_low in {"", "unknown", "http"} and _HTTP_MISSING_CODE_RE.search(low):
+        return True
+    return False
 
 
 def error_logs_dir(data_dir: Path) -> Path:
@@ -201,6 +286,8 @@ def record_error_entry(
     """Registra un error con su causa probable y el procedimiento previo en el log diario."""
     clean_err = sanitize_error_text(error_text, max_len=900)
     if not clean_err:
+        return None
+    if is_non_actionable_missing_error(clean_err, exc_type=exc_type, category=category):
         return None
 
     clean_src = sanitize_error_text(source or "app", max_len=48)

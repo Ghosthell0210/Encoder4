@@ -44,6 +44,17 @@ from core.gamezfull import (
     is_gamezfull_url,
     search_gamezfull,
 )
+from core.blizzboygames import (
+    BlizzBoyDownloadOption,
+    BlizzBoyPost,
+    BlizzBoySearchResult,
+    build_blizzboygames_filename,
+    fetch_blizzboygames_post,
+    is_blizzboygames_url,
+    is_blizzpaste_url,
+    resolve_blizzpaste_links,
+    search_blizzboygames,
+)
 from core.pivigames import (
     PiviDownloadOption,
     PiviPost,
@@ -84,6 +95,8 @@ def _item_source(item: Any) -> str:
         return "dodi"
     if is_pivigames_url(raw_u):
         return "pivigames"
+    if is_blizzboygames_url(raw_u):
+        return "blizzboygames"
     if is_ankergames_url(raw_u):
         return "ankergames"
     return "gamezfull"
@@ -93,13 +106,14 @@ _SOURCE_META: dict[str, tuple[str, str]] = {
     "gamezfull": ("🎮", "Gamezfull"),
     "dodi": ("💿", "DODI Repacks"),
     "pivigames": ("🟣", "PiviGames"),
+    "blizzboygames": ("🔵", "BlizzBoyGames"),
     "ankergames": ("⚓", "AnkerGames"),
 }
 
 
 def _source_badge(src: str) -> str:
     icon, lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
-    short_lbl = "DODI" if src == "dodi" else lbl
+    short_lbl = "DODI" if src == "dodi" else ("BlizzBoy" if src == "blizzboygames" else lbl)
     return f"{icon} {short_lbl}"
 
 
@@ -112,11 +126,12 @@ def _interleave_pc_results(
     dodi_items: list[DodiSearchResult],
     pivi_items: list[PiviSearchResult] | None = None,
     anker_items: list[AnkerSearchResult] | None = None,
+    blizz_items: list[BlizzBoySearchResult] | None = None,
     *,
     limit: int = 0,
 ) -> list[Any]:
     max_results = int(limit or 0)
-    buckets = [b for b in (gz_items, dodi_items, pivi_items or [], anker_items or []) if b]
+    buckets = [b for b in (gz_items, dodi_items, pivi_items or [], blizz_items or [], anker_items or []) if b]
     if not buckets:
         return []
     out: list[Any] = []
@@ -145,7 +160,7 @@ def _format_pcgames_search_summary(
 ) -> str:
     safe_q = html.escape(query or "")
     lines = [
-        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI + PiviGames + AnkerGames*)</b>",
+        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI + PiviGames + BlizzBoy + AnkerGames*)</b>",
         f"🔎 Búsqueda: <code>{safe_q}</code>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
@@ -200,6 +215,7 @@ def build_pcgames_search_keyboard(
             ("gamezfull", "🎮 Gamezfull"),
             ("dodi", "💿 DODI"),
             ("pivigames", "🟣 Pivi"),
+            ("blizzboygames", "🔵 BlizzBoy"),
             ("ankergames", "⚓ Anker"),
         ]
         flt_btns = [
@@ -239,7 +255,7 @@ def build_pcgames_search_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | AnkerPost) -> str:
+def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | BlizzBoyPost | AnkerPost) -> str:
     src = _item_source(details)
     icon, src_lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
     lines = [
@@ -276,7 +292,7 @@ def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | 
 
 def build_pcgames_details_keyboard(
     details_id: str,
-    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption] | list[PiviDownloadOption] | list[AnkerDownloadOption],
+    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption] | list[PiviDownloadOption] | list[BlizzBoyDownloadOption] | list[AnkerDownloadOption],
     search_id: str = "",
     fallback_size: str = "",
 ) -> InlineKeyboardMarkup:
@@ -402,6 +418,9 @@ def register_pcgames_handlers(
         elif is_pivigames_url(url):
             site_lbl = "PiviGames"
             details = await fetch_pivigames_post(url)
+        elif is_blizzboygames_url(url):
+            site_lbl = "BlizzBoyGames"
+            details = await fetch_blizzboygames_post(url)
         elif is_ankergames_url(url):
             site_lbl = "AnkerGames"
             bin_d = getattr(config, "bin_dir", None) if config is not None else None
@@ -460,12 +479,15 @@ def register_pcgames_handlers(
             is_gamezfull_url(clean_q)
             or is_dodi_url(clean_q)
             or is_pivigames_url(clean_q)
+            or is_blizzboygames_url(clean_q)
             or is_ankergames_url(clean_q)
         ):
             if is_dodi_url(clean_q):
                 site_lbl = "DODI Repacks"
             elif is_pivigames_url(clean_q):
                 site_lbl = "PiviGames"
+            elif is_blizzboygames_url(clean_q):
+                site_lbl = "BlizzBoyGames"
             elif is_ankergames_url(clean_q):
                 site_lbl = "AnkerGames"
             else:
@@ -494,27 +516,30 @@ def register_pcgames_handlers(
             return
 
         status_msg = await message.reply_text(
-            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull, DODI, PiviGames y AnkerGames...",
+            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull, DODI, PiviGames, BlizzBoyGames y AnkerGames...",
             parse_mode=ParseMode.HTML,
         )
         try:
             bin_d = getattr(config, "bin_dir", None) if config is not None else None
-            gz_raw, dodi_raw, pivi_raw, anker_raw = await asyncio.gather(
+            gz_raw, dodi_raw, pivi_raw, blizz_raw, anker_raw = await asyncio.gather(
                 asyncio.wait_for(search_gamezfull(clean_q, limit=0), timeout=18.0),
                 asyncio.wait_for(search_dodi_repacks(clean_q, limit=0), timeout=18.0),
                 asyncio.wait_for(search_pivigames(clean_q, limit=15), timeout=18.0),
+                asyncio.wait_for(search_blizzboygames(clean_q, limit=12), timeout=18.0),
                 asyncio.wait_for(search_ankergames(clean_q, limit=8, bin_dir=bin_d), timeout=26.0),
                 return_exceptions=True,
             )
             gz_items: list[GamezfullSearchResult] = []
             dodi_items: list[DodiSearchResult] = []
             pivi_items: list[PiviSearchResult] = []
+            blizz_items: list[BlizzBoySearchResult] = []
             anker_items: list[AnkerSearchResult] = []
             errs: list[str] = []
             for lbl, raw, target in (
                 ("Gamezfull", gz_raw, gz_items),
                 ("DODI", dodi_raw, dodi_items),
                 ("PiviGames", pivi_raw, pivi_items),
+                ("BlizzBoyGames", blizz_raw, blizz_items),
                 ("AnkerGames", anker_raw, anker_items),
             ):
                 if isinstance(raw, BaseException):
@@ -523,7 +548,7 @@ def register_pcgames_handlers(
                 else:
                     target.extend(list(raw or []))
 
-            results = _interleave_pc_results(gz_items, dodi_items, pivi_items, anker_items, limit=0)
+            results = _interleave_pc_results(gz_items, dodi_items, pivi_items, anker_items, blizz_items, limit=0)
             if not results:
                 if errs and len(errs) >= 3:
                     uid_err = message.from_user.id if message.from_user else 0
@@ -576,10 +601,10 @@ def register_pcgames_handlers(
 
         awaiting_pcgames_search_users.add(uid)
         await message.reply_text(
-            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + PiviGames + AnkerGames*)</b>\n"
+            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + PiviGames + BlizzBoy + AnkerGames*)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Envía ahora el nombre del juego que deseas buscar (ej. <i>GTA V, Cyberpunk 2077, Resident Evil</i>) "
-            "o pega un enlace directo de Gamezfull, DODI, PiviGames o AnkerGames.",
+            "o pega un enlace directo de Gamezfull, DODI, PiviGames, BlizzBoyGames o AnkerGames.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
@@ -655,7 +680,7 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Filtro inválido", show_alert=True)
                 return
             search_id = parts[2]
-            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "pivigames", "ankergames"} else "all"
+            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "pivigames", "blizzboygames", "ankergames"} else "all"
             s_ctx = pending_pcgames_searches.get(search_id)
             if not s_ctx:
                 await _safe_answer_cb(query, "Búsqueda expirada. Usa /pcgames de nuevo.", show_alert=True)
@@ -834,6 +859,8 @@ def register_pcgames_handlers(
                     fname_fn = build_dodi_filename
                 elif src_site == "pivigames":
                     fname_fn = build_pivigames_filename
+                elif src_site == "blizzboygames":
+                    fname_fn = build_blizzboygames_filename
                 elif src_site == "ankergames":
                     fname_fn = build_ankergames_filename
                 else:
@@ -856,11 +883,17 @@ def register_pcgames_handlers(
                 target_pref_label = opt.label
                 target_pref_provider = opt.provider
 
-                if src_site in {"pivigames", "ankergames"} and opt.urls:
+                if src_site in {"pivigames", "blizzboygames", "ankergames"} and opt.urls:
                     raw_target = opt.urls[0]
-                    if getattr(opt, "needs_browser_resolve", False) and is_pastevi_url(raw_target):
+                    is_paste_res = getattr(opt, "needs_browser_resolve", False) and (
+                        is_pastevi_url(raw_target) or is_blizzpaste_url(raw_target)
+                    )
+                    if is_paste_res:
+                        paste_is_blizz = is_blizzpaste_url(raw_target)
+                        paste_host_lbl = "blizzpaste.com" if paste_is_blizz else "pastevi.com"
+                        resolver_fn = resolve_blizzpaste_links if paste_is_blizz else resolve_pastevi_links
                         resolving_txt = (
-                            f"🧩 <b>Resolviendo enlace protegido de pastevi.com...</b>\n\n"
+                            f"🧩 <b>Resolviendo enlace protegido de {paste_host_lbl}...</b>\n\n"
                             f"🎮 <b>{html.escape(details.title)}</b>\n"
                             f"⏳ Esto puede tardar unos segundos mientras se verifica la protección anti-bot."
                         )
@@ -876,14 +909,20 @@ def register_pcgames_handlers(
                             status_target = await _safe_edit_panel(query.message, resolving_txt)
 
                         bin_d = getattr(config, "bin_dir", None) if config is not None else None
-                        resolved_urls, resolve_err = await resolve_pastevi_links(raw_target, bin_dir=bin_d)
+                        resolved_urls, resolve_err = await resolver_fn(raw_target, bin_dir=bin_d)
                         if not resolved_urls:
                             friendly = describe_user_error_sentence(resolve_err or "cloudflare turnstile")
                             safe_paste = html.escape(raw_target, quote=True)
+                            pw_hint = f"\n🔑 Contraseña RAR: {pw_lbl}" if pw_lbl else ""
+                            manual_tip = (
+                                "\nPasa la verificación en tu navegador y envía aquí el enlace final o Pastebin con <code>/leech</code>."
+                                if paste_is_blizz
+                                else ""
+                            )
                             fail_txt = (
-                                f"⚠️ <b>No se pudo abrir pastevi.com automáticamente</b>\n"
+                                f"⚠️ <b>No se pudo abrir {paste_host_lbl} automáticamente</b>\n"
                                 f"{html.escape(friendly)}\n\n"
-                                f"🔗 Puedes abrir el enlace manualmente: <a href=\"{safe_paste}\">Abrir pastevi</a>"
+                                f"🔗 Enlace manual: <a href=\"{safe_paste}\">Abrir {paste_host_lbl}</a>{pw_hint}{manual_tip}"
                             )
                             await _safe_edit_panel(
                                 status_target,
@@ -896,14 +935,16 @@ def register_pcgames_handlers(
                         if len(resolved_urls) > 1:
                             # Añadir opciones resueltas a la ficha para que el usuario elija servidor
                             existing_urls = {u for o in details.downloads for u in (o.urls or [])}
+                            opt_cls = BlizzBoyDownloadOption if paste_is_blizz else PiviDownloadOption
+                            opt_pref = "bbgr" if paste_is_blizz else "pivr"
                             added = 0
                             for r_idx, r_url in enumerate(resolved_urls[:8], start=1):
                                 if r_url in existing_urls:
                                     continue
                                 r_host = (r_url.split("/")[2] if "://" in r_url else "host").replace("www.", "")
                                 details.downloads.append(
-                                    PiviDownloadOption(
-                                        option_id=f"pivr_{secrets.token_hex(3)}",
+                                    opt_cls(
+                                        option_id=f"{opt_pref}_{secrets.token_hex(3)}",
                                         provider=r_host.split(".")[0],
                                         label=f"{r_host} #{r_idx}",
                                         kind="single",
@@ -918,7 +959,7 @@ def register_pcgames_handlers(
                             if added > 0:
                                 await _safe_edit_panel(
                                     status_target,
-                                    f"✅ <b>Se resolvieron {len(resolved_urls)} enlaces de pastevi.com.</b>\nElige un servidor:",
+                                    f"✅ <b>Se resolvieron {len(resolved_urls)} enlaces de {paste_host_lbl}.</b>\nElige un servidor:",
                                     reply_markup=build_pcgames_details_keyboard(
                                         details_id,
                                         details.downloads,

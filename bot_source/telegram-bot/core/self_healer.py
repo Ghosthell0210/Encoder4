@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from config import BotConfig
 from core.database import Database
-from core.error_dossier import record_error_entry
+from core.error_dossier import is_non_actionable_missing_error, record_error_entry
 from core.incident_reporter import (
     IncidentReporter,
     redact_secrets,
@@ -178,6 +178,8 @@ class SelfHealingSupervisor:
                     if record.exc_info and record.exc_info[1] is not None:
                         exc_type = type(record.exc_info[1]).__name__
                         tb_text = "".join(traceback.format_exception(*record.exc_info))
+                    if is_non_actionable_missing_error(msg, exc_type=exc_type):
+                        return
                     supervisor.report_incident(
                         source="logger",
                         module=record.name or "hydrocompress",

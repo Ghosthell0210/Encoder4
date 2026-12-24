@@ -37,7 +37,11 @@ from core.archive_tools import (
 )
 from core.database import Database
 from core.error_classify import classify_download_error
-from core.error_dossier import describe_user_error_sentence, record_error_entry
+from core.error_dossier import (
+    describe_user_error_sentence,
+    is_non_actionable_missing_error,
+    record_error_entry,
+)
 from core.fast_transfer import FastTransferPool
 from core.ffmpeg_engine import (
     CompressionBloatedError,
@@ -3029,38 +3033,51 @@ class QueueManager:
             await monitor.stop()
             err_clean = _sanitize_summary_for_user(str(exc))
             err_category, is_transient = classify_download_error(exc)
-            logger.error(
-                "Error en trabajo %s [%s | pasajero=%s]: %s",
-                job.job_id,
-                err_category,
-                is_transient,
-                exc,
-                exc_info=True,
-                extra={"skip_error_dossier": True},
-            )
-            proc_steps = list(collector.steps)
-            if collector.entries:
-                proc_steps.extend(collector.entries[-4:])
-            proc_steps.append(f"FALLO en etapa '{job.stage}': {err_clean}")
-            record_error_entry(
-                self.config.data_dir,
-                source="queue_job",
-                module="core.queue_manager",
+            is_missing_remote = is_non_actionable_missing_error(
+                err_clean,
                 exc_type=type(exc).__name__,
                 category=err_category,
-                error_text=f"{type(exc).__name__}: {exc}",
-                procedure=proc_steps,
-                context={
-                    "trabajo": job.job_id,
-                    "archivo": job.filename,
-                    "etapa": job.stage,
-                    "accion": job.action_kind,
-                    "pasajero": "sí" if is_transient else "no",
-                    "url": job.source_url or "",
-                },
-                traceback_tail=traceback.format_exc(),
-                dedup_window_sec=0.0,
             )
+            if is_missing_remote:
+                logger.info(
+                    "Trabajo %s detenido por archivo/enlace eliminado o expirado [%s]: %s",
+                    job.job_id,
+                    err_category,
+                    err_clean,
+                )
+            else:
+                logger.error(
+                    "Error en trabajo %s [%s | pasajero=%s]: %s",
+                    job.job_id,
+                    err_category,
+                    is_transient,
+                    exc,
+                    exc_info=True,
+                    extra={"skip_error_dossier": True},
+                )
+                proc_steps = list(collector.steps)
+                if collector.entries:
+                    proc_steps.extend(collector.entries[-4:])
+                proc_steps.append(f"FALLO en etapa '{job.stage}': {err_clean}")
+                record_error_entry(
+                    self.config.data_dir,
+                    source="queue_job",
+                    module="core.queue_manager",
+                    exc_type=type(exc).__name__,
+                    category=err_category,
+                    error_text=f"{type(exc).__name__}: {exc}",
+                    procedure=proc_steps,
+                    context={
+                        "trabajo": job.job_id,
+                        "archivo": job.filename,
+                        "etapa": job.stage,
+                        "accion": job.action_kind,
+                        "pasajero": "sí" if is_transient else "no",
+                        "url": job.source_url or "",
+                    },
+                    traceback_tail=traceback.format_exc(),
+                    dedup_window_sec=0.0,
+                )
             retry_kb = None
             retry_hint_line = ""
             is_ccv_retry = bool(
@@ -3284,7 +3301,7 @@ class QueueManager:
                         job.job_id,
                         notify_exc,
                     )
-            if collector.has_issues:
+            if collector.has_issues and not is_missing_remote:
                 report_path = collector.save_report(
                     self.config.data_dir / "job_logs",
                     {"Archivo": job.filename, "Etapa": job.stage, "Motivo": err_category, "Error": err_clean},

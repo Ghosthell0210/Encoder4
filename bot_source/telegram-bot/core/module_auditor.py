@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -122,22 +123,65 @@ def compile_check_bot_files(base_dir: Path) -> tuple[bool, list[str]]:
 
 async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
     """Valida sintaxis e importación limpia en subproceso antes de reiniciar tras /update."""
-    ok_syntax, syntax_errors = await asyncio.to_thread(compile_check_bot_files, base_dir)
+    base_path = Path(base_dir).resolve()
+    ok_syntax, syntax_errors = await asyncio.to_thread(compile_check_bot_files, base_path)
     if not ok_syntax:
         return False, syntax_errors
 
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    local_site = str(Path(base_dir) / ".local" / "lib" / py_ver / "site-packages")
-    probe_script = (
-        "import importlib, sys, site\n"
-        f"sys.path.insert(0, {str(base_dir)!r})\n"
+    local_site = str(base_path / ".local" / "lib" / py_ver / "site-packages")
+    site_preamble = (
+        "import importlib, logging, sys, site\n"
+        f"sys.path.insert(0, {str(base_path)!r})\n"
         f"sys.path.insert(0, {local_site!r})\n"
         "try:\n"
         "  us = site.getusersitepackages()\n"
         "  if us and us not in sys.path:\n"
         "    sys.path.insert(0, us)\n"
-        "except Exception:\n"
-        "  pass\n"
+        "except Exception as exc:\n"
+        "  logging.getLogger('hydrocompress.module_auditor').warning('usersitepackages no disponible: %s', exc)\n"
+    )
+
+    disk_auditor = base_path / "core" / "module_auditor.py"
+    if os.environ.get("HYDRO_PRE_RESTART_DISK_RUN") != "1" and disk_auditor.is_file():
+        dispatch_script = (
+            "import asyncio, json\n"
+            "from pathlib import Path\n"
+            f"{site_preamble}"
+            "ma = importlib.import_module('core.module_auditor')\n"
+            f"ok, errs = asyncio.run(ma.pre_restart_validate(Path({str(base_path)!r})))\n"
+            "print('__HYDRO_PRE_RESTART_RESULT__:' + json.dumps({'ok': bool(ok), 'errs': list(errs)}))\n"
+            "sys.exit(0 if ok else 1)\n"
+        )
+        child_env = dict(os.environ)
+        child_env["HYDRO_PRE_RESTART_DISK_RUN"] = "1"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            dispatch_script,
+            cwd=str(base_path),
+            env=child_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+        out_txt = out.decode("utf-8", errors="replace")
+        for ln in reversed(out_txt.splitlines()):
+            if ln.startswith("__HYDRO_PRE_RESTART_RESULT__:"):
+                try:
+                    payload = json.loads(ln.split(":", 1)[1])
+                    return bool(payload.get("ok")), [str(x) for x in (payload.get("errs") or [])]
+                except Exception as exc:
+                    logger.warning("Error parseando resultado JSON de pre_restart_validate en disco: %s", exc)
+                    break
+        if proc.returncode == 0:
+            return True, []
+        combined = (out_txt + "\n" + err.decode("utf-8", errors="replace")).strip()
+        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        return False, (lines[-8:] if lines else ["Error desconocido validando módulos actualizados."])
+
+    probe_script = (
+        f"{site_preamble}"
         "modules = [\n"
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.remux_planner', 'core.archive_tools', 'core.low_disk_extract',\n"
@@ -162,7 +206,7 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         sys.executable,
         "-c",
         probe_script,
-        cwd=str(base_dir),
+        cwd=str(base_path),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

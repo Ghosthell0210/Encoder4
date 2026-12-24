@@ -515,9 +515,12 @@ def register_user_handlers(
     async def _build_settings_panel(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         u_rec = await db.get_user(uid)
         auto_on = bool(u_rec and u_rec.auto_mode)
+        send_as_doc = bool(u_rec and getattr(u_rec, "send_as_document", False))
         has_thumb = bool(u_rec and getattr(u_rec, "custom_thumb_file_id", None))
         wm_txt = str(getattr(u_rec, "watermark_text", "") or "") if u_rec else ""
         wm_pos = str(getattr(u_rec, "watermark_pos", "br") or "br") if u_rec else "br"
+        raw_user_cid = getattr(u_rec, "output_channel_id", None) if u_rec else None
+        has_personal_channel = raw_user_cid is not None and int(raw_user_cid) != 0
         default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
         if hasattr(db, "get_effective_output_channel"):
             out_cid, out_title = await db.get_effective_output_channel(
@@ -527,6 +530,23 @@ def register_user_handlers(
             out_cid, out_title = await db.get_output_channel(uid)
         canal_lbl = (out_title or str(out_cid)) if out_cid else "Este chat"
         watched = await db.list_watched_channels(user_id=uid)
+        ls_cap_on = await _get_ls_capture_mode(uid)
+        if hasattr(queue_mgr, "get_global_user_cap"):
+            global_cap = int(queue_mgr.get_global_user_cap())
+        else:
+            global_cap = max(1, min(12, int(getattr(config, "max_user_concurrent_jobs", 1) or 1)))
+        has_custom_cap = bool(
+            hasattr(queue_mgr, "get_user_max_cap_override")
+            and queue_mgr.get_user_max_cap_override(uid) is not None
+        )
+        user_ceiling = int(queue_mgr.get_user_effective_ceiling(uid)) if hasattr(queue_mgr, "get_user_effective_ceiling") else global_cap
+        eff_conc = int(queue_mgr.get_user_effective_concurrency(uid)) if hasattr(queue_mgr, "get_user_effective_concurrency") else user_ceiling
+        if hasattr(queue_mgr, "get_user_job_counts"):
+            active_jobs, pending_jobs = queue_mgr.get_user_job_counts(uid)
+        else:
+            act_all, pend_all = queue_mgr.get_queue_snapshot()
+            active_jobs = sum(1 for j in act_all if j.user_id == uid)
+            pending_jobs = sum(1 for j in pend_all if j.user_id == uid)
         txt = format_user_settings_card(
             auto_mode=auto_on,
             canal_label=canal_lbl,
@@ -534,11 +554,26 @@ def register_user_handlers(
             watermark_text=wm_txt,
             watermark_pos=wm_pos,
             watched_count=len(watched),
+            eff_conc=eff_conc,
+            user_ceiling=user_ceiling,
+            global_user_cap=global_cap,
+            has_custom_cap=has_custom_cap,
+            active_jobs=active_jobs,
+            pending_jobs=pending_jobs,
+            send_as_document=send_as_doc,
+            ls_capture_mode=ls_cap_on,
+            has_personal_channel=has_personal_channel,
         )
         kb = build_user_settings_keyboard(
             auto_mode=auto_on,
             has_thumb=has_thumb,
             has_watermark=bool(wm_txt),
+            eff_conc=eff_conc,
+            user_ceiling=user_ceiling,
+            send_as_document=send_as_doc,
+            ls_capture_mode=ls_cap_on,
+            has_personal_channel=has_personal_channel,
+            watermark_pos=wm_pos,
         )
         return txt, kb
 
@@ -860,6 +895,14 @@ def register_user_handlers(
                 else "Volveré a mostrarte el menú de opciones antes de cada compresión."
             )
         )
+
+    @app.on_message(filters.command(["ajustes", "misajustes", "config"]))
+    async def cmd_ajustes(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        txt, kb = await _build_settings_panel(message.from_user.id)
+        await safe_reply_text(message, txt, reply_markup=kb)
 
     @app.on_message(filters.command("setthumb"))
     async def cmd_setthumb(_client: Client, message: Message) -> None:
@@ -4077,7 +4120,7 @@ def register_user_handlers(
         filters.text
         & ~filters.command(
             [
-                "start", "help", "id", "stats", "queue", "cancel", "cancelar", "auto", "canal", "canales", "seguir",
+                "start", "help", "id", "stats", "queue", "cancel", "cancelar", "auto", "ajustes", "misajustes", "config", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "gaton", "gatonplay", "gatonplayseries",
                 "futbol", "partidos", "anime", "animet", "animeyt", "animeflv",
                 "youtube", "yt", "musica", "music", "letra", "lyrics", "social",
@@ -5108,6 +5151,64 @@ def register_user_handlers(
                 txt, kb = await _build_home_panel(uid)
                 await safe_edit_text(query.message, txt, reply_markup=kb)
             await query.answer(f"Modo Lotes {'ON' if nxt else 'OFF'}")
+            return
+
+        if act.startswith("ujobs:"):
+            raw_n = act.split(":", 1)[1].strip()
+            if not raw_n.isdigit():
+                await query.answer("Valor inválido.", show_alert=True)
+                return
+            req_n = int(raw_n)
+            if hasattr(queue_mgr, "set_user_pref_cap"):
+                applied = await queue_mgr.set_user_pref_cap(uid, req_n)
+            else:
+                applied = max(1, min(int(getattr(config, "max_user_concurrent_jobs", 1) or 1), req_n))
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            if applied == 1:
+                await query.answer("Límite estricto: 1 (en orden FIFO).")
+            else:
+                await query.answer(f"Límite estricto: {applied} simultáneas.")
+            return
+
+        if act == "toggle_doc":
+            u = await db.get_user(uid)
+            nxt_doc = not bool(u and getattr(u, "send_as_document", False))
+            await db.set_send_as_document(uid, nxt_doc)
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer(f"Modo de envío: {'Documento' if nxt_doc else 'Video'}")
+            return
+
+        if act == "toggle_lscapture":
+            cur_ls = await _get_ls_capture_mode(uid)
+            nxt_ls = not cur_ls
+            await _set_ls_capture_mode(uid, nxt_ls)
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer(f"Captura /ls: {'ON' if nxt_ls else 'OFF'}")
+            return
+
+        if act == "cycle_wm_pos":
+            u = await db.get_user(uid)
+            wm_txt = str(getattr(u, "watermark_text", "") or "") if u else ""
+            if not wm_txt:
+                await query.answer("No tienes marca de agua activa.", show_alert=True)
+                return
+            pos_order = ["br", "bl", "tl", "tr"]
+            cur_pos = str(getattr(u, "watermark_pos", "br") or "br").lower()
+            nxt_pos = pos_order[(pos_order.index(cur_pos) + 1) % len(pos_order)] if cur_pos in pos_order else "br"
+            await db.set_watermark(uid, wm_txt, nxt_pos)
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer(f"Posición de marca: {nxt_pos.upper()}")
+            return
+
+        if act == "clear_canal":
+            await db.set_output_channel(uid, None)
+            txt, kb = await _build_settings_panel(uid)
+            await safe_edit_text(query.message, txt, reply_markup=kb)
+            await query.answer("Destino restablecido a este chat.")
             return
 
         if act == "del_thumb":

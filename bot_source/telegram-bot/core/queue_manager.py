@@ -752,6 +752,8 @@ class QueueManager:
         self._sched_cond = asyncio.Condition()
         self._user_rr_order: list[int] = []
         self._last_dispatched_user_id: int | None = None
+        self._user_max_caps: dict[int, int] = {}
+        self._user_pref_caps: dict[int, int] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._maint_task: asyncio.Task[None] = None  # type: ignore[assignment]
@@ -977,6 +979,110 @@ class QueueManager:
                 self._sched_cond.notify_all()
         return clamped
 
+    async def notify_scheduler(self) -> None:
+        """Despierta a los workers cuando cambian los límites de concurrencia."""
+        async with self._sched_cond:
+            self._sched_cond.notify_all()
+
+    async def load_user_concurrency_overrides(self) -> None:
+        """Carga desde SQLite techos por usuario (owner) y preferencias estrictas (usuario)."""
+        loaded_max: dict[int, int] = {}
+        loaded_pref: dict[int, int] = {}
+        if callable(getattr(self.db, "get_all_settings", None)):
+            try:
+                settings = await self.db.get_all_settings()
+                if isinstance(settings, dict):
+                    for key, raw_val in settings.items():
+                        clean_key = str(key or "").strip()
+                        raw_str = str(raw_val if raw_val is not None else "").strip()
+                        if not raw_str:
+                            continue
+                        if clean_key.startswith("user_max_jobs:"):
+                            uid_part = clean_key.split(":", 1)[1]
+                            if uid_part.isdigit():
+                                try:
+                                    loaded_max[int(uid_part)] = max(1, min(12, int(raw_str)))
+                                except ValueError as exc:
+                                    logger.warning("Valor inválido en %s (%r): %s", clean_key, raw_str, exc)
+                        elif clean_key.startswith("user_pref_jobs:"):
+                            uid_part = clean_key.split(":", 1)[1]
+                            if uid_part.isdigit():
+                                try:
+                                    loaded_pref[int(uid_part)] = max(1, min(12, int(raw_str)))
+                                except ValueError as exc:
+                                    logger.warning("Valor inválido en %s (%r): %s", clean_key, raw_str, exc)
+            except Exception as exc:
+                logger.warning("No se pudieron cargar límites por usuario desde BD: %s", exc)
+        self._user_max_caps = loaded_max
+        self._user_pref_caps = loaded_pref
+
+    def get_global_user_cap(self) -> int:
+        return max(1, min(12, int(getattr(self.config, "max_user_concurrent_jobs", 1) or 1)))
+
+    def get_user_max_cap_override(self, user_id: int) -> int | None:
+        return self._user_max_caps.get(int(user_id))
+
+    def get_user_effective_ceiling(self, user_id: int) -> int:
+        uid = int(user_id)
+        override = self._user_max_caps.get(uid)
+        if override is not None:
+            return max(1, min(12, int(override)))
+        return self.get_global_user_cap()
+
+    def get_user_selected_cap(self, user_id: int) -> int | None:
+        return self._user_pref_caps.get(int(user_id))
+
+    def get_user_effective_concurrency(self, user_id: int) -> int:
+        uid = int(user_id)
+        ceiling = self.get_user_effective_ceiling(uid)
+        pref = self._user_pref_caps.get(uid)
+        if pref is None:
+            return ceiling
+        return max(1, min(ceiling, int(pref)))
+
+    def get_user_job_counts(self, user_id: int) -> tuple[int, int]:
+        uid = int(user_id)
+        active_cnt = sum(1 for j in self._active.values() if j.user_id == uid)
+        pending_cnt = sum(1 for j in self._pending.values() if j.user_id == uid)
+        return active_cnt, pending_cnt
+
+    async def set_user_max_cap(
+        self, user_id: int, limit: int | None, *, persist: bool = True
+    ) -> int:
+        uid = int(user_id)
+        if limit is None or int(limit) <= 0:
+            self._user_max_caps.pop(uid, None)
+            if persist and callable(getattr(self.db, "set_setting", None)):
+                await self.db.set_setting(f"user_max_jobs:{uid}", "")
+            resolved = self.get_global_user_cap()
+        else:
+            clamped = max(1, min(12, int(limit)))
+            self._user_max_caps[uid] = clamped
+            if persist and callable(getattr(self.db, "set_setting", None)):
+                await self.db.set_setting(f"user_max_jobs:{uid}", str(clamped))
+            resolved = clamped
+        await self.notify_scheduler()
+        return resolved
+
+    async def set_user_pref_cap(
+        self, user_id: int, limit: int | None, *, persist: bool = True
+    ) -> int:
+        uid = int(user_id)
+        ceiling = self.get_user_effective_ceiling(uid)
+        if limit is None or int(limit) <= 0:
+            self._user_pref_caps.pop(uid, None)
+            if persist and callable(getattr(self.db, "set_setting", None)):
+                await self.db.set_setting(f"user_pref_jobs:{uid}", "")
+            resolved = ceiling
+        else:
+            clamped = max(1, min(ceiling, int(limit)))
+            self._user_pref_caps[uid] = clamped
+            if persist and callable(getattr(self.db, "set_setting", None)):
+                await self.db.set_setting(f"user_pref_jobs:{uid}", str(clamped))
+            resolved = clamped
+        await self.notify_scheduler()
+        return resolved
+
     async def start(self) -> None:
         if self._running:
             return
@@ -989,6 +1095,7 @@ class QueueManager:
                 logger.warning("No se pudo leer max_concurrent_jobs desde BD (%s); usando %d.", exc, resolved_conc)
         self.concurrency_limit = resolved_conc
         self.config.max_concurrent_jobs = resolved_conc
+        await self.load_user_concurrency_overrides()
         self._running = True
         self._workers = [
             asyncio.create_task(self._worker_loop(idx))
@@ -1320,7 +1427,6 @@ class QueueManager:
         for act_job in self._active.values():
             active_by_user[act_job.user_id] = active_by_user.get(act_job.user_id, 0) + 1
 
-        per_user_cap = max(1, int(getattr(self.config, "max_user_concurrent_jobs", 1) or 1))
         queued_users = [uid for uid in self._user_rr_order if any(j.user_id == uid for j in pending_jobs)]
         for j in pending_jobs:
             if j.user_id not in queued_users:
@@ -1336,11 +1442,18 @@ class QueueManager:
             start_pos = 0
         rotated_users = queued_users[start_pos:] + queued_users[:start_pos]
 
-        # Prioridad justa: usuarios por debajo de su cupo primero, luego menor número de trabajos activos y turno rotativo
+        # Límite estricto por usuario: nunca arrancar más trabajos que su límite efectivo
+        eligible_users = [
+            uid
+            for uid in rotated_users
+            if active_by_user.get(uid, 0) < self.get_user_effective_concurrency(uid)
+        ]
+        if not eligible_users:
+            return None
+
         best_user = min(
-            rotated_users,
+            eligible_users,
             key=lambda uid: (
-                0 if active_by_user.get(uid, 0) < per_user_cap else 1,
                 active_by_user.get(uid, 0),
                 rotated_users.index(uid),
             ),

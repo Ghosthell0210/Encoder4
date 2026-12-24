@@ -395,18 +395,41 @@ def format_user_settings_card(
     watermark_text: str = "",
     watermark_pos: str = "br",
     watched_count: int = 0,
+    eff_conc: int = 1,
+    user_ceiling: int = 1,
+    global_user_cap: int = 1,
+    has_custom_cap: bool = False,
+    active_jobs: int = 0,
+    pending_jobs: int = 0,
+    send_as_document: bool = False,
+    ls_capture_mode: bool = False,
+    has_personal_channel: bool = False,
 ) -> str:
-    """Tarjeta limpia de preferencias personales del usuario."""
-    wm_lbl = f"{safe_code(watermark_text, 28)} ({watermark_pos})" if watermark_text else "Desactivada"
+    """Tarjeta limpia de preferencias personales y límites del usuario."""
+    pos_labels = {"tl": "Arriba Izq.", "tr": "Arriba Der.", "bl": "Abajo Izq.", "br": "Abajo Der."}
+    wm_pos_lbl = pos_labels.get((watermark_pos or "br").lower(), watermark_pos or "br")
+    wm_lbl = f"{safe_code(watermark_text, 28)} ({wm_pos_lbl})" if watermark_text else "Desactivada"
+    conc_note = "estricto en orden" if eff_conc == 1 else "estricto simultáneo"
+    ceiling_note = f"asignado · global: {global_user_cap}" if has_custom_cap else "global"
+    send_lbl = "Documento" if send_as_document else "Video"
+    ls_cap_lbl = "Activado" if ls_capture_mode else "Desactivado"
+    canal_suffix = " (propio)" if has_personal_channel else ""
     return "\n".join(
         [
-            "⚙️ **Mis Ajustes · HydroCompress**",
+            "⚙️ **Mis Ajustes y Límites · HydroCompress**",
             f"`{DIVIDER}`",
+            f"├ **Subidas simultáneas:** `{eff_conc} / {user_ceiling}` *({conc_note})*",
+            f"├ **Techo permitido:** `{user_ceiling}` *({ceiling_note})*",
+            f"├ **Tus trabajos ahora:** `{active_jobs} activo(s) · {pending_jobs} en cola`",
+            f"├ **Modo de envío:** `{send_lbl}`",
             f"├ **Modo Lotes (`/auto`):** `{'Activado' if auto_mode else 'Desactivado'}`",
-            f"├ **Canal destino (`/canal`):** `{safe_code(canal_label, 32)}`",
+            f"├ **Captura `/ls`:** `{ls_cap_lbl}`",
+            f"├ **Canal destino (`/canal`):** `{safe_code(canal_label, 32)}`{canal_suffix}",
             f"├ **Vigilancia (`/canales`):** `{watched_count} seguimientos`",
             f"├ **Miniatura (`/setthumb`):** `{'Personalizada' if has_thumb else 'Automática'}`",
             f"└ **Marca de agua:** `{wm_lbl}`",
+            "",
+            "*(El límite elegido es estricto: con `1` tus archivos salen en orden FIFO uno tras otro.)*",
         ]
     )
 
@@ -416,24 +439,72 @@ def build_user_settings_keyboard(
     auto_mode: bool,
     has_thumb: bool,
     has_watermark: bool,
+    eff_conc: int = 1,
+    user_ceiling: int = 1,
+    send_as_document: bool = False,
+    ls_capture_mode: bool = False,
+    has_personal_channel: bool = False,
+    watermark_pos: str = "br",
 ) -> InlineKeyboardMarkup:
-    auto_lbl = "⚡ Lotes automáticos: ON" if auto_mode else "⚡ Lotes automáticos: OFF"
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto_cfg")],
+    ceiling = max(1, min(12, int(user_ceiling or 1)))
+    cur = max(1, min(ceiling, int(eff_conc or 1)))
+    rows: list[list[InlineKeyboardButton]] = []
+    if ceiling <= 6:
+        conc_row = [
+            InlineKeyboardButton(
+                f"✅ {n}" if n == cur else f"{n}",
+                callback_data=f"menu:ujobs:{n}",
+            )
+            for n in range(1, ceiling + 1)
+        ]
+        rows.append(conc_row)
+    else:
+        dec_val = max(1, cur - 1)
+        inc_val = min(ceiling, cur + 1)
+        rows.append(
+            [
+                InlineKeyboardButton("➖ 1", callback_data=f"menu:ujobs:{dec_val}"),
+                InlineKeyboardButton(f"Simultáneas: {cur}/{ceiling}", callback_data=f"menu:ujobs:{cur}"),
+                InlineKeyboardButton("➕ 1", callback_data=f"menu:ujobs:{inc_val}"),
+            ]
+        )
+
+    doc_lbl = "📎 Envío: Documento" if send_as_document else "🎬 Envío: Video"
+    auto_lbl = "⚡ Lotes /auto: ON" if auto_mode else "⚡ Lotes /auto: OFF"
+    ls_cap_lbl = "📁 Captura /ls: ON" if ls_capture_mode else "📁 Captura /ls: OFF"
+    rows.append(
+        [
+            InlineKeyboardButton(doc_lbl, callback_data="menu:toggle_doc"),
+            InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto_cfg"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(ls_cap_lbl, callback_data="menu:toggle_lscapture")])
+
+    rows.append(
         [
             InlineKeyboardButton("📡 Canales / Series", callback_data="ch:list"),
             InlineKeyboardButton("📊 Estadísticas", callback_data="menu:stats"),
-        ],
+        ]
+    )
+    rows.append(
         [
             InlineKeyboardButton("🎯 Guía /canal", callback_data="menu:tip_canal"),
             InlineKeyboardButton("🖼️ Guía Miniatura", callback_data="menu:tip_thumb"),
-        ],
-    ]
+        ]
+    )
+    if has_watermark:
+        pos_short = (watermark_pos or "br").upper()
+        rows.append(
+            [
+                InlineKeyboardButton(f"📐 Pos. Marca: {pos_short}", callback_data="menu:cycle_wm_pos"),
+                InlineKeyboardButton("🗑️ Quitar Marca", callback_data="menu:del_wm"),
+            ]
+        )
     clear_row: list[InlineKeyboardButton] = []
     if has_thumb:
         clear_row.append(InlineKeyboardButton("🗑️ Quitar Miniatura", callback_data="menu:del_thumb"))
-    if has_watermark:
-        clear_row.append(InlineKeyboardButton("🗑️ Quitar Marca", callback_data="menu:del_wm"))
+    if has_personal_channel:
+        clear_row.append(InlineKeyboardButton("🏠 Quitar Canal", callback_data="menu:clear_canal"))
     if clear_row:
         rows.append(clear_row)
     rows.append([InlineKeyboardButton("⬅️ Volver al Menú", callback_data="menu:home")])

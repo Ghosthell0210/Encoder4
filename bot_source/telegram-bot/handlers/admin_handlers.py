@@ -422,6 +422,8 @@ def register_admin_handlers(
                 await queue_mgr.set_concurrency_limit(c_val, persist=False)
             else:
                 queue_mgr.concurrency_limit = c_val
+        if "max_user_concurrent_jobs" in parsed and hasattr(queue_mgr, "notify_scheduler"):
+            await queue_mgr.notify_scheduler()
         return "Actualizado: " + " · ".join(changed_parts)
 
     pending_restart_tokens: dict[str, float] = {}
@@ -596,15 +598,99 @@ def register_admin_handlers(
             "*(Pulsa **📄 Descargar Errores Hoy** o usa `/logs errdoc` para bajar el archivo completo)*"
         )
 
-    async def _render_users_text() -> str:
+    def _user_cap_summary(uid: int) -> tuple[int, int | None, int | None, int]:
+        global_cap = (
+            int(queue_mgr.get_global_user_cap())
+            if hasattr(queue_mgr, "get_global_user_cap")
+            else max(1, min(12, int(getattr(config, "max_user_concurrent_jobs", 1) or 1)))
+        )
+        custom_max = (
+            queue_mgr.get_user_max_cap_override(uid)
+            if hasattr(queue_mgr, "get_user_max_cap_override")
+            else None
+        )
+        user_pref = (
+            queue_mgr.get_user_selected_cap(uid)
+            if hasattr(queue_mgr, "get_user_selected_cap")
+            else None
+        )
+        ceiling = custom_max if custom_max is not None else global_cap
+        return global_cap, custom_max, user_pref, ceiling
+
+    async def _render_users_view() -> tuple[str, InlineKeyboardMarkup]:
         users = await db.list_users()
-        lines = [f"👥 **Usuarios Autorizados ({len(users)})**", f"`{DIVIDER}`"]
+        global_cap = (
+            int(queue_mgr.get_global_user_cap())
+            if hasattr(queue_mgr, "get_global_user_cap")
+            else max(1, min(12, int(getattr(config, "max_user_concurrent_jobs", 1) or 1)))
+        )
+        lines = [
+            f"👥 **Usuarios Autorizados ({len(users)})**",
+            f"`{DIVIDER}`",
+            f"*(Límite global por usuario: `{global_cap}`)*",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        btn_pair: list[InlineKeyboardButton] = []
         for u in users[:40]:
             uname = f"@{safe_code(u.username, 32)}" if u.username else "sin alias"
             tag = " *(Dueño)*" if u.user_id == config.owner_id else ""
-            lines.append(f"• `{u.user_id}` ({uname}){tag}")
-        lines.append("\n*(Usa `/adduser <ID>` o `/deluser <ID>` para gestionar)*")
-        return "\n".join(lines)
+            _g, custom_max, user_pref, ceiling = _user_cap_summary(u.user_id)
+            cap_txt = f"techo={custom_max}" if custom_max is not None else f"global={ceiling}"
+            eff_txt = min(user_pref, ceiling) if user_pref is not None else ceiling
+            pref_txt = f" · usa={eff_txt}" if user_pref is not None else ""
+            lines.append(f"• `{u.user_id}` ({uname}){tag} — `{cap_txt}{pref_txt}`")
+            short_lbl = f"@{u.username[:10]}" if u.username else str(u.user_id)
+            btn_pair.append(
+                InlineKeyboardButton(
+                    f"👤 {short_lbl} ({ceiling})",
+                    callback_data=f"adm:ulim:{u.user_id}",
+                )
+            )
+            if len(btn_pair) == 2:
+                rows.append(btn_pair)
+                btn_pair = []
+        if btn_pair:
+            rows.append(btn_pair)
+        lines.append("\n*(Usa `/adduser <ID>`, `/deluser <ID>` o `/users limit <ID> <1..12|global>`)*")
+        rows.append([InlineKeyboardButton("🔄 Actualizar", callback_data="adm:users"), InlineKeyboardButton("⬅️ Panel Admin", callback_data="adm:home")])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def _render_users_text() -> str:
+        text, _kb = await _render_users_view()
+        return text
+
+    async def _render_user_limit_editor(target_uid: int) -> tuple[str, InlineKeyboardMarkup]:
+        u = await db.get_user(target_uid)
+        uname = f"@{safe_code(u.username, 32)}" if (u and u.username) else "sin alias"
+        global_cap, custom_max, user_pref, ceiling = _user_cap_summary(target_uid)
+        eff_now = min(user_pref, ceiling) if user_pref is not None else ceiling
+        lines = [
+            f"🎛️ **Techo de Subidas · `{target_uid}` ({uname})**",
+            f"`{DIVIDER}`",
+            f"├ **Techo asignado:** `{f'{custom_max} (propio)' if custom_max is not None else f'{global_cap} (global)'}`",
+            f"├ **Preferencia del usuario:** `{user_pref if user_pref is not None else 'Sin limitar (usa techo)'}`",
+            f"└ **Efectivo ahora:** `{eff_now}` *(estricto)*",
+            "",
+            "Elige el techo máximo permitido para este usuario en `/ajustes`:",
+        ]
+        vals_row = [
+            InlineKeyboardButton(
+                f"✅ {n}" if custom_max == n else f"{n}",
+                callback_data=f"adm:ulimset:{target_uid}:{n}",
+            )
+            for n in range(1, 7)
+        ]
+        global_lbl = f"✅ Global ({global_cap})" if custom_max is None else f"🌐 Global ({global_cap})"
+        rows: list[list[InlineKeyboardButton]] = [
+            vals_row[:3],
+            vals_row[3:],
+            [InlineKeyboardButton(global_lbl, callback_data=f"adm:ulimset:{target_uid}:0")],
+            [
+                InlineKeyboardButton("⬅️ Usuarios", callback_data="adm:users"),
+                InlineKeyboardButton("🏠 Panel Admin", callback_data="adm:home"),
+            ],
+        ]
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
 
     async def _render_incidents_text() -> str:
         incidents = await db.list_agent_incidents(limit=6) if hasattr(db, "list_agent_incidents") else []
@@ -901,10 +987,44 @@ def register_admin_handlers(
     async def cmd_users(_client: Client, message: Message) -> None:
         if not await _is_owner(message):
             return
+        parts = (message.text or "").split()
+        if len(parts) >= 2 and parts[1].strip().lower() in {"limit", "limite", "límite", "max", "techo"}:
+            if len(parts) < 4 or not parts[2].strip().lstrip("-").isdigit():
+                await safe_reply_text(
+                    message,
+                    "Uso: `/users limit <ID> <1..12|global>`",
+                )
+                return
+            target_uid = int(parts[2].strip())
+            raw_val = parts[3].strip().lower()
+            if raw_val in {"global", "auto", "default", "reset", "0"}:
+                new_val: int | None = None
+            elif raw_val.isdigit():
+                new_val = max(1, min(12, int(raw_val)))
+            else:
+                await safe_reply_text(
+                    message,
+                    "Valor inválido. Usa un número `1..12` o `global`.",
+                )
+                return
+            if hasattr(queue_mgr, "set_user_max_cap"):
+                resolved = await queue_mgr.set_user_max_cap(target_uid, new_val)
+            else:
+                await db.set_setting(f"user_max_jobs:{target_uid}", "" if new_val is None else str(new_val))
+                resolved = int(new_val if new_val is not None else getattr(config, "max_user_concurrent_jobs", 1))
+            label = f"`{resolved}` (global)" if new_val is None else f"`{resolved}` (asignado)"
+            text, kb = await _render_user_limit_editor(target_uid)
+            await safe_reply_text(
+                message,
+                f"✅ Techo actualizado para `{target_uid}`: {label}\n\n{text}",
+                reply_markup=kb,
+            )
+            return
+        text, kb = await _render_users_view()
         await safe_reply_text(
             message,
-            await _render_users_text(),
-            reply_markup=_admin_sub_kb("adm:users"),
+            text,
+            reply_markup=kb,
         )
 
     @app.on_message(filters.command("adduser"))
@@ -2141,11 +2261,41 @@ def register_admin_handlers(
             return
         elif action == "users":
             await query.answer()
+            text, kb = await _render_users_view()
             await safe_edit_text(
                 query.message,
-                await _render_users_text(),
-                reply_markup=_admin_sub_kb("adm:users"),
+                text,
+                reply_markup=kb,
             )
+            return
+        elif action.startswith("ulim:"):
+            raw_uid = action.split(":", 1)[1].strip()
+            if not raw_uid.lstrip("-").isdigit():
+                await query.answer("ID de usuario inválido.", show_alert=True)
+                return
+            target_uid = int(raw_uid)
+            await query.answer()
+            text, kb = await _render_user_limit_editor(target_uid)
+            await safe_edit_text(query.message, text, reply_markup=kb)
+            return
+        elif action.startswith("ulimset:"):
+            parts = action.split(":")
+            if len(parts) != 3 or not parts[1].lstrip("-").isdigit() or not parts[2].isdigit():
+                await query.answer("Parámetros inválidos.", show_alert=True)
+                return
+            target_uid = int(parts[1])
+            val_int = int(parts[2])
+            new_limit: int | None = None if val_int <= 0 else max(1, min(12, val_int))
+            if hasattr(queue_mgr, "set_user_max_cap"):
+                resolved = await queue_mgr.set_user_max_cap(target_uid, new_limit)
+            else:
+                await db.set_setting(f"user_max_jobs:{target_uid}", "" if new_limit is None else str(new_limit))
+                resolved = int(new_limit if new_limit is not None else getattr(config, "max_user_concurrent_jobs", 1))
+            await query.answer(
+                f"Techo de {target_uid}: {'global (' + str(resolved) + ')' if new_limit is None else resolved}"
+            )
+            text, kb = await _render_user_limit_editor(target_uid)
+            await safe_edit_text(query.message, text, reply_markup=kb)
             return
         elif action == "health":
             await query.answer("Consultando salud...")

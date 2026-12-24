@@ -162,6 +162,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("canal", "Configurar canal o grupo de destino"),
     BotCommand("canales", "Seguir canales en vivo o series"),
     BotCommand("tasas", "Tasas de cambio en Cuba (elTOQUE v2)"),
+    BotCommand("ajustes", "Tus ajustes y límite de subidas simultáneas"),
     BotCommand("queue", "Ver cola de trabajos activos"),
     BotCommand("cancel", "Cancelar trabajos o búsquedas en curso"),
     BotCommand("help", "Guía interactiva de uso"),

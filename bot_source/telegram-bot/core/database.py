@@ -76,7 +76,7 @@ def is_safe_backup_setting_key(key: str) -> bool:
         return False
     if clean in SAFE_BACKUP_SETTING_KEYS:
         return True
-    if clean.startswith("ls_capture_mode:"):
+    if clean.startswith(("ls_capture_mode:", "user_max_jobs:", "user_pref_jobs:")):
         uid_part = clean.split(":", 1)[1]
         return uid_part.isdigit()
     return False

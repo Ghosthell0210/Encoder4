@@ -123,6 +123,13 @@ except ImportError:
         return False
 
 try:
+    from core.juegosdepcfull import fetch_juegosdepcfull_post, is_juegosdepcfull_url
+except ImportError:
+    fetch_juegosdepcfull_post = None  # type: ignore
+    def is_juegosdepcfull_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
     from core.submanhwa import (
         SubmanhwaChapter,
         download_chapters_to_zip_pack,
@@ -3231,10 +3238,26 @@ class QueueManager:
                 and is_dodi_url(job.source_url)
                 and fetch_dodi_post is not None
             )
-            if is_gz_retry or is_dodi_retry:
+            is_jdpc_retry = bool(
+                not is_ccv_retry
+                and not is_mmkv_retry
+                and not is_gp_retry
+                and not is_gz_retry
+                and not is_dodi_retry
+                and job.source_url
+                and is_juegosdepcfull_url(job.source_url)
+                and fetch_juegosdepcfull_post is not None
+            )
+            if is_gz_retry or is_dodi_retry or is_jdpc_retry:
                 pc_post = None
-                with contextlib.suppress(Exception):
-                    pc_post = await (fetch_dodi_post(job.source_url) if is_dodi_retry else fetch_gamezfull_post(job.source_url))
+                try:
+                    pc_post = await (
+                        fetch_dodi_post(job.source_url)
+                        if is_dodi_retry
+                        else (fetch_juegosdepcfull_post(job.source_url) if is_jdpc_retry else fetch_gamezfull_post(job.source_url))
+                    )
+                except Exception as retry_exc:
+                    logger.warning("No se pudo recargar ficha PC en reintento (%s): %s", job.job_id, retry_exc)
                 if pc_post is not None and getattr(pc_post, "downloads", None):
                     from types import SimpleNamespace as _SimpleNamespace
 

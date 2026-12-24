@@ -227,6 +227,23 @@ except ImportError:
     def build_dodi_filename(title: str, *, release_tag: str = "", ext: str = ".rar") -> str:  # type: ignore
         return f"{title or 'juego_pc'}{ext}"
 
+try:
+    from core.juegosdepcfull import (
+        JUEGOSDEPCFULL_DEFAULT_PASSWORDS,
+        build_juegosdepcfull_filename,
+        fetch_juegosdepcfull_post,
+        is_juegosdepcfull_url,
+    )
+except ImportError:
+    JUEGOSDEPCFULL_DEFAULT_PASSWORDS = ()  # type: ignore
+    fetch_juegosdepcfull_post = None  # type: ignore
+    def is_juegosdepcfull_url(url: str) -> bool:  # type: ignore
+        return False
+    def build_juegosdepcfull_filename(title: str, *, release_tag: str = "", ext: str = ".rar") -> str:  # type: ignore
+        return f"{title or 'juego_pc'}{ext}"
+
+from core.link_checker import filter_available_download_options
+
 from core import net_guard
 from core.archive_tools import (
     DEFAULT_WORKSPACE_TTL_HOURS,
@@ -2037,19 +2054,44 @@ async def _probe_host_folder(url: str, host: str, bin_dir: Path) -> UrlProbeResu
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
     url = _validate_external_url(url)
-    if (is_gamezfull_url(url) and fetch_gamezfull_post is not None) or (is_dodi_url(url) and fetch_dodi_post is not None):
+    if (
+        (is_gamezfull_url(url) and fetch_gamezfull_post is not None)
+        or (is_dodi_url(url) and fetch_dodi_post is not None)
+        or (is_juegosdepcfull_url(url) and fetch_juegosdepcfull_post is not None)
+    ):
         is_dodi = is_dodi_url(url)
-        site_lbl = "DODI Repacks" if is_dodi else "Gamezfull"
+        is_jdpc = is_juegosdepcfull_url(url)
+        site_lbl = "DODI Repacks" if is_dodi else ("JuegosDePCFull" if is_jdpc else "Gamezfull")
         try:
-            pc_post = await (fetch_dodi_post(url) if is_dodi else fetch_gamezfull_post(url))
+            pc_post = await (
+                fetch_dodi_post(url)
+                if is_dodi
+                else (fetch_juegosdepcfull_post(url) if is_jdpc else fetch_gamezfull_post(url))
+            )
         except Exception as exc:
             logger.warning("%s falló en probe (%s): %s", site_lbl, url[:80], exc)
             pc_post = None
         if pc_post is not None:
+            alive_pc_dl = list(pc_post.downloads or [])
+            if alive_pc_dl:
+                try:
+                    alive_pc_dl, _rm_pc, _dead_pc = await filter_available_download_options(
+                        alive_pc_dl,
+                        url_getter=lambda opt: getattr(opt, "urls", ()) or (),
+                        is_multipart=lambda opt: getattr(opt, "kind", "") == "multipart" or len(getattr(opt, "urls", ()) or ()) > 1,
+                        bin_dir=bin_dir,
+                        keep_unknown=True,
+                    )
+                except Exception as chk_exc:
+                    logger.warning("Verificación de enlaces falló en probe %s: %s", site_lbl, chk_exc)
             pc_fname = (
                 build_dodi_filename(pc_post.title, release_tag=pc_post.release_tag, ext=".rar")
                 if is_dodi
-                else build_gamezfull_filename(pc_post.title, release_tag=pc_post.release_tag, ext=".rar")
+                else (
+                    build_juegosdepcfull_filename(pc_post.title, release_tag=pc_post.release_tag, ext=".rar")
+                    if is_jdpc
+                    else build_gamezfull_filename(pc_post.title, release_tag=pc_post.release_tag, ext=".rar")
+                )
             )
             return UrlProbeResult(
                 url=pc_post.url,
@@ -2057,13 +2099,13 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                 is_direct_file=True,
                 is_non_video=True,
                 filename=pc_fname,
-                extractor_key="dodi" if is_dodi else "gamezfull",
-                rescued_by_playwright=bool(pc_post.downloads),
+                extractor_key="dodi" if is_dodi else ("juegosdepcfull" if is_jdpc else "gamezfull"),
+                rescued_by_playwright=bool(alive_pc_dl),
                 poster_url=pc_post.poster_url or "",
                 overview=pc_post.overview or "",
                 genres=list(pc_post.genres or []),
                 languages=list(pc_post.languages or []),
-                servers=[opt.label for opt in pc_post.downloads],
+                servers=[opt.label for opt in alive_pc_dl],
             )
 
     site_handler = get_site_handler(url)
@@ -2079,15 +2121,42 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             )
             site_opts = []
         if site_opts:
-            return _site_options_to_probe_result(url, site_handler, site_opts)
+            try:
+                site_opts, _rm_opts, _dead_opts = await filter_available_download_options(
+                    site_opts,
+                    url_getter=lambda opt: [opt.url] if getattr(opt, "url", "") else [],
+                    is_multipart=lambda _opt: False,
+                    bin_dir=bin_dir,
+                    keep_unknown=True,
+                )
+            except Exception as chk_exc:
+                logger.warning(
+                    "Verificación de enlaces falló en SiteHandler %s: %s",
+                    site_handler.name or type(site_handler).__name__,
+                    chk_exc,
+                )
+            if site_opts:
+                return _site_options_to_probe_result(url, site_handler, site_opts)
 
     if is_compucalitv_url(url):
         try:
             ccv_post = await fetch_compucalitv_post(url)
             if ccv_post is not None:
+                alive_ccv_downloads = list(ccv_post.downloads or [])
+                if alive_ccv_downloads:
+                    try:
+                        alive_ccv_downloads, _rm_ccv, _dead_ccv = await filter_available_download_options(
+                            alive_ccv_downloads,
+                            url_getter=lambda dl: [dl.url] if getattr(dl, "url", "") else [],
+                            is_multipart=lambda _dl: False,
+                            bin_dir=bin_dir,
+                            keep_unknown=True,
+                        )
+                    except Exception as chk_exc:
+                        logger.warning("Verificación de enlaces falló en CompucaliTV: %s", chk_exc)
                 by_height: dict[int, UrlQualityOption] = {}
                 untagged_size = 0
-                for dl in ccv_post.downloads:
+                for dl in alive_ccv_downloads:
                     if dl.height <= 0:
                         if dl.size_bytes > 0 and (untagged_size == 0 or dl.size_bytes < untagged_size):
                             untagged_size = dl.size_bytes
@@ -5221,12 +5290,29 @@ async def download_from_url(
             )
         return out_apk
 
-    if (is_gamezfull_url(url) and fetch_gamezfull_post is not None) or (is_dodi_url(url) and fetch_dodi_post is not None):
+    if (
+        (is_gamezfull_url(url) and fetch_gamezfull_post is not None)
+        or (is_dodi_url(url) and fetch_dodi_post is not None)
+        or (is_juegosdepcfull_url(url) and fetch_juegosdepcfull_post is not None)
+    ):
         is_dodi_site = is_dodi_url(url)
-        pc_site_name = "DODI Repacks" if is_dodi_site else "Gamezfull"
-        pc_default_pws = DODI_DEFAULT_PASSWORDS if is_dodi_site else GAMEZFULL_DEFAULT_PASSWORDS
-        _pc_fn_builder = build_dodi_filename if is_dodi_site else build_gamezfull_filename
-        gz_post = await (fetch_dodi_post(url) if is_dodi_site else fetch_gamezfull_post(url))
+        is_jdpc_site = is_juegosdepcfull_url(url)
+        pc_site_name = "DODI Repacks" if is_dodi_site else ("JuegosDePCFull" if is_jdpc_site else "Gamezfull")
+        pc_default_pws = (
+            DODI_DEFAULT_PASSWORDS
+            if is_dodi_site
+            else (JUEGOSDEPCFULL_DEFAULT_PASSWORDS if is_jdpc_site else GAMEZFULL_DEFAULT_PASSWORDS)
+        )
+        _pc_fn_builder = (
+            build_dodi_filename
+            if is_dodi_site
+            else (build_juegosdepcfull_filename if is_jdpc_site else build_gamezfull_filename)
+        )
+        gz_post = await (
+            fetch_dodi_post(url)
+            if is_dodi_site
+            else (fetch_juegosdepcfull_post(url) if is_jdpc_site else fetch_gamezfull_post(url))
+        )
         if gz_post is not None:
             filename_hint = filename_hint or _pc_fn_builder(
                 gz_post.title,

@@ -64,8 +64,10 @@ from core.pivigames import (
     parse_pivigames_wp_post,
     parse_pivigames_wp_posts,
 )
+from core.juegosdepcfull import JuegosDePCFullSearchResult, parse_juegosdepcfull_wp_post
 from core.ui_helpers import compute_bot_disk_snapshot, format_disk_usage_bar
 from handlers.pcgames_handlers import (
+    _disabled_pcgame_source_reason,
     _format_pcgames_search_summary,
     _interleave_pc_results,
     _item_source,
@@ -263,28 +265,39 @@ class LsBudgetPcGamesAndUserErrorsTests(unittest.TestCase):
     def test_pcgames_interleave_and_filters_for_four_sources(self) -> None:
         gz = [GamezfullSearchResult(title="G1", url="https://gamezfull.com/g1/")]
         dd = [DodiSearchResult(title="D1", url="https://dodi-repacks.pro/d1/")]
-        pv = [PiviSearchResult(title="P1", url="https://pivigames.blog/p1/")]
-        ak = [AnkerSearchResult(title="A1", url="https://ankergames.net/game/a1")]
-        merged = _interleave_pc_results(gz, dd, pv, ak)
-        self.assertEqual([_item_source(x) for x in merged], ["gamezfull", "dodi", "pivigames", "ankergames"])
+        jd = [JuegosDePCFullSearchResult(title="J1", url="https://juegosdepcfull.com/j1/")]
+        merged = _interleave_pc_results(gz, dd, jd)
+        self.assertEqual([_item_source(x) for x in merged], ["gamezfull", "dodi", "juegosdepcfull"])
         summary = _format_pcgames_search_summary("elden", merged)
-        self.assertIn("PiviGames", summary)
-        self.assertIn("AnkerGames", summary)
+        self.assertIn("Gamezfull", summary)
+        self.assertIn("DODI", summary)
+        self.assertIn("JuegosDePCFull", summary)
+        self.assertNotIn("PiviGames", summary)
+        self.assertNotIn("AnkerGames", summary)
         kb = build_pcgames_search_keyboard("pgs_1", merged)
         cb_data = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-        self.assertIn("pcgames:flt:pgs_1:pivigames", cb_data)
-        self.assertIn("pcgames:flt:pgs_1:ankergames", cb_data)
+        self.assertIn("pcgames:flt:pgs_1:juegosdepcfull", cb_data)
+        self.assertNotIn("pcgames:flt:pgs_1:pivigames", cb_data)
+        self.assertNotIn("pcgames:flt:pgs_1:ankergames", cb_data)
 
-        pivi_post = parse_pivigames_wp_post(
+        self.assertIsNotNone(_disabled_pcgame_source_reason("https://pivigames.blog/p1/"))
+        self.assertIsNotNone(_disabled_pcgame_source_reason("https://www.blizzboygames.net/b1/"))
+        self.assertIsNotNone(_disabled_pcgame_source_reason("https://ankergames.net/game/a1"))
+        self.assertIsNone(_disabled_pcgame_source_reason("https://juegosdepcfull.com/j1/"))
+
+        jd_post = parse_juegosdepcfull_wp_post(
             {
-                "link": "https://pivigames.blog/p1/",
-                "title": {"rendered": "P1 Game"},
-                "content": {"rendered": '<a href="https://pastevi.com/?v=abc">DL</a>'},
-            }
+                "link": "https://juegosdepcfull.com/j1/",
+                "title": {"rendered": "J1 Game"},
+                "content": {"rendered": '<a href="https://playpastelinks.com/p/G0c3I">DL</a>'},
+            },
+            resolved_urls=["https://mega.nz/file/abc#key"],
         )
-        assert pivi_post is not None
-        cap = format_pcgames_ficha_caption(pivi_post)
-        self.assertIn("PiviGames", cap)
+        assert jd_post is not None
+        cap = format_pcgames_ficha_caption(jd_post, checked_total=3, checked_removed=2)
+        self.assertIn("JuegosDePCFull", cap)
+        self.assertIn("1/3", cap)
+        self.assertIn("2 caída(s) ocultada(s)", cap)
 
     def test_queue_manager_source_enforces_user_friendly_error_and_guaranteed_send(self) -> None:
         import asyncio

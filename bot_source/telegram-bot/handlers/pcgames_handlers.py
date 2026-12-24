@@ -14,15 +14,8 @@ from hydrogram import Client, filters
 from hydrogram.enums import ParseMode
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from core.ankergames import (
-    AnkerDownloadOption,
-    AnkerPost,
-    AnkerSearchResult,
-    build_ankergames_filename,
-    fetch_ankergames_post,
-    is_ankergames_url,
-    search_ankergames,
-)
+from core.ankergames import is_ankergames_url
+from core.blizzboygames import is_blizzboygames_url
 from core.database import make_canonical_item_key
 from core.dodi_repacks import (
     DodiDownloadOption,
@@ -44,28 +37,17 @@ from core.gamezfull import (
     is_gamezfull_url,
     search_gamezfull,
 )
-from core.blizzboygames import (
-    BlizzBoyDownloadOption,
-    BlizzBoyPost,
-    BlizzBoySearchResult,
-    build_blizzboygames_filename,
-    fetch_blizzboygames_post,
-    is_blizzboygames_url,
-    is_blizzpaste_url,
-    resolve_blizzpaste_links,
-    search_blizzboygames,
+from core.juegosdepcfull import (
+    JuegosDePCFullDownloadOption,
+    JuegosDePCFullPost,
+    JuegosDePCFullSearchResult,
+    build_juegosdepcfull_filename,
+    fetch_juegosdepcfull_post,
+    is_juegosdepcfull_url,
+    search_juegosdepcfull,
 )
-from core.pivigames import (
-    PiviDownloadOption,
-    PiviPost,
-    PiviSearchResult,
-    build_pivigames_filename,
-    fetch_pivigames_post,
-    is_pastevi_url,
-    is_pivigames_url,
-    resolve_pastevi_links,
-    search_pivigames,
-)
+from core.link_checker import filter_available_download_options
+from core.pivigames import is_pivigames_url
 from core.queue_manager import CompressionJob
 
 logger = logging.getLogger("hydrocompress.pcgames_handlers")
@@ -93,27 +75,31 @@ def _item_source(item: Any) -> str:
     raw_u = str(getattr(item, "url", "") or "")
     if is_dodi_url(raw_u):
         return "dodi"
-    if is_pivigames_url(raw_u):
-        return "pivigames"
-    if is_blizzboygames_url(raw_u):
-        return "blizzboygames"
-    if is_ankergames_url(raw_u):
-        return "ankergames"
+    if is_juegosdepcfull_url(raw_u):
+        return "juegosdepcfull"
     return "gamezfull"
+
+
+def _disabled_pcgame_source_reason(url: str) -> tuple[str, str] | None:
+    if is_pivigames_url(url):
+        return ("PiviGames", "sus enlaces pasan por pastevi.com, que exige verificación Cloudflare Turnstile.")
+    if is_blizzboygames_url(url):
+        return ("BlizzBoyGames", "sus enlaces pasan por blizzpaste.com, que exige verificación Cloudflare Turnstile.")
+    if is_ankergames_url(url):
+        return ("AnkerGames", "su buscador actual responde HTTP 404.")
+    return None
 
 
 _SOURCE_META: dict[str, tuple[str, str]] = {
     "gamezfull": ("🎮", "Gamezfull"),
     "dodi": ("💿", "DODI Repacks"),
-    "pivigames": ("🟣", "PiviGames"),
-    "blizzboygames": ("🔵", "BlizzBoyGames"),
-    "ankergames": ("⚓", "AnkerGames"),
+    "juegosdepcfull": ("🟢", "JuegosDePCFull"),
 }
 
 
 def _source_badge(src: str) -> str:
     icon, lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
-    short_lbl = "DODI" if src == "dodi" else ("BlizzBoy" if src == "blizzboygames" else lbl)
+    short_lbl = "DODI" if src == "dodi" else ("PCFull" if src == "juegosdepcfull" else lbl)
     return f"{icon} {short_lbl}"
 
 
@@ -124,14 +110,12 @@ def _source_display_name(src: str) -> str:
 def _interleave_pc_results(
     gz_items: list[GamezfullSearchResult],
     dodi_items: list[DodiSearchResult],
-    pivi_items: list[PiviSearchResult] | None = None,
-    anker_items: list[AnkerSearchResult] | None = None,
-    blizz_items: list[BlizzBoySearchResult] | None = None,
+    jdpc_items: list[JuegosDePCFullSearchResult] | None = None,
     *,
     limit: int = 0,
 ) -> list[Any]:
     max_results = int(limit or 0)
-    buckets = [b for b in (gz_items, dodi_items, pivi_items or [], blizz_items or [], anker_items or []) if b]
+    buckets = [b for b in (gz_items, dodi_items, jdpc_items or []) if b]
     if not buckets:
         return []
     out: list[Any] = []
@@ -160,7 +144,7 @@ def _format_pcgames_search_summary(
 ) -> str:
     safe_q = html.escape(query or "")
     lines = [
-        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI + PiviGames + BlizzBoy + AnkerGames*)</b>",
+        "🎮 <b>Catálogo Juegos PC (Gamezfull + DODI + JuegosDePCFull)</b>",
         f"🔎 Búsqueda: <code>{safe_q}</code>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
@@ -214,9 +198,7 @@ def build_pcgames_search_keyboard(
             ("all", "Todos"),
             ("gamezfull", "🎮 Gamezfull"),
             ("dodi", "💿 DODI"),
-            ("pivigames", "🟣 Pivi"),
-            ("blizzboygames", "🔵 BlizzBoy"),
-            ("ankergames", "⚓ Anker"),
+            ("juegosdepcfull", "🟢 PCFull"),
         ]
         flt_btns = [
             InlineKeyboardButton(
@@ -255,7 +237,12 @@ def build_pcgames_search_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | BlizzBoyPost | AnkerPost) -> str:
+def format_pcgames_ficha_caption(
+    details: GamezfullPost | DodiPost | JuegosDePCFullPost,
+    *,
+    checked_total: int | None = None,
+    checked_removed: int = 0,
+) -> str:
     src = _item_source(details)
     icon, src_lbl = _SOURCE_META.get(src, ("🎮", "Gamezfull"))
     lines = [
@@ -283,7 +270,12 @@ def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | 
         ov = details.overview[:190] + ("…" if len(details.overview) > 190 else "")
         lines.append(f"\n📖 <i>{html.escape(ov)}</i>")
 
-    lines.append(f"\n📥 <b>Opciones de descarga disponibles ({len(details.downloads)}):</b>")
+    if checked_total is not None and checked_removed > 0:
+        lines.append(
+            f"\n📥 <b>Opciones disponibles ({len(details.downloads)}/{checked_total} · {checked_removed} caída(s) ocultada(s)):</b>"
+        )
+    else:
+        lines.append(f"\n📥 <b>Opciones de descarga disponibles ({len(details.downloads)}):</b>")
     out = "\n".join(lines)
     if len(out) > 1000:
         out = out[:995] + "…"
@@ -292,7 +284,7 @@ def format_pcgames_ficha_caption(details: GamezfullPost | DodiPost | PiviPost | 
 
 def build_pcgames_details_keyboard(
     details_id: str,
-    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption] | list[PiviDownloadOption] | list[BlizzBoyDownloadOption] | list[AnkerDownloadOption],
+    downloads: list[GamezfullDownloadOption] | list[DodiDownloadOption] | list[JuegosDePCFullDownloadOption],
     search_id: str = "",
     fallback_size: str = "",
 ) -> InlineKeyboardMarkup:
@@ -412,19 +404,26 @@ def register_pcgames_handlers(
         search_id: str = "",
         edit_msg: Message | None = None,
     ) -> None:
+        disabled_info = _disabled_pcgame_source_reason(url)
+        if disabled_info is not None:
+            d_lbl, d_why = disabled_info
+            err_txt = (
+                f"⚠️ <b>{d_lbl} está desactivado temporalmente</b>\n"
+                f"No se puede extraer automáticamente porque {d_why}\n"
+                "Usa <code>/pcgames</code> para buscar en Gamezfull, DODI o JuegosDePCFull."
+            )
+            if edit_msg is not None:
+                await _safe_edit_panel(edit_msg, err_txt)
+            else:
+                await anchor_msg.reply_text(err_txt, parse_mode=ParseMode.HTML)
+            return
+
         if is_dodi_url(url):
             site_lbl = "DODI Repacks"
             details = await fetch_dodi_post(url)
-        elif is_pivigames_url(url):
-            site_lbl = "PiviGames"
-            details = await fetch_pivigames_post(url)
-        elif is_blizzboygames_url(url):
-            site_lbl = "BlizzBoyGames"
-            details = await fetch_blizzboygames_post(url)
-        elif is_ankergames_url(url):
-            site_lbl = "AnkerGames"
-            bin_d = getattr(config, "bin_dir", None) if config is not None else None
-            details = await fetch_ankergames_post(url, bin_dir=bin_d)
+        elif is_juegosdepcfull_url(url):
+            site_lbl = "JuegosDePCFull"
+            details = await fetch_juegosdepcfull_post(url)
         else:
             site_lbl = "Gamezfull"
             details = await fetch_gamezfull_post(url)
@@ -436,6 +435,32 @@ def register_pcgames_handlers(
                 await anchor_msg.reply_text(err_txt, parse_mode=ParseMode.HTML)
             return
 
+        raw_total = len(details.downloads)
+        if edit_msg is not None:
+            await _safe_edit_panel(
+                edit_msg,
+                f"🔎 <b>Comprobando disponibilidad de {raw_total} opción(es) en {site_lbl}...</b>",
+            )
+        bin_d = getattr(config, "bin_dir", None) if config is not None else None
+        alive_downloads, removed_cnt, _dead_urls = await filter_available_download_options(
+            details.downloads,
+            url_getter=lambda opt: getattr(opt, "urls", ()) or (),
+            is_multipart=lambda opt: getattr(opt, "kind", "") == "multipart" or len(getattr(opt, "urls", ()) or ()) > 1,
+            bin_dir=bin_d,
+            keep_unknown=True,
+        )
+        if not alive_downloads:
+            err_txt = (
+                f"❌ <b>Todos los enlaces de este juego en {site_lbl} están caídos o eliminados.</b>\n"
+                f"Se comprobaron {raw_total} opción(es) y ninguna estuvo disponible."
+            )
+            if edit_msg is not None:
+                await _safe_edit_panel(edit_msg, err_txt)
+            else:
+                await anchor_msg.reply_text(err_txt, parse_mode=ParseMode.HTML)
+            return
+        details.downloads = alive_downloads
+
         details_id = f"pgd_{secrets.token_hex(4)}"
         pending_pcgames_details[details_id] = {
             "ts": time.time(),
@@ -444,7 +469,11 @@ def register_pcgames_handlers(
             "user_id": user_id,
         }
 
-        caption = format_pcgames_ficha_caption(details)
+        caption = format_pcgames_ficha_caption(
+            details,
+            checked_total=raw_total,
+            checked_removed=removed_cnt,
+        )
         kb = build_pcgames_details_keyboard(
             details_id,
             details.downloads,
@@ -475,21 +504,26 @@ def register_pcgames_handlers(
     async def _run_pcgames_search(message: Message, query: str) -> None:
         _cleanup_pcgames_caches()
         clean_q = " ".join((query or "").split()).strip()
+        disabled_info = _disabled_pcgame_source_reason(clean_q)
+        if disabled_info is not None:
+            d_lbl, d_why = disabled_info
+            await message.reply_text(
+                f"⚠️ <b>{d_lbl} está desactivado temporalmente</b>\n"
+                f"No se puede extraer automáticamente porque {d_why}\n"
+                "Usa <code>/pcgames</code> para buscar en Gamezfull, DODI o JuegosDePCFull.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         if (
             is_gamezfull_url(clean_q)
             or is_dodi_url(clean_q)
-            or is_pivigames_url(clean_q)
-            or is_blizzboygames_url(clean_q)
-            or is_ankergames_url(clean_q)
+            or is_juegosdepcfull_url(clean_q)
         ):
             if is_dodi_url(clean_q):
                 site_lbl = "DODI Repacks"
-            elif is_pivigames_url(clean_q):
-                site_lbl = "PiviGames"
-            elif is_blizzboygames_url(clean_q):
-                site_lbl = "BlizzBoyGames"
-            elif is_ankergames_url(clean_q):
-                site_lbl = "AnkerGames"
+            elif is_juegosdepcfull_url(clean_q):
+                site_lbl = "JuegosDePCFull"
             else:
                 site_lbl = "Gamezfull"
             status_msg = await message.reply_text(
@@ -516,31 +550,24 @@ def register_pcgames_handlers(
             return
 
         status_msg = await message.reply_text(
-            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull, DODI, PiviGames, BlizzBoyGames y AnkerGames...",
+            f"🔍 Buscando <code>{html.escape(clean_q)}</code> en Gamezfull, DODI y JuegosDePCFull...",
             parse_mode=ParseMode.HTML,
         )
         try:
-            bin_d = getattr(config, "bin_dir", None) if config is not None else None
-            gz_raw, dodi_raw, pivi_raw, blizz_raw, anker_raw = await asyncio.gather(
+            gz_raw, dodi_raw, jdpc_raw = await asyncio.gather(
                 asyncio.wait_for(search_gamezfull(clean_q, limit=0), timeout=18.0),
                 asyncio.wait_for(search_dodi_repacks(clean_q, limit=0), timeout=18.0),
-                asyncio.wait_for(search_pivigames(clean_q, limit=15), timeout=18.0),
-                asyncio.wait_for(search_blizzboygames(clean_q, limit=12), timeout=18.0),
-                asyncio.wait_for(search_ankergames(clean_q, limit=8, bin_dir=bin_d), timeout=26.0),
+                asyncio.wait_for(search_juegosdepcfull(clean_q, limit=15), timeout=18.0),
                 return_exceptions=True,
             )
             gz_items: list[GamezfullSearchResult] = []
             dodi_items: list[DodiSearchResult] = []
-            pivi_items: list[PiviSearchResult] = []
-            blizz_items: list[BlizzBoySearchResult] = []
-            anker_items: list[AnkerSearchResult] = []
+            jdpc_items: list[JuegosDePCFullSearchResult] = []
             errs: list[str] = []
             for lbl, raw, target in (
                 ("Gamezfull", gz_raw, gz_items),
                 ("DODI", dodi_raw, dodi_items),
-                ("PiviGames", pivi_raw, pivi_items),
-                ("BlizzBoyGames", blizz_raw, blizz_items),
-                ("AnkerGames", anker_raw, anker_items),
+                ("JuegosDePCFull", jdpc_raw, jdpc_items),
             ):
                 if isinstance(raw, BaseException):
                     err_detail = f"{type(raw).__name__}: {raw}" if str(raw).strip() else type(raw).__name__
@@ -549,7 +576,7 @@ def register_pcgames_handlers(
                 else:
                     target.extend(list(raw or []))
 
-            results = _interleave_pc_results(gz_items, dodi_items, pivi_items, anker_items, blizz_items, limit=0)
+            results = _interleave_pc_results(gz_items, dodi_items, jdpc_items, limit=0)
             if not results:
                 if errs and len(errs) >= 3:
                     uid_err = message.from_user.id if message.from_user else 0
@@ -602,10 +629,10 @@ def register_pcgames_handlers(
 
         awaiting_pcgames_search_users.add(uid)
         await message.reply_text(
-            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + PiviGames + BlizzBoy + AnkerGames*)</b>\n"
+            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + JuegosDePCFull)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Envía ahora el nombre del juego que deseas buscar (ej. <i>GTA V, Cyberpunk 2077, Resident Evil</i>) "
-            "o pega un enlace directo de Gamezfull, DODI, PiviGames, BlizzBoyGames o AnkerGames.",
+            "o pega un enlace directo de Gamezfull, DODI o JuegosDePCFull.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
@@ -681,7 +708,7 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Filtro inválido", show_alert=True)
                 return
             search_id = parts[2]
-            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "pivigames", "blizzboygames", "ankergames"} else "all"
+            flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "juegosdepcfull"} else "all"
             s_ctx = pending_pcgames_searches.get(search_id)
             if not s_ctx:
                 await _safe_answer_cb(query, "Búsqueda expirada. Usa /pcgames de nuevo.", show_alert=True)
@@ -858,12 +885,8 @@ def register_pcgames_handlers(
                 src_site = _item_source(details)
                 if src_site == "dodi":
                     fname_fn = build_dodi_filename
-                elif src_site == "pivigames":
-                    fname_fn = build_pivigames_filename
-                elif src_site == "blizzboygames":
-                    fname_fn = build_blizzboygames_filename
-                elif src_site == "ankergames":
-                    fname_fn = build_ankergames_filename
+                elif src_site == "juegosdepcfull":
+                    fname_fn = build_juegosdepcfull_filename
                 else:
                     fname_fn = build_gamezfull_filename
                 fname = fname_fn(
@@ -883,104 +906,6 @@ def register_pcgames_handlers(
                 target_pref_url = opt.option_id
                 target_pref_label = opt.label
                 target_pref_provider = opt.provider
-
-                if src_site in {"pivigames", "blizzboygames", "ankergames"} and opt.urls:
-                    raw_target = opt.urls[0]
-                    is_paste_res = getattr(opt, "needs_browser_resolve", False) and (
-                        is_pastevi_url(raw_target) or is_blizzpaste_url(raw_target)
-                    )
-                    if is_paste_res:
-                        paste_is_blizz = is_blizzpaste_url(raw_target)
-                        paste_host_lbl = "blizzpaste.com" if paste_is_blizz else "pastevi.com"
-                        resolver_fn = resolve_blizzpaste_links if paste_is_blizz else resolve_pastevi_links
-                        resolving_txt = (
-                            f"🧩 <b>Resolviendo enlace protegido de {paste_host_lbl}...</b>\n\n"
-                            f"🎮 <b>{html.escape(details.title)}</b>\n"
-                            f"⏳ Esto puede tardar unos segundos mientras se verifica la protección anti-bot."
-                        )
-                        if is_photo_card and hasattr(query.message, "reply_text"):
-                            with contextlib.suppress(Exception):
-                                await query.message.edit_reply_markup(None)
-                            status_target = await query.message.reply_text(
-                                resolving_txt,
-                                parse_mode=ParseMode.HTML,
-                                disable_web_page_preview=True,
-                            )
-                        else:
-                            status_target = await _safe_edit_panel(query.message, resolving_txt)
-
-                        bin_d = getattr(config, "bin_dir", None) if config is not None else None
-                        resolved_urls, resolve_err = await resolver_fn(raw_target, bin_dir=bin_d)
-                        if not resolved_urls:
-                            clean_err = (resolve_err or "").strip()
-                            if clean_err:
-                                friendly = clean_err
-                            else:
-                                friendly = describe_user_error_sentence("cloudflare turnstile")
-                            safe_paste = html.escape(raw_target, quote=True)
-                            pw_hint = f"\n🔑 Contraseña RAR: {pw_lbl}" if pw_lbl else ""
-                            manual_tip = (
-                                "\nPasa la verificación en tu navegador y envía aquí el enlace final o Pastebin con <code>/leech</code>."
-                                if paste_is_blizz
-                                else ""
-                            )
-                            fail_txt = (
-                                f"⚠️ <b>No se pudo abrir {paste_host_lbl} automáticamente</b>\n"
-                                f"{html.escape(friendly)}\n\n"
-                                f"🔗 Enlace manual: <a href=\"{safe_paste}\">Abrir {paste_host_lbl}</a>{pw_hint}{manual_tip}"
-                            )
-                            await _safe_edit_panel(
-                                status_target,
-                                fail_txt,
-                                reply_markup=InlineKeyboardMarkup(
-                                    [[InlineKeyboardButton("⬅️ Volver a opciones", callback_data=f"pcgames:nodec:{details_id}")]]
-                                ),
-                            )
-                            return
-                        if len(resolved_urls) > 1:
-                            # Añadir opciones resueltas a la ficha para que el usuario elija servidor
-                            existing_urls = {u for o in details.downloads for u in (o.urls or [])}
-                            opt_cls = BlizzBoyDownloadOption if paste_is_blizz else PiviDownloadOption
-                            opt_pref = "bbgr" if paste_is_blizz else "pivr"
-                            added = 0
-                            for r_idx, r_url in enumerate(resolved_urls[:8], start=1):
-                                if r_url in existing_urls:
-                                    continue
-                                r_host = (r_url.split("/")[2] if "://" in r_url else "host").replace("www.", "")
-                                details.downloads.append(
-                                    opt_cls(
-                                        option_id=f"{opt_pref}_{secrets.token_hex(3)}",
-                                        provider=r_host.split(".")[0],
-                                        label=f"{r_host} #{r_idx}",
-                                        kind="single",
-                                        urls=[r_url],
-                                        part_count=1,
-                                        size_text=opt.size_text or details.size_text,
-                                        release_tag=details.release_tag,
-                                        needs_browser_resolve=False,
-                                    )
-                                )
-                                added += 1
-                            if added > 0:
-                                await _safe_edit_panel(
-                                    status_target,
-                                    f"✅ <b>Se resolvieron {len(resolved_urls)} enlaces de {paste_host_lbl}.</b>\nElige un servidor:",
-                                    reply_markup=build_pcgames_details_keyboard(
-                                        details_id,
-                                        details.downloads,
-                                        search_id=d_ctx.get("search_id", ""),
-                                        fallback_size=details.size_text,
-                                    ),
-                                )
-                                return
-                        target_source_url = resolved_urls[0]
-                        target_pref_url = resolved_urls[0]
-                        target_pref_label = opt.label.replace(" (resolver)", "")
-                        target_pref_provider = "auto"
-                    else:
-                        target_source_url = raw_target
-                        target_pref_url = raw_target
-                        target_pref_provider = "auto"
 
                 summary_txt = (
                     f"⏳ <b>Encolando descarga...</b>\n\n"

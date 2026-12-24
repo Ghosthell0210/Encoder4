@@ -1,4 +1,4 @@
-"""Manejadores de Telegram para búsqueda y descarga de juegos de PC desde Gamezfull (/pcgames)."""
+"""Manejadores de Telegram para búsqueda y descarga de juegos de PC (Gamezfull, DODI Repacks y JuegosDePCFull)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ from hydrogram import Client, filters
 from hydrogram.enums import ParseMode
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from core.ankergames import is_ankergames_url
-from core.blizzboygames import is_blizzboygames_url
 from core.database import make_canonical_item_key
 from core.dodi_repacks import (
     DodiDownloadOption,
@@ -47,7 +45,6 @@ from core.juegosdepcfull import (
     search_juegosdepcfull,
 )
 from core.link_checker import filter_available_download_options
-from core.pivigames import is_pivigames_url
 from core.queue_manager import CompressionJob
 
 logger = logging.getLogger("hydrocompress.pcgames_handlers")
@@ -78,16 +75,6 @@ def _item_source(item: Any) -> str:
     if is_juegosdepcfull_url(raw_u):
         return "juegosdepcfull"
     return "gamezfull"
-
-
-def _disabled_pcgame_source_reason(url: str) -> tuple[str, str] | None:
-    if is_pivigames_url(url):
-        return ("PiviGames", "sus enlaces pasan por pastevi.com, que exige verificación Cloudflare Turnstile.")
-    if is_blizzboygames_url(url):
-        return ("BlizzBoyGames", "sus enlaces pasan por blizzpaste.com, que exige verificación Cloudflare Turnstile.")
-    if is_ankergames_url(url):
-        return ("AnkerGames", "su buscador actual responde HTTP 404.")
-    return None
 
 
 _SOURCE_META: dict[str, tuple[str, str]] = {
@@ -404,20 +391,6 @@ def register_pcgames_handlers(
         search_id: str = "",
         edit_msg: Message | None = None,
     ) -> None:
-        disabled_info = _disabled_pcgame_source_reason(url)
-        if disabled_info is not None:
-            d_lbl, d_why = disabled_info
-            err_txt = (
-                f"⚠️ <b>{d_lbl} está desactivado temporalmente</b>\n"
-                f"No se puede extraer automáticamente porque {d_why}\n"
-                "Usa <code>/pcgames</code> para buscar en Gamezfull, DODI o JuegosDePCFull."
-            )
-            if edit_msg is not None:
-                await _safe_edit_panel(edit_msg, err_txt)
-            else:
-                await anchor_msg.reply_text(err_txt, parse_mode=ParseMode.HTML)
-            return
-
         if is_dodi_url(url):
             site_lbl = "DODI Repacks"
             details = await fetch_dodi_post(url)
@@ -504,16 +477,6 @@ def register_pcgames_handlers(
     async def _run_pcgames_search(message: Message, query: str) -> None:
         _cleanup_pcgames_caches()
         clean_q = " ".join((query or "").split()).strip()
-        disabled_info = _disabled_pcgame_source_reason(clean_q)
-        if disabled_info is not None:
-            d_lbl, d_why = disabled_info
-            await message.reply_text(
-                f"⚠️ <b>{d_lbl} está desactivado temporalmente</b>\n"
-                f"No se puede extraer automáticamente porque {d_why}\n"
-                "Usa <code>/pcgames</code> para buscar en Gamezfull, DODI o JuegosDePCFull.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
 
         if (
             is_gamezfull_url(clean_q)

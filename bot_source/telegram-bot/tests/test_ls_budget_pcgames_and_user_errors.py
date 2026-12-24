@@ -1,4 +1,4 @@
-"""Tests de regresión para límite de disco en /ls, PiviGames, AnkerGames y errores amigables."""
+"""Tests de regresión para límite de disco en /ls, juegos de PC (/pcgames) y errores amigables."""
 
 from __future__ import annotations
 
@@ -44,38 +44,18 @@ def _install_minimal_stubs() -> None:
 
 _install_minimal_stubs()
 
-from core.ankergames import (
-    AnkerSearchResult,
-    build_ankergames_filename,
-    extract_ankergames_post_from_html,
-    extract_ankergames_search_results_from_html,
-    is_ankergames_url,
-    is_cloudflare_challenge_html,
-)
 from core.dodi_repacks import DodiSearchResult
 from core.error_dossier import describe_user_error_sentence
 from core.gamezfull import GamezfullSearchResult
-from core.pivigames import (
-    PiviSearchResult,
-    build_pivigames_filename,
-    extract_download_links_from_rendered_html,
-    is_pastevi_url,
-    is_pivigames_url,
-    parse_pivigames_wp_post,
-    parse_pivigames_wp_posts,
-)
 from core.juegosdepcfull import JuegosDePCFullSearchResult, parse_juegosdepcfull_wp_post
 from core.ui_helpers import compute_bot_disk_snapshot, format_disk_usage_bar
 from handlers.pcgames_handlers import (
-    _disabled_pcgame_source_reason,
     _format_pcgames_search_summary,
     _interleave_pc_results,
     _item_source,
     build_pcgames_search_keyboard,
     format_pcgames_ficha_caption,
 )
-from sites.ankergames_site import AnkerGamesHandler
-from sites.pivigames_site import PiviGamesHandler
 
 
 class LsBudgetPcGamesAndUserErrorsTests(unittest.TestCase):
@@ -168,101 +148,7 @@ class LsBudgetPcGamesAndUserErrorsTests(unittest.TestCase):
             self.assertIn(expected_word.lower(), msg.lower(), f"Failed for {raw!r}: {msg!r}")
             self.assertNotIn("SECRET123", msg)
 
-    def test_pivigames_wp_parser_pastevi_and_ssrf_guard(self) -> None:
-        self.assertTrue(is_pivigames_url("https://pivigames.blog/eldri/"))
-        self.assertFalse(is_pivigames_url("https://example.com/eldri/"))
-        self.assertTrue(is_pastevi_url("https://pastevi.com/?v=kkS"))
-        self.assertFalse(is_pastevi_url("https://evil-pastevi.com/?v=kkS"))
-        self.assertTrue(PiviGamesHandler().matches("https://pivigames.blog/hollow-knight-silksong-pc-espanol/"))
-
-        sample_posts = [
-            {
-                "slug": "football-manager-27-oferta-41",
-                "link": "https://pivigames.blog/football-manager-27-oferta-41/",
-                "title": {"rendered": "Oferta promo"},
-                "content": {"rendered": "<p>promo</p>"},
-                "excerpt": {"rendered": "<p>promo</p>"},
-            },
-            {
-                "slug": "hollow-knight-silksong-pc-espanol",
-                "link": "https://pivigames.blog/hollow-knight-silksong-pc-espanol/",
-                "title": {"rendered": "Hollow Knight Silksong PC ESPAÑOL"},
-                "content": {
-                    "rendered": (
-                        '<p>Peso: 12.5 GB. Contraseña después de extraer.</p>'
-                        '<p>Contraseña: pivigames.blog</p>'
-                        '<a href="https://pastevi.com/?v=kkS">Descargar</a>'
-                        '<a href="https://gofile.io/d/abc123">Gofile</a>'
-                    )
-                },
-                "excerpt": {"rendered": "<p>Aventura de acción en 2D.</p>"},
-                "_embedded": {
-                    "wp:featuredmedia": [{"source_url": "https://pivigames.blog/cover.jpg"}],
-                    "wp:term": [[{"name": "Acción"}, {"name": "Juegos PC"}]],
-                },
-            },
-        ]
-        results = parse_pivigames_wp_posts(sample_posts)
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].source_site, "pivigames")
-        self.assertEqual(results[0].poster_url, "https://pivigames.blog/cover.jpg")
-
-        post = parse_pivigames_wp_post(sample_posts[1])
-        self.assertIsNotNone(post)
-        assert post is not None
-        self.assertEqual(post.genres, ["Acción"])
-        self.assertEqual(post.passwords, ["pivigames.blog"])
-        self.assertNotIn("después", post.passwords)
-        self.assertTrue(any(o.needs_browser_resolve and o.provider == "pastevi" for o in post.downloads))
-        self.assertTrue(any(o.provider == "gofile" and not o.needs_browser_resolve for o in post.downloads))
-        self.assertTrue(build_pivigames_filename(post.title).endswith(".rar"))
-
-        rendered = (
-            '<a href="https://pastevi.com/?v=kkS">self</a>'
-            '<a href="http://127.0.0.1/secret.rar">ssrf</a>'
-            '<a href="https://buzzheavier.com/abc123">bh</a>'
-            '<a href="https://www.mediafire.com/file/xyz/game.rar">mf</a>'
-        )
-        extracted = extract_download_links_from_rendered_html(rendered)
-        self.assertIn("https://buzzheavier.com/abc123", extracted)
-        self.assertIn("https://www.mediafire.com/file/xyz/game.rar", extracted)
-        self.assertFalse(any("127.0.0.1" in u for u in extracted))
-        self.assertFalse(any("pastevi.com" in u for u in extracted))
-
-    def test_ankergames_challenge_detection_and_generic_parsing(self) -> None:
-        self.assertTrue(is_ankergames_url("https://ankergames.net/game/test-game"))
-        self.assertFalse(is_ankergames_url("https://example.org/game/test"))
-        self.assertTrue(AnkerGamesHandler().matches("https://ankergames.net/game/test-game"))
-
-        cf_html = "<html><head><title>Just a moment...</title></head><body>cf-browser-verification</body></html>"
-        self.assertTrue(is_cloudflare_challenge_html(cf_html))
-        self.assertEqual(extract_ankergames_search_results_from_html(cf_html, query="test"), [])
-        self.assertIsNone(extract_ankergames_post_from_html(cf_html, "https://ankergames.net/game/test"))
-
-        clean_search = '<a href="/game/alpha-quest">Alpha Quest</a><a href="/other">Ignore</a>'
-        s_res = extract_ankergames_search_results_from_html(clean_search, query="alpha")
-        self.assertEqual(len(s_res), 1)
-        self.assertEqual(s_res[0].url, "https://ankergames.net/game/alpha-quest")
-
-        clean_post = (
-            '<html><head>'
-            '<meta property="og:title" content="Alpha Quest" />'
-            '<meta property="og:description" content="Indie RPG" />'
-            '<meta property="og:image" content="https://cdn.example.com/a.jpg" />'
-            '</head><body>'
-            '<a href="https://gofile.io/d/z99">DL</a>'
-            '<a href="http://127.0.0.1/evil.zip">SSRF</a>'
-            '</body></html>'
-        )
-        post = extract_ankergames_post_from_html(clean_post, "https://ankergames.net/game/alpha-quest")
-        self.assertIsNotNone(post)
-        assert post is not None
-        self.assertEqual(post.title, "Alpha Quest")
-        self.assertEqual(len(post.downloads), 1)
-        self.assertEqual(post.downloads[0].urls, ["https://gofile.io/d/z99"])
-        self.assertTrue(build_ankergames_filename("Alpha Quest").endswith(".rar"))
-
-    def test_pcgames_interleave_and_filters_for_four_sources(self) -> None:
+    def test_pcgames_interleave_and_filters_for_three_sources(self) -> None:
         gz = [GamezfullSearchResult(title="G1", url="https://gamezfull.com/g1/")]
         dd = [DodiSearchResult(title="D1", url="https://dodi-repacks.pro/d1/")]
         jd = [JuegosDePCFullSearchResult(title="J1", url="https://juegosdepcfull.com/j1/")]
@@ -279,11 +165,6 @@ class LsBudgetPcGamesAndUserErrorsTests(unittest.TestCase):
         self.assertIn("pcgames:flt:pgs_1:juegosdepcfull", cb_data)
         self.assertNotIn("pcgames:flt:pgs_1:pivigames", cb_data)
         self.assertNotIn("pcgames:flt:pgs_1:ankergames", cb_data)
-
-        self.assertIsNotNone(_disabled_pcgame_source_reason("https://pivigames.blog/p1/"))
-        self.assertIsNotNone(_disabled_pcgame_source_reason("https://www.blizzboygames.net/b1/"))
-        self.assertIsNotNone(_disabled_pcgame_source_reason("https://ankergames.net/game/a1"))
-        self.assertIsNone(_disabled_pcgame_source_reason("https://juegosdepcfull.com/j1/"))
 
         jd_post = parse_juegosdepcfull_wp_post(
             {

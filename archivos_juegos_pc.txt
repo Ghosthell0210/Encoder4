@@ -1,0 +1,97 @@
+ARCHIVOS DE JUEGOS DE PC DEL BOT (ACTUALIZADO)
+Base: bot_source/telegram-bot/
+
+====================================================================
+1. NUCLEO DE BUSQUEDA, FICHAS Y FUENTES ACTIVAS
+====================================================================
+- handlers/pcgames_handlers.py (940 lineas)
+  Comando /pcgames, filtros por fuente, paginacion, fichas y seleccion de servidor/destino.
+
+- core/gamezfull.py (1363 lineas)
+  Buscador, parser de fichas y utilidades compartidas de formato para juegos PC.
+- sites/gamezfull_site.py (47 lineas)
+  Adaptador SiteHandler de Gamezfull.
+
+- core/dodi_repacks.py (613 lineas)
+  Buscador y parser de fichas/enlaces de DODI Repacks.
+- sites/dodi_site.py (46 lineas)
+  Adaptador SiteHandler de DODI Repacks.
+
+- core/juegosdepcfull.py (491 lineas)
+  Buscador WP REST, parser y extractor de pastes publicos de JuegosDePCFull.
+- sites/juegosdepcfull_site.py (46 lineas)
+  Adaptador SiteHandler de JuegosDePCFull.
+
+- core/link_checker.py (382 lineas)
+  Comprobacion paralela de enlaces disponibles/caidos antes de mostrar u operar descargas.
+
+- core/http_utils.py (128 lineas)
+  User-Agent estandar, enmascarado de URLs para logs y validacion anti-SSRF con cache DNS.
+
+====================================================================
+2. DESCARGA, DESCOMPRESION Y COLA (COMPARTIDO CON EL BOT)
+====================================================================
+- bot.py (873 lineas; lineas 98, 119, 127-129, 154, 529, 551-553, 842)
+  Registro del comando /pcgames y handlers de Gamezfull, DODI y JuegosDePCFull.
+
+- core/uploader.py (6234 lineas; lineas 202-267, 2067-2111, 2520-2544, 3587-3645, 5355-5745)
+  Descarga directa/multiparte, guardia de espacio libre y extraccion automatica.
+
+- core/host_extractors.py (2858 lineas)
+  Resolucion de servidores externos (MediaFire, Mega, GoFile, 1fichier, etc.).
+
+- core/low_disk_extract.py (1065 lineas)
+  Extraccion RAR por volumenes con poco disco (unrar x -vp, confirmacion, borrado progresivo y corte bajo 2 GiB).
+
+- core/archive_tools.py (1809 lineas)
+  Inspeccion de archivos comprimidos y extraccion general con timeout dinamico.
+
+- core/queue_manager.py (3757 lineas; lineas 112-131, 333, 825-912, 2392-2412, 3325-3353)
+  Cola de trabajos, solicitud de contrasena, confirmacion de poco disco y reintento en servidor secundario.
+
+- handlers/user_handlers.py (8468 lineas; lineas 491-497, 1510-1655, 4246, 5203-5207, 7773-7809, 7936-7950)
+  Accesos desde menu, extraccion manual en /ls (con flujo de poco disco) y cancelacion.
+
+- core/ui_helpers.py (2957 lineas; lineas 563, 648)
+  Botones y textos del menu para /pcgames.
+
+====================================================================
+3. PRUEBAS UNITARIAS Y SCRIPT RELACIONADOS
+====================================================================
+- tests/test_gamezfull.py
+- tests/test_dodi_repacks.py
+- tests/test_juegosdepcfull_and_link_checker.py
+- tests/test_ls_budget_pcgames_and_user_errors.py
+- tests/test_http_utils.py
+- tests/test_extract_timeout.py
+- tests/test_low_disk_extract.py
+- tests/run_500mb_rar_low_disk_demo.py
+
+====================================================================
+4. LISTA PLANA DE RUTAS (PARA COPIAR O EMPAQUETAR)
+====================================================================
+bot_source/telegram-bot/handlers/pcgames_handlers.py
+bot_source/telegram-bot/core/gamezfull.py
+bot_source/telegram-bot/sites/gamezfull_site.py
+bot_source/telegram-bot/core/dodi_repacks.py
+bot_source/telegram-bot/sites/dodi_site.py
+bot_source/telegram-bot/core/juegosdepcfull.py
+bot_source/telegram-bot/sites/juegosdepcfull_site.py
+bot_source/telegram-bot/core/link_checker.py
+bot_source/telegram-bot/core/http_utils.py
+bot_source/telegram-bot/bot.py
+bot_source/telegram-bot/core/uploader.py
+bot_source/telegram-bot/core/host_extractors.py
+bot_source/telegram-bot/core/low_disk_extract.py
+bot_source/telegram-bot/core/archive_tools.py
+bot_source/telegram-bot/core/queue_manager.py
+bot_source/telegram-bot/handlers/user_handlers.py
+bot_source/telegram-bot/core/ui_helpers.py
+bot_source/telegram-bot/tests/test_gamezfull.py
+bot_source/telegram-bot/tests/test_dodi_repacks.py
+bot_source/telegram-bot/tests/test_juegosdepcfull_and_link_checker.py
+bot_source/telegram-bot/tests/test_ls_budget_pcgames_and_user_errors.py
+bot_source/telegram-bot/tests/test_http_utils.py
+bot_source/telegram-bot/tests/test_extract_timeout.py
+bot_source/telegram-bot/tests/test_low_disk_extract.py
+bot_source/telegram-bot/tests/run_500mb_rar_low_disk_demo.py

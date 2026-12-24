@@ -151,7 +151,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("manga", "Buscar manga/manhwa en SubManhwa y Olympus"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
-    BotCommand("pcgames", "Buscar juegos de PC (Gamezfull y DODI)"),
+    BotCommand("pcgames", "Buscar juegos de PC (Gamezfull, DODI y JuegosDePCFull)"),
     BotCommand("libros", "Buscar y descargar libros en español"),
     BotCommand("leech", "Descargar enlace o magnet sin recomprimir"),
     BotCommand("ls", "Explorador de archivos del servidor (48h)"),

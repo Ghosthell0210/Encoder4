@@ -1273,19 +1273,84 @@ def _safe_extract_tar(
     return extracted
 
 
+def _sum_archive_volume_bytes(target_archive: Path, is_multipart: bool) -> int:
+    """Suma el tamaño en bytes del archivo o de sus volúmenes hermanos en la misma carpeta."""
+    total = 0
+    with contextlib.suppress(OSError):
+        total = target_archive.stat().st_size
+    if not is_multipart:
+        return total
+    parent = target_archive.parent
+    name = target_archive.name
+    m_rar = _MULTIPART_RAR_RE.match(name)
+    if m_rar:
+        stem = m_rar.group(1).lower()
+        sib_sum = 0
+        with contextlib.suppress(OSError):
+            for p in parent.iterdir():
+                if not p.is_file():
+                    continue
+                ms = _MULTIPART_RAR_RE.match(p.name)
+                if ms and ms.group(1).lower() == stem:
+                    with contextlib.suppress(OSError):
+                        sib_sum += p.stat().st_size
+        return max(total, sib_sum)
+    stem_low = target_archive.stem.lower()
+    low_name = name.lower()
+    if low_name.endswith(".rar") or low_name.endswith(".zip"):
+        sib_re = _MULTIPART_R_RE if low_name.endswith(".rar") else _MULTIPART_Z_RE
+        sib_sum = total
+        with contextlib.suppress(OSError):
+            for p in parent.iterdir():
+                if not p.is_file() or p == target_archive:
+                    continue
+                ms = sib_re.match(p.name)
+                if ms and ms.group(1).lower() == stem_low:
+                    with contextlib.suppress(OSError):
+                        sib_sum += p.stat().st_size
+        return sib_sum
+    m_seq = _MULTIPART_SEQ_RE.match(name) or _MULTIPART_GENERIC_001_RE.match(name)
+    if m_seq:
+        seq_stem = m_seq.group(1).lower()
+        sib_sum = 0
+        with contextlib.suppress(OSError):
+            for p in parent.iterdir():
+                if not p.is_file():
+                    continue
+                ms = _MULTIPART_SEQ_RE.match(p.name) or _MULTIPART_GENERIC_001_RE.match(p.name)
+                if ms and ms.group(1).lower() == seq_stem:
+                    with contextlib.suppress(OSError):
+                        sib_sum += p.stat().st_size
+        return max(total, sib_sum)
+    return total
+
+
+def _estimate_extract_timeout_sec(target_archive: Path, is_multipart: bool) -> float:
+    """Calcula un timeout dinámico (300s..3600s) proporcional al tamaño total del archivo."""
+    total_bytes = _sum_archive_volume_bytes(target_archive, is_multipart)
+    total_mb = total_bytes / (1024.0 * 1024.0)
+    return max(300.0, min(3600.0, 180.0 + (total_mb / 5.0)))
+
+
 async def extract_archive(
     archive_path: Path,
     dest_dir: Path,
     bin_dir: Path,
     password: str | None = None,
     max_extract_gb: float | None = None,
-    timeout_sec: float = 300.0,
+    timeout_sec: float | None = None,
 ) -> list[Path]:
     """Descomprime .zip, .tar.*, .7z o .rar (incluyendo multiparte y contraseña) con límite MAX_EXTRACT_GB y sin symlinks."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     max_bytes, max_gb = _max_extract_bytes(max_extract_gb)
     is_multipart, target_archive = _detect_multipart_archive(archive_path)
     low = target_archive.name.lower()
+    archive_total_bytes = _sum_archive_volume_bytes(target_archive, is_multipart)
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else _estimate_extract_timeout_sec(target_archive, is_multipart)
+    )
 
     if not is_multipart and low.endswith(".zip"):
         try:
@@ -1342,17 +1407,30 @@ async def extract_archive(
 
         watcher = asyncio.create_task(_watch_size())
         try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
         except asyncio.TimeoutError as exc:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
             watcher.cancel()
+            extracted_so_far = await asyncio.to_thread(_dir_size_bytes, dest_dir)
+            logger.warning(
+                "Timeout extrayendo %s tras %ds | herramienta=%s | partes=%.1f MiB | extraido=%.1f MiB | con_password=%s",
+                target_archive.name,
+                int(effective_timeout),
+                tool_name,
+                archive_total_bytes / (1024.0 * 1024.0),
+                extracted_so_far / (1024.0 * 1024.0),
+                bool(password),
+            )
             if not password:
                 raise RuntimeError(
-                    f"Tiempo límite ({int(timeout_sec)}s) agotado: el archivo puede exigir contraseña y no se proporcionó ninguna."
+                    f"Tiempo límite ({int(effective_timeout)}s) agotado: el archivo puede exigir contraseña y no se proporcionó ninguna."
                 ) from exc
-            raise RuntimeError(f"Tiempo límite ({int(timeout_sec)}s) agotado extrayendo {target_archive.name}.") from exc
+            raise RuntimeError(
+                f"Tiempo límite ({int(effective_timeout)}s) agotado extrayendo {target_archive.name} "
+                f"(extraídos {extracted_so_far / (1024.0 * 1024.0):.1f} MiB con {tool_name})."
+            ) from exc
 
         size_err = await watcher if watcher.done() else None
         if not watcher.done():

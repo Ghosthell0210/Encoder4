@@ -256,6 +256,15 @@ from core.archive_tools import (
     probe_archive_status,
     resolve_workspace_path,
 )
+from core.low_disk_extract import (
+    LowDiskExtractError,
+    LowDiskExtractProgress,
+    extract_rar_volumes_low_disk,
+    format_low_disk_confirm_text,
+    format_low_disk_error_report,
+    inspect_multipart_archive,
+    plan_extraction_space,
+)
 from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import (
     build_disk_safe_env,
@@ -3585,6 +3594,7 @@ async def download_from_url(
     strict_resolution: bool = True,
     on_stage: Callable[[str], Awaitable[None]] | None = None,
     request_archive_password: Callable[[str, int, int, bool], Awaitable[str | None]] | None = None,
+    request_low_disk_confirm: Callable[[str], Awaitable[bool]] | None = None,
     resolution_report: dict[str, Any] | None = None,
     audio_only: bool = False,
 ) -> Path:
@@ -3599,6 +3609,52 @@ async def download_from_url(
         if on_stage and label:
             with contextlib.suppress(Exception):
                 await on_stage(label)
+
+    async def _extract_with_space_guard(
+        target_arc: Path,
+        out_dir: Path,
+        *,
+        password: str | None = None,
+    ) -> list[Path]:
+        ld_info = await inspect_multipart_archive(target_arc, bin_dir, password=password)
+        if ld_info.is_multipart or ld_info.size_known:
+            free_now = int(shutil.disk_usage(out_dir).free)
+            ld_plan = plan_extraction_space(ld_info, free_now)
+            if ld_plan.mode == "missing_parts":
+                raise RuntimeError(ld_plan.message)
+            if ld_plan.mode == "insufficient":
+                raise RuntimeError(ld_plan.message)
+            if ld_plan.mode == "low_disk_rar":
+                if request_low_disk_confirm is None:
+                    raise RuntimeError(
+                        f"{ld_plan.message} Se requiere confirmación del usuario antes de borrar partes."
+                    )
+                approved = await request_low_disk_confirm(format_low_disk_confirm_text(ld_info, ld_plan))
+                if not approved:
+                    raise RuntimeError(
+                        "Extracción con poco disco cancelada por el usuario. No se borró ninguna parte."
+                    )
+
+                async def _ld_stage_cb(prog: LowDiskExtractProgress) -> None:
+                    await _emit_stage(
+                        f"Extrayendo poco disco {prog.percent}% · Parte {prog.current_part_index}/{prog.total_parts}"
+                    )
+
+                try:
+                    res = await extract_rar_volumes_low_disk(
+                        ld_info,
+                        out_dir,
+                        bin_dir,
+                        password=password,
+                        cancel_event=cancel_event,
+                        on_progress=_ld_stage_cb,
+                    )
+                    return res.extracted_files
+                except LowDiskExtractError as ld_exc:
+                    if ld_exc.error_kind == "cancelled":
+                        raise JobCancelledError(format_low_disk_error_report(ld_exc)) from ld_exc
+                    raise RuntimeError(format_low_disk_error_report(ld_exc)) from ld_exc
+        return await extract_archive(target_arc, out_dir, bin_dir, password=password)
 
     if is_mega_url(url):
         # Mega entrega contenido cifrado: se descifra en streaming (con reanudación) en mega_dl.
@@ -4217,7 +4273,7 @@ async def download_from_url(
 
                 # Paso 1: Intentar sin contraseña (rápido si no está cifrado y compatible con mocks de tests)
                 try:
-                    await extract_archive(arc_path, ext_dir, bin_dir, password=None)
+                    await _extract_with_space_guard(arc_path, ext_dir, password=None)
                     vid_out, vid_err = _pick_extracted_video()
                     if vid_out is not None:
                         _cleanup_all()
@@ -4297,7 +4353,7 @@ async def download_from_url(
                     if cancel_event.is_set():
                         raise JobCancelledError("Descarga cancelada durante descompresión.")
                     try:
-                        await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
+                        await _extract_with_space_guard(arc_path, ext_dir, password=pwd)
                         vid_out, vid_err = _pick_extracted_video()
                         if vid_out is not None:
                             _cleanup_all()
@@ -4311,6 +4367,11 @@ async def download_from_url(
                         last_arc_err = str(exc_pw)[:140]
                         shutil.rmtree(ext_dir, ignore_errors=True)
                         ext_dir.mkdir(parents=True, exist_ok=True)
+                        if any(
+                            tok in last_arc_err.lower()
+                            for tok in ("espacio insuficiente", "faltan partes", "partes eliminadas", "cancelada por el usuario", "tiempo límite")
+                        ):
+                            break
                         continue
 
                 # Paso 4: Si la API no tenía la clave y aún no revisamos HTML directo, intentar una última búsqueda en la página
@@ -4328,7 +4389,7 @@ async def download_from_url(
                                 continue
                             seen_cands.add(pwd)
                             try:
-                                await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
+                                await _extract_with_space_guard(arc_path, ext_dir, password=pwd)
                                 vid_out, vid_err = _pick_extracted_video()
                                 if vid_out is not None:
                                     _cleanup_all()
@@ -4363,7 +4424,7 @@ async def download_from_url(
                         seen_cands.add(user_pwd)
                         await _emit_stage("Probando contraseña ingresada...")
                         try:
-                            await extract_archive(arc_path, ext_dir, bin_dir, password=user_pwd)
+                            await _extract_with_space_guard(arc_path, ext_dir, password=user_pwd)
                             vid_out, vid_err = _pick_extracted_video()
                             if vid_out is not None:
                                 _cleanup_all()
@@ -5443,7 +5504,7 @@ async def download_from_url(
                     if cancel_event.is_set():
                         raise JobCancelledError("Descarga cancelada durante descompresión.")
                     try:
-                        await extract_archive(arc_path, ext_dir, bin_dir, password=pw_try)
+                        await _extract_with_space_guard(arc_path, ext_dir, password=pw_try)
                         for extra_f in extra_files or ():
                             if not extra_f.exists() or extra_f == arc_path:
                                 continue
@@ -5503,6 +5564,11 @@ async def download_from_url(
                                 t in last_err.lower() for t in ("contraseña", "password", "encrypted", "headers error")
                             ):
                                 break
+                        elif any(
+                            tok in last_err.lower()
+                            for tok in ("tiempo límite", "espacio insuficiente", "faltan partes", "partes eliminadas", "cancelada por el usuario")
+                        ) or isinstance(exc_ext, TimeoutError):
+                            break
 
                 if request_archive_password is not None and not cancel_event.is_set() and any(
                     t in last_err.lower() for t in ("contraseña", "password", "encrypted", "headers error")
@@ -5513,7 +5579,7 @@ async def download_from_url(
                         if not user_pw:
                             break
                         try:
-                            await extract_archive(arc_path, ext_dir, bin_dir, password=user_pw)
+                            await _extract_with_space_guard(arc_path, ext_dir, password=user_pw)
                             out_game, collect_err = _collect_extracted_game()
                             if out_game is not None:
                                 _cleanup_gz()

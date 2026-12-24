@@ -54,6 +54,15 @@ from core.archive_tools import (
     unique_workspace_path,
     unpin_workspace_path,
 )
+from core.low_disk_extract import (
+    LowDiskExtractError,
+    LowDiskExtractProgress,
+    extract_rar_volumes_low_disk,
+    format_low_disk_confirm_text,
+    format_low_disk_error_report,
+    inspect_multipart_archive,
+    plan_extraction_space,
+)
 try:
     from core.compucalitv import (
         CompucaliSearchResult,
@@ -360,6 +369,7 @@ def register_user_handlers(
     pending_ls_select: dict[int, dict[str, Any]] = {}
     pending_ls_pack_results: dict[str, dict[str, Any]] = {}
     pending_ls_extract: dict[str, dict[str, Any]] = {}
+    active_ls_extract_cancels: dict[str, asyncio.Event] = {}
     awaiting_ls_pack_name: set[int] = set()
     awaiting_ls_pack_pwd: set[int] = set()
     awaiting_ls_pack_split: set[int] = set()
@@ -1451,6 +1461,7 @@ def register_user_handlers(
         send_after: bool = False,
         edit: bool = True,
         tok: str | None = None,
+        confirmed_low_disk: bool = False,
     ) -> None:
         ext_tok = tok or _register_extract_ctx(user_id, archive_path, send_after=send_after)
         auto_unlocked = False
@@ -1510,44 +1521,152 @@ def register_user_handlers(
                     await safe_reply_text(chat_target, err_txt)
                 return
 
-        wait_txt = f"🗜️ **Descomprimiendo `{safe_code(archive_path.name, 48)}`...**"
-        if edit:
-            await safe_edit_text(chat_target, wait_txt)
-        else:
-            chat_target = await safe_reply_text(chat_target, wait_txt)
-
         dest = unique_workspace_path(archive_path.parent, sanitize_archive_stem(archive_path.stem, fallback="extraido"))
-        try:
-            extracted = await extract_archive(
-                archive_path,
-                dest,
-                config.bin_dir,
-                password=password,
-                max_extract_gb=config.max_extract_gb,
+        ld_info = await inspect_multipart_archive(archive_path, config.bin_dir, password=password)
+        if ld_info.headers_encrypted and not ld_info.size_known and password is None:
+            awaiting_ls_extract_pwd[user_id] = ext_tok
+            msg_pwd = (
+                f"🔐 **Cabeceras cifradas — se requiere contraseña**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{safe_code(archive_path.name, 68)}`\n"
+                f"└ Envía la **contraseña** ahora para calcular el tamaño descomprimido o escribe `cancelar`."
             )
-        except Exception as exc:
-            err_msg = str(exc)
-            low_e = err_msg.lower()
-            if "contraseña" in low_e or "password" in low_e:
-                awaiting_ls_extract_pwd[user_id] = ext_tok
-                msg_retry = (
-                    f"🔐 **Contraseña requerida o incorrecta**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Archivo:** `{safe_code(archive_path.name, 68)}`\n"
-                    f"└ Envía la contraseña correcta (borraré tu mensaje) o escribe `cancelar`."
-                )
+            kb_pwd = InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]])
+            if edit:
+                await safe_edit_text(chat_target, msg_pwd, reply_markup=kb_pwd)
+            else:
+                await safe_reply_text(chat_target, msg_pwd, reply_markup=kb_pwd)
+            return
+
+        free_now = int(shutil.disk_usage(archive_path.parent).free)
+        ld_plan = plan_extraction_space(ld_info, free_now)
+        if ld_plan.mode == "missing_parts":
+            err_txt = f"⚠️ **Faltan partes del archivo**\n`{safe_code(ld_plan.message, 260)}`"
+            if edit:
+                await safe_edit_text(chat_target, err_txt)
+            else:
+                await safe_reply_text(chat_target, err_txt)
+            return
+        if ld_plan.mode == "insufficient":
+            err_txt = f"💽 **Espacio insuficiente para extraer**\n`{safe_code(ld_plan.message, 280)}`"
+            if edit:
                 await safe_edit_text(
                     chat_target,
-                    msg_retry,
+                    err_txt,
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                )
+            else:
+                await safe_reply_text(
+                    chat_target,
+                    err_txt,
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                )
+            return
+        if ld_plan.mode == "low_disk_rar" and not confirmed_low_disk:
+            if ext_tok in pending_ls_extract:
+                pending_ls_extract[ext_tok]["ld_password"] = password
+                pending_ls_extract[ext_tok]["send_after"] = bool(send_after)
+            kb_ld = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Confirmar y extraer (borrando partes)", callback_data=f"chatarc:ldok:{ext_tok}"),
+                    ],
+                    [
+                        InlineKeyboardButton("❌ Cancelar", callback_data=f"chatarc:ldcancel:{ext_tok}"),
+                    ],
+                ]
+            )
+            confirm_txt = format_low_disk_confirm_text(ld_info, ld_plan)
+            if edit:
+                await safe_edit_text(chat_target, confirm_txt, reply_markup=kb_ld)
+            else:
+                await safe_reply_text(chat_target, confirm_txt, reply_markup=kb_ld)
+            return
+
+        if ld_plan.mode == "low_disk_rar" and confirmed_low_disk:
+            cancel_ev = asyncio.Event()
+            active_ls_extract_cancels[ext_tok] = cancel_ev
+            cancel_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Cancelar extracción", callback_data=f"chatarc:ldstop:{ext_tok}")]]
+            )
+            start_txt = (
+                f"🗜️ **Extrayendo RAR con poco disco...**\n"
+                f"├ **Archivo:** `{safe_code(ld_info.archive_path.name, 56)}` ({len(ld_info.parts)} partes)\n"
+                f"└ Preparando `unrar x -vp`..."
+            )
+            if edit:
+                await safe_edit_text(chat_target, start_txt, reply_markup=cancel_kb)
+            else:
+                chat_target = await safe_reply_text(chat_target, start_txt, reply_markup=cancel_kb)
+
+            async def _on_ld_progress(prog: LowDiskExtractProgress) -> None:
+                prog_txt = (
+                    f"🗜️ **Extrayendo RAR con poco disco ({prog.percent}%)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Parte actual:** `{prog.current_part_index}/{prog.total_parts}` (`{safe_code(prog.current_part_name, 42)}`)\n"
+                    f"├ **Partes eliminadas:** `{len(prog.deleted_parts)}`\n"
+                    f"├ **Extraído:** `{human_size(prog.extracted_bytes)}`\n"
+                    f"└ **Disco libre:** `{human_size(prog.free_bytes)}`"
+                )
+                await safe_edit_text(chat_target, prog_txt, reply_markup=cancel_kb)
+
+            try:
+                ld_res = await extract_rar_volumes_low_disk(
+                    ld_info,
+                    dest,
+                    config.bin_dir,
+                    password=password,
+                    cancel_event=cancel_ev,
+                    on_progress=_on_ld_progress,
+                )
+                extracted = ld_res.extracted_files
+            except LowDiskExtractError as ld_exc:
+                err_body = format_low_disk_error_report(ld_exc)
+                await safe_edit_text(
+                    chat_target,
+                    f"⚠️ **Extracción con poco disco detenida**\n`{safe_code(err_body, 600)}`",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
                 )
                 return
-            await safe_edit_text(
-                chat_target,
-                f"❌ **Error descomprimiendo `{safe_code(archive_path.name, 48)}`:**\n`{safe_code(err_msg, 240)}`",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
-            )
-            return
+            finally:
+                active_ls_extract_cancels.pop(ext_tok, None)
+        else:
+            wait_txt = f"🗜️ **Descomprimiendo `{safe_code(archive_path.name, 48)}`...**"
+            if edit:
+                await safe_edit_text(chat_target, wait_txt)
+            else:
+                chat_target = await safe_reply_text(chat_target, wait_txt)
+            try:
+                extracted = await extract_archive(
+                    archive_path,
+                    dest,
+                    config.bin_dir,
+                    password=password,
+                    max_extract_gb=config.max_extract_gb,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                low_e = err_msg.lower()
+                if "contraseña" in low_e or "password" in low_e:
+                    awaiting_ls_extract_pwd[user_id] = ext_tok
+                    msg_retry = (
+                        f"🔐 **Contraseña requerida o incorrecta**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{safe_code(archive_path.name, 68)}`\n"
+                        f"└ Envía la contraseña correcta (borraré tu mensaje) o escribe `cancelar`."
+                    )
+                    await safe_edit_text(
+                        chat_target,
+                        msg_retry,
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                    )
+                    return
+                await safe_edit_text(
+                    chat_target,
+                    f"❌ **Error descomprimiendo `{safe_code(archive_path.name, 48)}`:**\n`{safe_code(err_msg, 240)}`",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+                )
+                return
 
         awaiting_ls_extract_pwd.pop(user_id, None)
         total_ext_bytes = 0
@@ -7774,6 +7893,43 @@ def register_user_handlers(
             )
             return
 
+        if action == "ldcancel":
+            ext_ctx.pop("ld_password", None)
+            await query.answer("Extracción cancelada. No se borró ninguna parte.")
+            await safe_edit_text(
+                query.message,
+                "❌ **Extracción con poco disco cancelada.** Todas las partes siguen intactas en `/ls`.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:")]]),
+            )
+            return
+
+        if action == "ldstop":
+            ev = active_ls_extract_cancels.get(tok)
+            if ev is not None:
+                ev.set()
+                await query.answer("Deteniendo extracción...")
+            else:
+                await query.answer("No hay extracción activa para este archivo.")
+            return
+
+        if action == "ldok":
+            saved_pw = ext_ctx.get("ld_password")
+            send_flag = bool(ext_ctx.get("send_after"))
+            await query.answer("Iniciando extracción con poco disco...")
+            asyncio.create_task(
+                _execute_extract_flow(
+                    query.message,
+                    uid,
+                    arc_p,
+                    password=saved_pw,
+                    send_after=send_flag,
+                    edit=True,
+                    tok=tok,
+                    confirmed_low_disk=True,
+                )
+            )
+            return
+
     @app.on_callback_query(filters.regex(r"^fld:"))
     async def cb_host_folder(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
@@ -7937,6 +8093,22 @@ def register_user_handlers(
         elif act == "cancel":
             queue_mgr.cancel_job(job_id)
             await query.answer("Cancelando trabajo...")
+
+    @app.on_callback_query(filters.regex(r"^ldconfirm:"))
+    async def cb_low_disk_confirm(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":", 2)
+        if len(parts) != 3:
+            return
+        _, act, job_id = parts
+        if act == "yes":
+            ok = queue_mgr.resolve_low_disk_confirm_by_job(job_id, True)
+            await query.answer("Confirmado: iniciando extracción con poco disco." if ok else "La solicitud ya expiró.")
+        elif act == "no":
+            ok = queue_mgr.resolve_low_disk_confirm_by_job(job_id, False)
+            await query.answer("Cancelado: no se borró ninguna parte." if ok else "La solicitud ya expiró.")
 
     async def _handle_catalog_callback(query: CallbackQuery) -> None:
         parts = (query.data or "").split(":")

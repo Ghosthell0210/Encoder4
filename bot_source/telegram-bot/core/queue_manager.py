@@ -771,6 +771,7 @@ class QueueManager:
         self.pending_retry_jobs: dict[str, dict[str, Any]] = {}
         self.pending_password_prompts: dict[int, dict[str, Any]] = {}
         self._password_prompts_by_job: dict[str, dict[str, Any]] = {}
+        self._low_disk_confirms_by_job: dict[str, dict[str, Any]] = {}
 
         qm_self = self
 
@@ -822,6 +823,95 @@ class QueueManager:
             fut.set_result(value)
             return True
         return False
+
+    def resolve_low_disk_confirm_by_job(self, job_id: str, approved: bool) -> bool:
+        entry = self._low_disk_confirms_by_job.pop(str(job_id), None)
+        if not entry:
+            return False
+        fut = entry.get("future")
+        if fut is not None and not fut.done():
+            fut.set_result(bool(approved))
+            return True
+        return False
+
+    async def request_job_low_disk_confirm(
+        self,
+        job: CompressionJob,
+        message_text: str,
+        *,
+        timeout_sec: float = 180.0,
+    ) -> bool:
+        if job.cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        loop = asyncio.get_running_loop()
+        prev = self._low_disk_confirms_by_job.pop(job.job_id, None)
+        if prev:
+            pfut = prev.get("future")
+            if pfut is not None and not pfut.done():
+                pfut.set_result(False)
+        fut: asyncio.Future[bool] = loop.create_future()
+        kb = None
+        try:
+            from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Confirmar y extraer (borrando partes)",
+                            callback_data=f"ldconfirm:yes:{job.job_id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "❌ Cancelar",
+                            callback_data=f"ldconfirm:no:{job.job_id}",
+                        )
+                    ],
+                ]
+            )
+        except Exception as exc:
+            logger.warning("No se pudo construir teclado de confirmación poco disco: %s", exc)
+        prompt_msg = None
+        if self.client is not None and job.chat_id:
+            try:
+                prompt_msg = await safe_send_message(
+                    self.client,
+                    job.chat_id,
+                    message_text,
+                    reply_markup=kb,
+                )
+            except Exception as exc:
+                logger.warning("No se pudo enviar aviso de poco disco para %s: %s", job.job_id, exc)
+        self._low_disk_confirms_by_job[job.job_id] = {
+            "job_id": job.job_id,
+            "user_id": int(job.user_id),
+            "future": fut,
+            "prompt_msg": prompt_msg,
+        }
+        job.stage = "Esperando confirmación de poco disco"
+        cancel_wait_task = asyncio.create_task(job.cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {fut, cancel_wait_task},
+                timeout=timeout_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if job.cancel_event.is_set():
+                raise JobCancelledError("Descarga cancelada mientras esperaba confirmación de poco disco.")
+            if fut in done:
+                return bool(fut.result())
+            if prompt_msg is not None:
+                with contextlib.suppress(Exception):
+                    await safe_edit_text(
+                        prompt_msg,
+                        "⏱️ **Tiempo agotado esperando confirmación de poco disco.** No se borró ninguna parte.",
+                    )
+            return False
+        finally:
+            if not cancel_wait_task.done():
+                cancel_wait_task.cancel()
+            self._low_disk_confirms_by_job.pop(job.job_id, None)
 
     async def request_job_archive_password(
         self,
@@ -1319,6 +1409,7 @@ class QueueManager:
 
     def cancel_job(self, job_id: str) -> bool:
         self.resolve_password_prompt_by_job(job_id, None)
+        self.resolve_low_disk_confirm_by_job(job_id, False)
         job = self._active.get(job_id) or self._pending.get(job_id)
         if job is not None:
             job.cancel_event.set()
@@ -2392,6 +2483,9 @@ class QueueManager:
                             previous_wrong=previous_wrong,
                         )
 
+                    async def _req_low_disk_confirm(msg_text: str) -> bool:
+                        return await self.request_job_low_disk_confirm(job, msg_text)
+
                     retry_deadline = time.monotonic() + _DOWNLOAD_RETRY_MAX_TOTAL_SEC
                     dl_res_report: dict[str, Any] = {}
                     extra_dl_kwargs: dict[str, Any] = {}
@@ -2412,6 +2506,8 @@ class QueueManager:
                             extra_dl_kwargs["on_stage"] = _url_stage
                         if accepts_var_kw or "request_archive_password" in dl_params:
                             extra_dl_kwargs["request_archive_password"] = _req_arc_pw
+                        if accepts_var_kw or "request_low_disk_confirm" in dl_params:
+                            extra_dl_kwargs["request_low_disk_confirm"] = _req_low_disk_confirm
                         if accepts_var_kw or "resolution_report" in dl_params:
                             extra_dl_kwargs["resolution_report"] = dl_res_report
                         if accepts_var_kw or "audio_only" in dl_params:

@@ -6,14 +6,12 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import html as _html
-import ipaddress
 import json
 import logging
 import re
-import socket
 import time
 from typing import Any
-from urllib.parse import quote_plus, unquote, urlparse, urlunparse
+from urllib.parse import quote_plus, unquote, urlparse
 import urllib.request
 
 from core.gamezfull import (
@@ -24,6 +22,11 @@ from core.gamezfull import (
     _provider_display_label,
 )
 from core.host_extractors import identify_file_host
+from core.http_utils import (
+    DEFAULT_USER_AGENT,
+    is_safe_public_http_url,
+    mask_url_for_log,
+)
 
 logger = logging.getLogger("hydrocompress.juegosdepcfull")
 
@@ -37,10 +40,7 @@ _SEARCH_TTL_SEC = 180.0
 _POST_TTL_SEC = 600.0
 _MAX_CACHE_ENTRIES = 64
 
-_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-)
+_USER_AGENT = DEFAULT_USER_AGENT
 
 _KNOWN_HOST_DOMAINS = (
     "mediafire.com",
@@ -141,20 +141,7 @@ def _prune_cache(cache: dict[str, tuple[float, Any]], ttl_sec: float) -> None:
             cache.pop(key, None)
 
 
-def _mask_url_for_log(url: str) -> str:
-    raw = str(url or "").strip()
-    if not raw:
-        return ""
-    try:
-        parsed = urlparse(raw)
-        if not parsed.scheme or not parsed.netloc:
-            return raw.split("?", 1)[0][:100]
-        if parsed.query:
-            return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "[REDACTED]", ""))
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
-    except Exception as exc:
-        logger.debug("No se pudo enmascarar URL en juegosdepcfull: %s", exc)
-        return raw.split("?", 1)[0][:100]
+_mask_url_for_log = mask_url_for_log
 
 
 def is_juegosdepcfull_url(url: str) -> bool:
@@ -182,51 +169,7 @@ def is_playpastelinks_url(url: str) -> bool:
 
 
 def _is_safe_public_http_url(url: str) -> bool:
-    clean = str(url or "").strip()
-    if not clean:
-        return False
-    try:
-        parsed = urlparse(clean)
-    except Exception:
-        return False
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return False
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        return not (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        )
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError as exc:
-        logger.debug("No se pudo resolver DNS para %s en juegosdepcfull: %s", _mask_url_for_log(clean), exc)
-        return False
-    for info in infos:
-        addr = str(info[4][0])
-        try:
-            ip_obj = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            return False
-    return True
+    return is_safe_public_http_url(url, fail_open_on_dns_error=False)
 
 
 def is_playpastelinks_login_html(html_text: str) -> bool:

@@ -5,14 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-import ipaddress
 import logging
 import re
-import socket
 import time
 from typing import Any, Literal, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 from core.error_dossier import is_non_actionable_missing_error
@@ -21,6 +18,11 @@ from core.host_extractors import (
     HostLinkError,
     identify_file_host,
     resolve_host_link,
+)
+from core.http_utils import (
+    DEFAULT_USER_AGENT,
+    is_safe_public_http_url,
+    mask_url_for_log,
 )
 
 logger = logging.getLogger("hydrocompress.link_checker")
@@ -31,10 +33,7 @@ T = TypeVar("T")
 _ALIVE_TTL_SEC = 180.0
 _DEAD_TTL_SEC = 300.0
 _MAX_CACHE_ENTRIES = 512
-_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-)
+_USER_AGENT = DEFAULT_USER_AGENT
 
 _HOST_SKIP_PROBE = {
     "videoapp",
@@ -147,69 +146,11 @@ def clear_link_check_cache() -> None:
     _CHECK_CACHE.clear()
 
 
-def _mask_url_for_log(url: str) -> str:
-    raw = str(url or "").strip()
-    if not raw:
-        return ""
-    try:
-        parsed = urlparse(raw)
-        if not parsed.scheme or not parsed.netloc:
-            return raw.split("?", 1)[0][:100]
-        if parsed.query:
-            return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "[REDACTED]", ""))
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
-    except Exception as exc:
-        logger.debug("No se pudo enmascarar URL en link_checker: %s", exc)
-        return raw.split("?", 1)[0][:100]
+_mask_url_for_log = mask_url_for_log
 
 
 def _is_safe_public_http_url(url: str) -> bool:
-    clean = str(url or "").strip()
-    if not clean:
-        return False
-    try:
-        parsed = urlparse(clean)
-    except Exception as exc:
-        logger.debug("URL inválida en validación anti-SSRF: %s", exc)
-        return False
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return False
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        return not (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        )
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError as exc:
-        logger.debug("DNS no resolvió para %s durante validación SSRF: %s", _mask_url_for_log(clean), exc)
-        return True
-    for info in infos:
-        addr = str(info[4][0])
-        try:
-            ip_obj = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            return False
-    return True
+    return is_safe_public_http_url(url, fail_open_on_dns_error=True)
 
 
 def _prune_cache() -> None:

@@ -366,9 +366,9 @@ def parse_blizzboygames_wp_post(post: dict[str, Any], *, poster_override: str = 
     platform_text = _extract_meta_field(plain_lines, ("Plataforma",), max_len=24) or "PC"
     genres_raw = _extract_meta_field(plain_lines, ("G[eé]nero",), max_len=90)
     genres = [g.strip() for g in re.split(r"[,/]", genres_raw) if g.strip()][:4]
-    langs_raw = _extract_meta_field(plain_lines, ("Idioma(?:\s*\([^)]*\))?",), max_len=90)
+    langs_raw = _extract_meta_field(plain_lines, (r"Idioma(?:\s*\([^)]*\))?",), max_len=90)
     languages = [lg.strip() for lg in re.split(r"[,/]", langs_raw) if lg.strip()][:5]
-    req_text = _extract_meta_field(plain_lines, ("Requisitos(?:\s+M[ií]nimos)?", "Almacenamiento", "Sistema Operativo"), max_len=140)
+    req_text = _extract_meta_field(plain_lines, (r"Requisitos(?:\s+M[ií]nimos)?", "Almacenamiento", "Sistema Operativo"), max_len=140)
     overview = _clean_text(((post.get("excerpt") or {}).get("rendered")) or "")[:220]
     passwords = _extract_passwords_from_text(plain_lines)
 

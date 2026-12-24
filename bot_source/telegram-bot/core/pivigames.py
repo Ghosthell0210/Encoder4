@@ -738,8 +738,23 @@ async def resolve_pastevi_links(
                 launch_kwargs["executable_path"] = str(exe_path)
             browser = await p.chromium.launch(**launch_kwargs)
             try:
-                # Sin user_agent fijo para evitar desajustes con la versión real de Chromium instalada
-                context = await browser.new_context(locale="es-ES")
+                context_kwargs: dict[str, Any] = {"locale": "es-ES"}
+                ua_mode = "native"
+                if use_headless:
+                    b_ver = str(getattr(browser, "version", "") or "").strip()
+                    if re.match(r"^\d+(?:\.\d+){1,3}$", b_ver):
+                        major = b_ver.split(".", 1)[0]
+                        ua_ver = f"{major}.0.0.0"
+                        context_kwargs["user_agent"] = (
+                            f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                            f"(KHTML, like Gecko) Chrome/{ua_ver} Safari/537.36"
+                        )
+                        ua_mode = ua_ver
+                    else:
+                        # Fallback si el binario no reporta versión; evita enviar HeadlessChrome a LiteSpeed
+                        context_kwargs["user_agent"] = _USER_AGENT
+                        ua_mode = "fallback"
+                context = await browser.new_context(**context_kwargs)
 
                 async def _close_popup(pop_page: Any) -> None:
                     try:
@@ -836,7 +851,7 @@ async def resolve_pastevi_links(
                             str(last_state.get("bodySnippet") or ""),
                         )
                         logger.warning(
-                            "pastevi devolvió página sin formulario (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s body=%r",
+                            "pastevi devolvió página sin formulario (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s ua=%s body=%r",
                             masked,
                             http_st,
                             last_state.get("finalUrl"),
@@ -844,6 +859,7 @@ async def resolve_pastevi_links(
                             int(last_state.get("htmlLen") or 0),
                             engine,
                             display_mode,
+                            ua_mode,
                             safe_snippet,
                         )
                         if http_st in {404, 410}:
@@ -915,7 +931,7 @@ async def resolve_pastevi_links(
                     str(last_state.get("bodySnippet") or ""),
                 )
                 logger.warning(
-                    "pastevi Turnstile no se resolvió a tiempo (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s turnstile=%s iframes=%d clicks=%d token_len=%d popup_gate=%s popup_clicked=%s submitted=%s btn_disabled=%s btn_text=%r eval_err=%r body=%r",
+                    "pastevi Turnstile no se resolvió a tiempo (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s ua=%s turnstile=%s iframes=%d clicks=%d token_len=%d popup_gate=%s popup_clicked=%s submitted=%s btn_disabled=%s btn_text=%r eval_err=%r body=%r",
                     masked,
                     int(last_state.get("httpStatus") or 0),
                     last_state.get("finalUrl"),
@@ -923,6 +939,7 @@ async def resolve_pastevi_links(
                     int(last_state.get("htmlLen") or 0),
                     engine,
                     display_mode,
+                    ua_mode,
                     last_state.get("hasTurnstile"),
                     int(last_state.get("iframeCount") or 0),
                     turnstile_clicks,

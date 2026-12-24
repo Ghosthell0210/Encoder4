@@ -145,8 +145,9 @@ class _FakePage:
 
 
 class _FakeBrowserEnv:
-    def __init__(self, page: _FakePage) -> None:
+    def __init__(self, page: _FakePage, browser_version: str = "") -> None:
         self.page = page
+        self.browser_version = browser_version
         self.launch_kwargs: dict = {}
         self.context_kwargs: dict = {}
         self.closed = False
@@ -168,6 +169,8 @@ class _FakeBrowserEnv:
                 return env.page
 
         class _FakeBrowser:
+            version = env.browser_version
+
             async def new_context(self, **kwargs):
                 env.context_kwargs = dict(kwargs)
                 return _FakeContext()
@@ -353,7 +356,7 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
                 raw_html="<html><body>Access denied</body></html>",
                 has_btn=False,
             )
-            browser_env = _FakeBrowserEnv(page)
+            browser_env = _FakeBrowserEnv(page, browser_version="139.0.7200.1")
             fake_sub = types.ModuleType("core.submanhwa")
 
             async def _ready(_b):
@@ -396,8 +399,12 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
             launch_args = browser_env.launch_kwargs.get("args", [])
             self.assertIn("--disable-gpu", launch_args)
             self.assertIn("--dns-result-order=ipv4first", launch_args)
+            ua = browser_env.context_kwargs.get("user_agent", "")
+            self.assertIn("Chrome/139.0.0.0", ua)
+            self.assertNotIn("Headless", ua)
             joined = "\n".join(cm.output)
             self.assertIn("status=403", joined)
+            self.assertIn("ua=139.0.0.0", joined)
             self.assertIn("final=https://pastevi.com/?[REDACTED]", joined)
             self.assertIn("title=", joined)
             self.assertIn("html_len=39", joined)
@@ -455,9 +462,12 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
                             timeout_sec=12.0,
                         )
             self.assertEqual(links, [])
+            self.assertEqual(browser_env.context_kwargs.get("user_agent"), pivigames._USER_AGENT)
             self.assertEqual(err, "Este enlace de pastevi no existe o fue eliminado (HTTP 404).")
-            self.assertIn("status=404", "\n".join(cm.output))
-            self.assertNotIn("v=missing", "\n".join(cm.output))
+            joined_404 = "\n".join(cm.output)
+            self.assertIn("status=404", joined_404)
+            self.assertIn("ua=fallback", joined_404)
+            self.assertNotIn("v=missing", joined_404)
 
         async def _run_eval_err() -> None:
             page = _FakePage(

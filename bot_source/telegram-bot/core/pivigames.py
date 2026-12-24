@@ -604,11 +604,31 @@ def extract_download_links_from_rendered_html(html_text: str) -> list[str]:
     return out
 
 
+def is_local_browser_resolve_error(error_text: str) -> bool:
+    """Devuelve True si el fallo vino del entorno/navegador local y no de un bloqueo remoto."""
+    low = (error_text or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "patchright",
+            "playwright",
+            "chromium",
+            "no está instalado",
+            "no esta instalado",
+            "no está disponible",
+            "no esta disponible",
+            "no se pudo iniciar",
+        )
+    )
+
+
 async def resolve_pastevi_links(
     paste_url: str,
     *,
     bin_dir: Path | None = None,
-    timeout_sec: float = 38.0,
+    timeout_sec: float = 45.0,
 ) -> tuple[list[str], str]:
     """Resuelve una página pastevi.com protegida por Cloudflare Turnstile vía Patchright.
 
@@ -630,18 +650,19 @@ async def resolve_pastevi_links(
         from core.submanhwa import (
             _ensure_patchright_ready_once,
             _select_browser_engine,
+            _start_ephemeral_xvfb,
             _try_click_cf_turnstile,
         )
     except Exception as exc:
         logger.warning("No se pudo importar runtime Patchright para pastevi: %s", exc)
-        return [], "El navegador automatizado (Patchright) no está disponible en el servidor."
+        return [], "El navegador automático (Patchright) no está disponible en el servidor."
 
     base = Path(bin_dir or ".")
     safe_env = build_disk_safe_env(base)
     await _ensure_patchright_ready_once(base)
     engine, exe_path, is_full_chrome = _select_browser_engine(base, safe_env, prefer_patchright=True)
     if not engine:
-        return [], "Patchright/Chromium no está instalado para resolver la verificación anti-bot de pastevi."
+        return [], "El navegador automático (Patchright/Chromium) no está instalado en el servidor."
 
     try:
         if engine == "patchright":
@@ -650,7 +671,22 @@ async def resolve_pastevi_links(
             from playwright.async_api import async_playwright  # type: ignore
     except ImportError as exc:
         logger.warning("Motor %s no importable al resolver pastevi: %s", engine, exc)
-        return [], "No se pudo iniciar Patchright/Playwright para resolver pastevi."
+        return [], "No se pudo iniciar Patchright/Playwright en el servidor."
+
+    xvfb_proc = None
+    launch_env = dict(safe_env)
+    use_headless = True
+    display_mode = "headless"
+    if is_full_chrome:
+        try:
+            xvfb_proc, active_disp = _start_ephemeral_xvfb(launch_env)
+        except Exception as xvfb_exc:
+            logger.warning("No se pudo iniciar Xvfb para pastevi; usando headless: %s", xvfb_exc)
+            xvfb_proc, active_disp = None, ""
+        if active_disp:
+            launch_env["DISPLAY"] = active_disp
+            use_headless = False
+            display_mode = "xvfb" if xvfb_proc is not None else "display"
 
     launch_args = [
         "--no-sandbox",
@@ -659,34 +695,63 @@ async def resolve_pastevi_links(
         "--disable-software-rasterizer",
         "--disable-crash-reporter",
         "--disable-breakpad",
-        "--disable-blink-features=AutomationControlled",
+        "--window-size=1280,720",
+        "--no-first-run",
+        "--no-default-browser-check",
     ]
-    if is_full_chrome:
+    if use_headless and is_full_chrome:
         launch_args.insert(0, "--headless=new")
+    if engine != "patchright":
+        launch_args.append("--disable-blink-features=AutomationControlled")
 
     masked = _mask_url_for_log(clean_u)
+    last_state: dict[str, Any] = {
+        "hasTurnstile": False,
+        "iframeCount": 0,
+        "hasToken": False,
+        "tokenLen": 0,
+        "hasPopupGate": False,
+        "hasBtn": False,
+        "disabled": True,
+        "btnText": "",
+    }
+    turnstile_clicks = 0
+    popup_clicked = False
+    submitted = False
+    popup_tasks: list[asyncio.Task[None]] = []
     try:
         async with async_playwright() as p:
             launch_kwargs: dict[str, Any] = {
-                "headless": True if not is_full_chrome else True,
+                "headless": use_headless,
                 "args": launch_args,
-                "env": safe_env,
+                "env": launch_env,
             }
             if exe_path is not None:
                 launch_kwargs["executable_path"] = str(exe_path)
             browser = await p.chromium.launch(**launch_kwargs)
             try:
-                context = await browser.new_context(
-                    user_agent=_USER_AGENT,
-                    locale="es-ES",
-                )
+                # Sin user_agent fijo para evitar desajustes con la versión real de Chromium instalada
+                context = await browser.new_context(locale="es-ES")
+
+                async def _close_popup(pop_page: Any) -> None:
+                    try:
+                        await asyncio.sleep(0.35)
+                        if not pop_page.is_closed():
+                            await pop_page.close()
+                    except Exception as pop_exc:
+                        logger.debug("Cierre de popup publicitario pastevi falló: %s", pop_exc)
+
+                def _on_new_page(new_pg: Any) -> None:
+                    popup_tasks.append(asyncio.create_task(_close_popup(new_pg)))
+
+                context.on("page", _on_new_page)
                 page = await context.new_page()
                 page.set_default_timeout(int(timeout_sec * 1000))
                 await page.goto(clean_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
 
                 deadline = time.monotonic() + timeout_sec
-                turnstile_clicks = 0
-                submitted = False
+                last_click_ts = 0.0
+                await asyncio.sleep(1.0)
                 while time.monotonic() < deadline:
                     html_now = await page.content()
                     direct = extract_download_links_from_rendered_html(html_now)
@@ -695,31 +760,83 @@ async def resolve_pastevi_links(
                         return direct, ""
 
                     low = html_now.lower()
-                    has_turnstile = "cf-turnstile" in low or "challenges.cloudflare.com" in low
-                    if has_turnstile and turnstile_clicks < 4:
+                    try:
+                        dom_state = await page.evaluate(
+                            """() => {
+                                const form = document.querySelector('form[data-continue-popup-url], form');
+                                const popupUrl = form ? String(form.dataset ? (form.dataset.continuePopupUrl || '') : '').trim() : '';
+                                const btn = form ? form.querySelector('button[type="submit"], button') : document.querySelector('button[type="submit"]');
+                                const tok = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+                                const tokVal = tok && tok.value ? String(tok.value).trim() : '';
+                                const frames = document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]').length;
+                                return {
+                                    hasPopupGate: popupUrl.length > 0,
+                                    hasBtn: !!btn,
+                                    disabled: btn ? !!btn.disabled : true,
+                                    btnText: btn ? String(btn.textContent || '').trim().slice(0, 32) : '',
+                                    hasToken: tokVal.length > 5,
+                                    tokenLen: tokVal.length,
+                                    iframeCount: frames,
+                                };
+                            }"""
+                        )
+                        if isinstance(dom_state, dict):
+                            last_state.update(dom_state)
+                    except Exception as eval_exc:
+                        logger.debug("Lectura estado DOM en pastevi falló: %s", eval_exc)
+
+                    has_turnstile = (
+                        "cf-turnstile" in low
+                        or "challenges.cloudflare.com" in low
+                        or int(last_state.get("iframeCount") or 0) > 0
+                    )
+                    last_state["hasTurnstile"] = has_turnstile
+                    has_token = bool(last_state.get("hasToken"))
+
+                    now_ts = time.monotonic()
+                    if has_turnstile and not has_token and turnstile_clicks < 5 and (now_ts - last_click_ts) >= 3.0:
                         clicked = await _try_click_cf_turnstile(page)
+                        last_click_ts = now_ts
                         if clicked:
                             turnstile_clicks += 1
 
-                    # Intentar enviar el formulario "Continuar" cuando exista token de Turnstile o no haya widget
-                    if not submitted:
+                    # Paso opcional si esta página de pastevi exige popup patrocinado antes de continuar
+                    if (
+                        last_state.get("hasPopupGate")
+                        and not popup_clicked
+                        and last_state.get("hasBtn")
+                        and not last_state.get("disabled")
+                        and (has_token or not has_turnstile)
+                    ):
                         try:
-                            token_val = await page.evaluate(
-                                """() => {
-                                    const el = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
-                                    return el ? (el.value || '') : '';
-                                }"""
-                            )
-                        except Exception as eval_exc:
-                            logger.debug("Lectura token Turnstile en pastevi falló: %s", eval_exc)
-                            token_val = ""
-                        if token_val or not has_turnstile:
                             btn = page.locator('button[type="submit"], button:has-text("Continuar")').first
                             if await btn.count() > 0:
                                 await btn.click(timeout=5000)
-                                submitted = True
-                                await asyncio.sleep(2.0)
+                                popup_clicked = True
+                                await asyncio.sleep(0.9)
+                                await page.evaluate(
+                                    """() => {
+                                        window.dispatchEvent(new Event('blur'));
+                                        setTimeout(() => window.dispatchEvent(new Event('focus')), 300);
+                                    }"""
+                                )
+                                await asyncio.sleep(0.9)
                                 continue
+                        except Exception as pop_step_exc:
+                            logger.warning("No se pudo ejecutar paso popup en pastevi (%s): %s", masked, pop_step_exc)
+
+                    # Enviar el formulario "Continuar" cuando exista token de Turnstile o no haya widget
+                    if not submitted and last_state.get("hasBtn") and not last_state.get("disabled"):
+                        if has_token or not has_turnstile:
+                            try:
+                                btn = page.locator('button[type="submit"], button:has-text("Continuar")').first
+                                if await btn.count() > 0:
+                                    await btn.click(timeout=5000)
+                                    submitted = True
+                                    await asyncio.sleep(2.2)
+                                    continue
+                            except Exception as sub_exc:
+                                logger.warning("No se pudo enviar 'Continuar' en pastevi (%s): %s", masked, sub_exc)
 
                     await asyncio.sleep(1.5)
 
@@ -728,13 +845,47 @@ async def resolve_pastevi_links(
                 if direct:
                     _PASTEVI_CACHE[clean_u] = (time.time(), direct)
                     return direct, ""
-                logger.warning("pastevi Turnstile no se resolvió a tiempo (%s)", masked)
-                return [], "Cloudflare Turnstile bloqueó la resolución automática de pastevi."
+                logger.warning(
+                    "pastevi Turnstile no se resolvió a tiempo (%s) | engine=%s mode=%s turnstile=%s iframes=%d clicks=%d token_len=%d popup_gate=%s popup_clicked=%s submitted=%s btn_disabled=%s btn_text=%r",
+                    masked,
+                    engine,
+                    display_mode,
+                    last_state.get("hasTurnstile"),
+                    int(last_state.get("iframeCount") or 0),
+                    turnstile_clicks,
+                    int(last_state.get("tokenLen") or 0),
+                    last_state.get("hasPopupGate"),
+                    popup_clicked,
+                    submitted,
+                    last_state.get("disabled"),
+                    last_state.get("btnText"),
+                )
+                if last_state.get("hasTurnstile") and not last_state.get("hasToken"):
+                    return [], f"Cloudflare Turnstile no completó la verificación a tiempo ({int(timeout_sec)} s, {turnstile_clicks} intento(s))."
+                if submitted:
+                    return [], "Se envió el formulario de pastevi pero no aparecieron enlaces compatibles."
+                return [], "No se pudo completar el paso automático de pastevi a tiempo."
             finally:
+                for t in popup_tasks:
+                    if not t.done():
+                        t.cancel()
                 await browser.close()
     except Exception as exc:
-        logger.warning("Error resolviendo pastevi (%s): %s", masked, exc)
-        return [], f"No se pudo resolver pastevi automáticamente ({type(exc).__name__})."
+        logger.warning(
+            "Error resolviendo pastevi (%s) | engine=%s mode=%s: %s",
+            masked,
+            engine,
+            display_mode,
+            exc,
+        )
+        return [], f"Error del navegador al abrir pastevi ({type(exc).__name__})."
+    finally:
+        if xvfb_proc is not None and xvfb_proc.poll() is None:
+            try:
+                xvfb_proc.terminate()
+                xvfb_proc.wait(timeout=3)
+            except Exception as x_exc:
+                logger.warning("Error cerrando Xvfb en pastevi: %s", x_exc)
 
 
 def build_pivigames_filename(title: str, *, release_tag: str = "", ext: str = ".rar") -> str:

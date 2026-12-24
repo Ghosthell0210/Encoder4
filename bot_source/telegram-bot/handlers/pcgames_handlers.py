@@ -911,7 +911,11 @@ def register_pcgames_handlers(
                         bin_d = getattr(config, "bin_dir", None) if config is not None else None
                         resolved_urls, resolve_err = await resolver_fn(raw_target, bin_dir=bin_d)
                         if not resolved_urls:
-                            friendly = describe_user_error_sentence(resolve_err or "cloudflare turnstile")
+                            clean_err = (resolve_err or "").strip()
+                            if clean_err and not paste_is_blizz:
+                                friendly = clean_err
+                            else:
+                                friendly = describe_user_error_sentence(clean_err or "cloudflare turnstile")
                             safe_paste = html.escape(raw_target, quote=True)
                             pw_hint = f"\n🔑 Contraseña RAR: {pw_lbl}" if pw_lbl else ""
                             manual_tip = (

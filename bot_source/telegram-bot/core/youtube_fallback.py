@@ -85,13 +85,13 @@ def format_youtube_blocked_message(err_text: str, *, used_fallback: bool = True)
     if kind == "po_token_required":
         extra = "YouTube pidió un reto PO Token."
     elif kind == "cookies_expired":
-        extra = "Las cookies opcionales guardadas expiraron."
+        extra = "Las cookies opcionales guardadas expiraron; el dueño puede renovarlas con /setytcookies (cuenta secundaria)."
     elif kind == "outdated_ytdlp":
         extra = "YouTube cambió su reproductor y requiere una versión más nueva de yt-dlp."
     elif kind == "age_or_login":
-        extra = "El vídeo exige verificación de edad o cuenta en YouTube."
+        extra = "El vídeo exige verificación de edad o cuenta en YouTube (el dueño puede usar /setytcookies con una cuenta secundaria)."
     else:
-        extra = "YouTube bloqueó temporalmente la IP del servidor."
+        extra = "YouTube exigió inicio de sesión o bloqueó temporalmente la IP del servidor (el dueño puede probar /setytcookies con una cuenta secundaria)."
     tried = (
         "Se probaron clientes alternativos, actualización de yt-dlp y respaldo sin cookies; prueba más tarde o usa un proxy."
         if used_fallback
@@ -414,3 +414,294 @@ async def probe_youtube_fallback_info(
             "webpage_url": url,
         }
     return None
+
+
+# ── Gestión segura de cookies opcionales de YouTube (Netscape .txt) ──
+
+_YT_COOKIE_DOMAINS = (
+    "youtube.com",
+    "google.com",
+    "youtu.be",
+    "googlevideo.com",
+)
+_YT_AUTH_COOKIE_NAMES = frozenset({
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "LOGIN_INFO",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+})
+_YT_CORE_SESSION_NAMES = frozenset({"SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO", "SAPISID"})
+_MAX_YT_COOKIES_BYTES = 2 * 1024 * 1024
+_EXPIRING_SOON_SEC = 7 * 86400
+
+
+def is_safe_cookie_storage_path(path: Any) -> bool:
+    """Rechaza rutas dentro de carpetas públicas/estáticas (public/, assets/)."""
+    from pathlib import Path
+
+    try:
+        cand = Path(path)
+        low_parts = {p.lower() for p in cand.parts}
+        if "public" in low_parts or "assets" in low_parts:
+            return False
+        resolved_parts = {p.lower() for p in cand.resolve().parts}
+        return "public" not in resolved_parts and "assets" not in resolved_parts
+    except OSError as exc:
+        logger.warning("No se pudo validar ruta de cookies de YouTube: %s", exc)
+        return False
+
+
+def resolve_youtube_cookies_path(data_dir: Any = None) -> Any:
+    """Resuelve la ruta privada de cookies de YouTube (YOUTUBE_COOKIES_FILE o data/youtube_cookies.txt)."""
+    from pathlib import Path
+
+    env_ck = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+    if env_ck:
+        env_path = Path(env_ck)
+        if is_safe_cookie_storage_path(env_path):
+            return env_path
+        logger.warning("YOUTUBE_COOKIES_FILE ignorado porque apunta a una carpeta pública.")
+    if data_dir is not None:
+        return Path(data_dir) / "youtube_cookies.txt"
+    return Path(__file__).resolve().parent.parent / "data" / "youtube_cookies.txt"
+
+
+def inspect_netscape_cookies_text(
+    raw_text: str,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Valida formato Netscape, presencia de cookies de sesión de YouTube y fechas de caducidad.
+
+    Nunca incluye valores de cookies ni tokens en el resultado devuelto.
+    """
+    now = float(time.time() if now_ts is None else now_ts)
+    lines = (raw_text or "").splitlines()
+    has_header = any("netscape http cookie file" in ln.lower() for ln in lines[:12])
+    parsed_total = 0
+    yt_total = 0
+    active_yt = 0
+    expired_yt = 0
+    present_auth: set[str] = set()
+    active_auth: set[str] = set()
+    expired_auth: set[str] = set()
+    future_expiries: list[int] = []
+    past_expiries: list[int] = []
+
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#HttpOnly_"):
+            ln = ln[len("#HttpOnly_"):]
+        elif ln.startswith("#"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].strip().lower().lstrip(".")
+        expiry_raw = parts[4].strip()
+        name = parts[5].strip()
+        value = parts[6].strip()
+        if not domain or not name:
+            continue
+        try:
+            expiry_ts = int(float(expiry_raw))
+        except ValueError:
+            continue
+        parsed_total += 1
+        is_yt = any(domain == d or domain.endswith(f".{d}") for d in _YT_COOKIE_DOMAINS)
+        if not is_yt:
+            continue
+        yt_total += 1
+        is_cookie_expired = bool(expiry_ts > 0 and expiry_ts <= now)
+        if is_cookie_expired:
+            expired_yt += 1
+            past_expiries.append(expiry_ts)
+        else:
+            active_yt += 1
+            if expiry_ts > 0:
+                future_expiries.append(expiry_ts)
+
+        if name in _YT_AUTH_COOKIE_NAMES and value:
+            present_auth.add(name)
+            if is_cookie_expired:
+                expired_auth.add(name)
+            else:
+                active_auth.add(name)
+
+    has_core_auth = bool(active_auth & _YT_CORE_SESSION_NAMES)
+    all_auth_expired = bool(present_auth) and not bool(active_auth & _YT_CORE_SESSION_NAMES)
+    earliest_expiry = min(future_expiries) if future_expiries else (max(past_expiries) if past_expiries else 0)
+    latest_expiry = max(future_expiries) if future_expiries else (max(past_expiries) if past_expiries else 0)
+    expiring_soon = bool(
+        has_core_auth and earliest_expiry > 0 and (earliest_expiry - now) <= _EXPIRING_SOON_SEC
+    )
+
+    valid = False
+    error_reason = ""
+    if parsed_total == 0:
+        error_reason = "El archivo no tiene formato Netscape válido (se esperan columnas separadas por tabulador)."
+    elif yt_total == 0:
+        error_reason = "No se encontraron cookies de youtube.com ni google.com en el archivo."
+    elif not present_auth:
+        error_reason = "Faltan cookies de sesión autenticada de YouTube (exporta iniciando sesión en una cuenta secundaria)."
+    elif all_auth_expired:
+        error_reason = "Las cookies de sesión de YouTube ya están expiradas; expórtalas nuevamente."
+    elif not has_core_auth:
+        error_reason = "Faltan cookies principales de sesión activa (SID / __Secure-1PSID / LOGIN_INFO)."
+    else:
+        valid = True
+
+    return {
+        "valid": valid,
+        "has_header": has_header,
+        "total_cookies": parsed_total,
+        "total_youtube_cookies": yt_total,
+        "active_youtube_cookies": active_yt,
+        "expired_count": expired_yt,
+        "auth_cookie_count": len(active_auth),
+        "present_auth_names": sorted(active_auth or present_auth),
+        "expired_auth_names": sorted(expired_auth),
+        "is_expired": all_auth_expired,
+        "expiring_soon": expiring_soon,
+        "earliest_expiry_ts": earliest_expiry,
+        "latest_expiry_ts": latest_expiry,
+        "error_reason": error_reason,
+    }
+
+
+def inspect_youtube_cookies_file(
+    path: Any,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Inspecciona el estado actual de youtube_cookies.txt sin exponer ningún valor."""
+    from pathlib import Path
+
+    target = Path(path)
+    base: dict[str, Any] = {
+        "exists": False,
+        "path_safe": is_safe_cookie_storage_path(target),
+        "size_bytes": 0,
+        "mode_octal": "",
+        "valid": False,
+        "is_expired": False,
+        "expiring_soon": False,
+        "total_youtube_cookies": 0,
+        "active_youtube_cookies": 0,
+        "expired_count": 0,
+        "auth_cookie_count": 0,
+        "present_auth_names": [],
+        "earliest_expiry_ts": 0,
+        "latest_expiry_ts": 0,
+        "error_reason": "",
+    }
+    if not base["path_safe"]:
+        base["error_reason"] = "Ruta bloqueada por estar dentro de una carpeta pública."
+        return base
+    if not target.is_file():
+        return base
+    try:
+        st = target.stat()
+        base["exists"] = True
+        base["size_bytes"] = int(st.st_size)
+        base["mode_octal"] = oct(st.st_mode & 0o777)
+        if st.st_size <= 0:
+            base["error_reason"] = "El archivo de cookies está vacío."
+            return base
+        if st.st_size > _MAX_YT_COOKIES_BYTES:
+            base["error_reason"] = "El archivo de cookies supera el tamaño máximo permitido."
+            return base
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("No se pudo inspeccionar archivo de cookies de YouTube: %s", exc)
+        base["error_reason"] = f"No se pudo leer el archivo ({type(exc).__name__})."
+        return base
+    parsed = inspect_netscape_cookies_text(text, now_ts=now_ts)
+    base.update(parsed)
+    return base
+
+
+def save_youtube_cookies_atomic(
+    raw_bytes: bytes,
+    target_path: Any,
+    *,
+    max_bytes: int = _MAX_YT_COOKIES_BYTES,
+    now_ts: float | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Valida y guarda cookies de YouTube de forma atómica (0o600) sin sobrescribir si son inválidas."""
+    import tempfile
+    from pathlib import Path
+
+    target = Path(target_path)
+    if not is_safe_cookie_storage_path(target):
+        return False, "Ruta de destino bloqueada por seguridad (carpeta pública).", {}
+    if not raw_bytes:
+        return False, "El archivo recibido está vacío.", {}
+    if len(raw_bytes) > max_bytes:
+        return False, f"El archivo supera el límite permitido ({max_bytes // 1024} KB).", {}
+    if b"\x00" in raw_bytes:
+        return False, "El archivo parece binario, no un .txt Netscape válido.", {}
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("latin-1", errors="replace")
+
+    report = inspect_netscape_cookies_text(text, now_ts=now_ts)
+    if not report["valid"]:
+        return False, str(report["error_reason"] or "Archivo de cookies inválido."), report
+
+    tmp_name = ""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".ytcookies_", suffix=".tmp", dir=str(target.parent))
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError) as chmod_exc:
+            logger.debug("fchmod opcional omitido para cookies: %s", chmod_exc)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace("\r\n", "\n").replace("\r", "\n"))
+            if not text.endswith("\n"):
+                fh.write("\n")
+        os.replace(tmp_name, target)
+        tmp_name = ""
+        try:
+            os.chmod(target, 0o600)
+        except OSError as chmod_exc:
+            logger.warning("No se pudo fijar permiso 0600 en cookies de YouTube: %s", chmod_exc)
+        return True, "Cookies de YouTube validadas y guardadas de forma segura.", report
+    except OSError as exc:
+        logger.warning("No se pudieron guardar cookies de YouTube: %s", exc)
+        if tmp_name:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError as rm_exc:
+                logger.warning("No se pudo limpiar temporal de cookies: %s", rm_exc)
+        return False, f"No se pudo guardar el archivo de cookies ({type(exc).__name__}).", report
+
+
+def clear_youtube_cookies_file(target_path: Any) -> tuple[bool, str]:
+    """Elimina de forma segura el archivo opcional de cookies de YouTube."""
+    from pathlib import Path
+
+    target = Path(target_path)
+    if not is_safe_cookie_storage_path(target):
+        return False, "Ruta bloqueada por seguridad (carpeta pública)."
+    if not target.exists():
+        return True, "No había cookies de YouTube guardadas."
+    try:
+        target.unlink()
+        return True, "Cookies de YouTube eliminadas correctamente."
+    except OSError as exc:
+        logger.warning("No se pudo eliminar archivo de cookies de YouTube: %s", exc)
+        return False, f"No se pudieron eliminar las cookies ({type(exc).__name__})."
+

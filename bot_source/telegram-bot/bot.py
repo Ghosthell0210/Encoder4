@@ -181,6 +181,8 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("incidentes", "Historial de incidentes y diagnósticos"),
     BotCommand("users", "Gestionar lista blanca de acceso"),
     BotCommand("proxy", "Configurar o probar proxies web"),
+    BotCommand("setytcookies", "Subir cookies seguras de YouTube (privado)"),
+    BotCommand("ytcookies", "Estado, prueba o borrado de cookies YouTube"),
     BotCommand("settasas", "Configurar Clave API de elTOQUE"),
     BotCommand("setduckdns", "Configurar DuckDNS + HTTPS Mini App (30035)"),
     BotCommand("webapptls", "Diagnosticar o probar HTTPS de la Mini App"),

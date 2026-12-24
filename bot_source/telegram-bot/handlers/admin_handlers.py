@@ -28,7 +28,7 @@ from config import (
 )
 from core import net_guard
 from core.database import Database
-from core.ffmpeg_bootstrap import ensure_playwright_chromium
+from core.ffmpeg_bootstrap import ensure_playwright_chromium, ensure_ytdlp
 from core.git_updater import pull_from_github_detailed
 from core.health_backup import (
     MAX_RESTORE_JSON_BYTES,
@@ -64,6 +64,14 @@ from core.ui_helpers import (
 )
 from core.user_session import UserSessionManager
 from core.web_sniffer import clear_failed_dns_cache
+from core.youtube_fallback import (
+    classify_youtube_error,
+    clear_youtube_cookies_file,
+    extract_youtube_video_id,
+    inspect_youtube_cookies_file,
+    resolve_youtube_cookies_path,
+    save_youtube_cookies_atomic,
+)
 
 if TYPE_CHECKING:
     from core.self_healer import SelfHealingSupervisor
@@ -1350,6 +1358,7 @@ def register_admin_handlers(
     history_state: dict[str, Any] = {"filter": "all", "query": "", "page": 0}
     history_search_until = 0.0
     restore_wait_until = 0.0
+    ytcookies_wait_until = 0.0
     limits_prompt_state: dict[str, Any] = {"field": "", "until": 0.0}
     _hist_per_page = 6
 
@@ -1538,12 +1547,296 @@ def register_admin_handlers(
             "• Expira en 2 minutos (` /restore cancel` para cancelar).",
         )
 
+    def _is_private_chat(msg: Message) -> bool:
+        chat = getattr(msg, "chat", None)
+        ctype = getattr(chat, "type", None)
+        if ctype is None:
+            return False
+        val = getattr(ctype, "value", None) or getattr(ctype, "name", None) or str(ctype)
+        return str(val).strip().lower().endswith("private")
+
+    def _format_ytcookies_status(report: dict[str, Any], *, heading: str = "Cookies de YouTube") -> str:
+        if not report.get("path_safe", True):
+            return (
+                f"🚫 **{heading}**\n"
+                f"`{DIVIDER}`\n"
+                "Ruta bloqueada por seguridad (no se permiten carpetas públicas).\n"
+                "Usa `data/youtube_cookies.txt` o una ruta privada en `YOUTUBE_COOKIES_FILE`."
+            )
+        if not report.get("exists"):
+            return (
+                f"🍪 **{heading}**\n"
+                f"`{DIVIDER}`\n"
+                "• **Estado:** `No configuradas`\n"
+                "• Cuando YouTube exija sesión desde esta IP, usa `/setytcookies` en **chat privado**.\n"
+                "• Usa siempre una **cuenta secundaria/desechable** (nunca tu cuenta principal)."
+            )
+        valid = bool(report.get("valid"))
+        is_exp = bool(report.get("is_expired"))
+        exp_soon = bool(report.get("expiring_soon"))
+        if is_exp:
+            state_lbl = "❌ Expiradas"
+        elif not valid:
+            state_lbl = "⚠️ Inválidas"
+        elif exp_soon:
+            state_lbl = "⚠️ Activas (expiran pronto)"
+        else:
+            state_lbl = "✅ Activas"
+        exp_ts = int(report.get("earliest_expiry_ts") or 0)
+        if exp_ts > 0:
+            exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            days_left = int((exp_ts - time.time()) // 86400)
+            exp_line = f"`{exp_dt}`" + (f" *(~{max(0, days_left)}d)*" if exp_ts > time.time() else " *(vencida)*")
+        else:
+            exp_line = "`Sesión / sin fecha fija`"
+        auth_names = [str(n) for n in (report.get("present_auth_names") or [])][:6]
+        auth_txt = ", ".join(f"`{safe_code(n, 28)}`" for n in auth_names) if auth_names else "`ninguna`"
+        mode_lbl = str(report.get("mode_octal") or "desconocido")
+        lines = [
+            f"🍪 **{heading}**",
+            f"`{DIVIDER}`",
+            f"├ **Estado:** {state_lbl}",
+            f"├ **Cookies YT activas:** `{int(report.get('active_youtube_cookies') or 0)}` *(expiradas: {int(report.get('expired_count') or 0)})*",
+            f"├ **Llaves de sesión:** {auth_txt}",
+            f"├ **Vencimiento más próximo:** {exp_line}",
+            f"└ **Permisos / Tamaño:** `{safe_code(mode_lbl, 10)}` · `{human_size(int(report.get('size_bytes') or 0))}`",
+        ]
+        err_reason = str(report.get("error_reason") or "").strip()
+        if err_reason and not valid:
+            lines.append(f"\n⚠️ **Detalle:** {safe_code(err_reason, 180)}")
+        if exp_soon:
+            lines.append("\n⏳ **Aviso:** Vencen en menos de 7 días; renuévalas pronto con `/setytcookies`.")
+        lines.append("\n• Comandos: `/ytcookies test` · `/ytcookies clear` · `/setytcookies`")
+        return "\n".join(lines)
+
+    async def _delete_message_safely(msg: Message, ctx: str) -> bool:
+        try:
+            await msg.delete()
+            return True
+        except Exception as exc:
+            logger.warning("No se pudo eliminar mensaje con cookies (%s): %s", ctx, exc)
+            return False
+
+    async def _process_ytcookies_document(doc_msg: Message, status_target: Message) -> None:
+        max_bytes = 2 * 1024 * 1024
+        doc = getattr(doc_msg, "document", None)
+        if doc is None:
+            await safe_reply_text(status_target, "⚠️ No se encontró ningún archivo `.txt` adjunto.")
+            return
+        fname = str(getattr(doc, "file_name", "") or "cookies.txt").strip()
+        fsize = int(getattr(doc, "file_size", 0) or 0)
+        if fsize > max_bytes:
+            deleted = await _delete_message_safely(doc_msg, "oversize")
+            del_note = " Mensaje borrado." if deleted else " Borra el mensaje manualmente."
+            await safe_reply_text(
+                status_target,
+                f"⚠️ El archivo excede el límite seguro (`{human_size(max_bytes)}`).{del_note}",
+            )
+            return
+        if fname and not fname.lower().endswith(".txt"):
+            deleted = await _delete_message_safely(doc_msg, "ext")
+            del_note = " Mensaje borrado." if deleted else " Borra el mensaje manualmente."
+            await safe_reply_text(
+                status_target,
+                f"⚠️ Envía las cookies en formato Netscape con extensión `.txt`.{del_note}",
+            )
+            return
+
+        target_path = Path(resolve_youtube_cookies_path(config.data_dir))
+        if not target_path.parent.exists():
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = config.data_dir / f".ytck_in_{secrets.token_hex(6)}.tmp"
+        deleted = False
+        try:
+            if hasattr(doc_msg, "download"):
+                downloaded = await doc_msg.download(file_name=str(temp_path))
+                if downloaded and Path(str(downloaded)).exists():
+                    temp_path = Path(str(downloaded))
+            else:
+                downloaded = await app.download_media(doc_msg, file_name=str(temp_path))
+                if downloaded and Path(str(downloaded)).exists():
+                    temp_path = Path(str(downloaded))
+            deleted = await _delete_message_safely(doc_msg, "processed")
+            if not temp_path.is_file():
+                await safe_reply_text(status_target, "❌ No se pudo descargar el archivo `.txt` de Telegram.")
+                return
+            raw_bytes = temp_path.read_bytes()
+            ok, msg_txt, parsed = save_youtube_cookies_atomic(raw_bytes, target_path, max_bytes=max_bytes)
+            del_badge = "🧹 Mensaje original eliminado." if deleted else "⚠️ No pude borrar tu mensaje; bórralo manualmente."
+            if not ok:
+                err_extra = ""
+                if parsed.get("is_expired"):
+                    err_extra = "\n• **Motivo:** cookies expiradas; las anteriores (si existían) no fueron sobrescritas."
+                await safe_reply_text(
+                    status_target,
+                    f"❌ **Cookies rechazadas:** {safe_code(msg_txt, 200)}{err_extra}\n{del_badge}",
+                )
+                return
+            fresh_report = inspect_youtube_cookies_file(target_path)
+            status_body = _format_ytcookies_status(fresh_report, heading="Cookies de YouTube guardadas")
+            await safe_reply_text(
+                status_target,
+                f"{status_body}\n{del_badge}\n"
+                "💡 Prueba ahora la sesión con `/ytcookies test`.",
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("Error procesando /setytcookies (%s): %s", type(exc).__name__, exc)
+            if not deleted:
+                deleted = await _delete_message_safely(doc_msg, "error")
+            await safe_reply_text(
+                status_target,
+                f"❌ **Error procesando cookies:** `{safe_code(type(exc).__name__, 80)}`.",
+            )
+        finally:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError as exc:
+                    logger.warning("No se pudo limpiar temporal de cookies %s: %s", temp_path.name, exc)
+
+    @app.on_message(filters.command("setytcookies"))
+    async def cmd_setytcookies(_client: Client, message: Message) -> None:
+        nonlocal ytcookies_wait_until
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        if not _is_private_chat(message):
+            await _delete_message_safely(message, "non_private_cmd")
+            await safe_reply_text(
+                message,
+                "🔒 Por seguridad, envía `/setytcookies` y el archivo `.txt` únicamente en **chat privado** con el bot.",
+            )
+            return
+        args = (message.text or "").split()[1:]
+        if args and args[0].lower() in {"cancel", "cancelar", "off"}:
+            ytcookies_wait_until = 0.0
+            await safe_reply_text(message, "❎ Espera de archivo `/setytcookies` cancelada.")
+            return
+        if getattr(message, "document", None) is not None:
+            ytcookies_wait_until = 0.0
+            await _process_ytcookies_document(message, message)
+            return
+        rep = getattr(message, "reply_to_message", None)
+        if rep is not None and getattr(rep, "document", None) is not None:
+            ytcookies_wait_until = 0.0
+            await _process_ytcookies_document(rep, message)
+            return
+        ytcookies_wait_until = time.monotonic() + 120.0
+        await safe_reply_text(
+            message,
+            "🍪 **Configurar Cookies de YouTube (Chat Privado)**\n"
+            f"`{DIVIDER}`\n"
+            "Envíame ahora el archivo `cookies.txt` en formato **Netscape** *(o responde a ese `.txt` con `/setytcookies`)*.\n"
+            "• Usa **siempre una cuenta secundaria/desechable**, nunca tu cuenta principal de Google.\n"
+            "• Se validan formato y fecha de caducidad antes de reemplazar las cookies actuales.\n"
+            "• El archivo se guarda con permisos privados (`0600`) fuera de `public/`/`assets/` y **borro el mensaje** tras recibirlo.\n"
+            "• Expira en 2 minutos (`/setytcookies cancel` para cancelar).",
+        )
+
+    @app.on_message(filters.command("ytcookies"))
+    async def cmd_ytcookies(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            await safe_reply_text(message, "🔒 Solo el dueño del bot puede usar este comando.")
+            return
+        parts = (message.text or "").split(None, 2)
+        sub = parts[1].strip().lower() if len(parts) >= 2 else "status"
+        target_path = Path(resolve_youtube_cookies_path(config.data_dir))
+        if sub in {"status", "estado", "info"}:
+            report = inspect_youtube_cookies_file(target_path)
+            await safe_reply_text(message, _format_ytcookies_status(report), disable_web_page_preview=True)
+            return
+        if sub in {"clear", "off", "borrar", "del", "delete", "rm"}:
+            ok, note = clear_youtube_cookies_file(target_path)
+            icon = "🧹" if ok else "⚠️"
+            await safe_reply_text(message, f"{icon} {safe_code(note, 200)}")
+            return
+        if sub in {"test", "probar", "check"}:
+            test_url = parts[2].strip() if len(parts) >= 3 else "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+            if not extract_youtube_video_id(test_url):
+                await safe_reply_text(
+                    message,
+                    "⚠️ Envía una URL válida de YouTube, por ejemplo:\n`/ytcookies test https://www.youtube.com/watch?v=jNQXAC9IVRw`",
+                )
+                return
+            report = inspect_youtube_cookies_file(target_path)
+            if not report.get("exists"):
+                await safe_reply_text(
+                    message,
+                    "ℹ️ No hay cookies guardadas. Usa `/setytcookies` en chat privado para subir un `.txt` (cuenta secundaria).",
+                )
+                return
+            if report.get("is_expired"):
+                await safe_reply_text(
+                    message,
+                    "❌ Las cookies guardadas ya están **expiradas**. Renuévalas con `/setytcookies` antes de probar.",
+                )
+                return
+            wait_msg = await safe_reply_text(message, "🧪 Probando acceso a YouTube con las cookies guardadas...")
+            try:
+                ytdlp = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
+                if not ytdlp:
+                    await safe_reply_text(wait_msg or message, "❌ No se encontró `yt-dlp` disponible en el servidor.")
+                    return
+                from core.uploader import _run_ytdlp_json_probe
+
+                rc, data, err_txt = await _run_ytdlp_json_probe(
+                    ytdlp,
+                    test_url,
+                    impersonate=False,
+                    cookies_file=target_path,
+                )
+                if rc == 0 and data is not None:
+                    title = str(data.get("title") or "Video")[:60]
+                    await safe_reply_text(
+                        wait_msg or message,
+                        f"✅ **Prueba de cookies YouTube OK**\n"
+                        f"`{DIVIDER}`\n"
+                        f"• **Video leído:** `{safe_code(title, 60)}`\n"
+                        "• yt-dlp usará estas cookies primero y mantendrá la cadena de respaldo si fallan.",
+                    )
+                    return
+                kind = classify_youtube_error(err_txt)
+                tail = sanitize_url_for_log((err_txt or "").splitlines()[-1] if err_txt else "sin detalle")[:180]
+                hint_map = {
+                    "cookies_expired": "Las cookies ya no son válidas en YouTube; expórtalas de nuevo con `/setytcookies`.",
+                    "ip_blocked": "YouTube sigue limitando esta IP o pidió verificación adicional.",
+                    "po_token_required": "YouTube exigió PO Token para este video.",
+                    "age_or_login": "YouTube sigue pidiendo verificación de cuenta o edad.",
+                    "outdated_ytdlp": "Parece requerir actualización de `yt-dlp`.",
+                }
+                hint = hint_map.get(kind, "Revisa si la cuenta secundaria sigue activa en el navegador.")
+                await safe_reply_text(
+                    wait_msg or message,
+                    f"⚠️ **Prueba de cookies falló** (`{safe_code(kind, 24)}`)\n"
+                    f"`{DIVIDER}`\n"
+                    f"• **Detalle:** `{safe_code(tail, 180)}`\n"
+                    f"• **Acción sugerida:** {hint}",
+                )
+            except Exception as exc:
+                logger.warning("Error probando cookies de YouTube (%s): %s", type(exc).__name__, exc)
+                await safe_reply_text(
+                    wait_msg or message,
+                    f"❌ Error ejecutando prueba de cookies: `{safe_code(type(exc).__name__, 80)}`.",
+                )
+            return
+        await safe_reply_text(
+            message,
+            "Uso: `/ytcookies status` · `/ytcookies test [url]` · `/ytcookies clear`",
+        )
+
     @app.on_message(filters.private & filters.document, group=-1)
     async def handle_restore_document(_client: Client, message: Message) -> None:
-        nonlocal restore_wait_until
+        nonlocal restore_wait_until, ytcookies_wait_until
         if not await _is_owner(message):
             return
-        if time.monotonic() >= restore_wait_until:
+        now_m = time.monotonic()
+        if now_m < ytcookies_wait_until:
+            ytcookies_wait_until = 0.0
+            await _process_ytcookies_document(message, message)
+            message.stop_propagation()
+            return
+        if now_m >= restore_wait_until:
             return
         restore_wait_until = 0.0
         await _process_restore_document(message, message)

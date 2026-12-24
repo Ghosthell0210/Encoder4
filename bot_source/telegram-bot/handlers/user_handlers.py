@@ -4086,7 +4086,7 @@ def register_user_handlers(
                 "ls", "lsmodo", "pack", "zip", "rar", "7z", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
                 "seturl", "setduckdns", "webapptls", "tasas", "eltoque", "settasas",
-                "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
+                "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy", "setytcookies", "ytcookies",
             ]
         )
     )

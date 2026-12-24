@@ -237,6 +237,22 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
         webapp_preflight = inspect_webapp_env_preflight(config)
     except Exception as exc:
         logger.warning("Preflight Mini App no disponible en doctor: %s", exc)
+    yt_cookies_info: dict[str, Any] = {}
+    try:
+        from core.youtube_fallback import inspect_youtube_cookies_file, resolve_youtube_cookies_path
+
+        yt_ck_path = resolve_youtube_cookies_path(config.data_dir)
+        raw_ck = inspect_youtube_cookies_file(yt_ck_path)
+        yt_cookies_info = {
+            "exists": bool(raw_ck.get("exists")),
+            "valid": bool(raw_ck.get("valid")),
+            "is_expired": bool(raw_ck.get("is_expired")),
+            "expiring_soon": bool(raw_ck.get("expiring_soon")),
+            "earliest_expiry_ts": int(raw_ck.get("earliest_expiry_ts") or 0),
+            "path_safe": bool(raw_ck.get("path_safe", True)),
+        }
+    except Exception as exc:
+        logger.warning("Estado de cookies YouTube no disponible en doctor: %s", exc)
     return {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "tmpdir": str(tmpdir),
@@ -254,6 +270,7 @@ def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
         "pw_outside_tmp": pw_outside_tmp,
         "missing_so": missing_so,
         "webapp_preflight": webapp_preflight,
+        "yt_cookies": yt_cookies_info,
     }
 
 
@@ -293,6 +310,25 @@ def format_doctor_report(doc: dict[str, Any]) -> str:
         issues = wp.get("issues") or []
         issue_txt = f" | Avisos: {'; '.join(issues[:2])}" if issues else " | OK"
         lines.append(f"  Mini App / TLS       : modo={mode} · puerto={port_lbl} · dist={dist_lbl}{issue_txt}")
+    ytc = doc.get("yt_cookies") or {}
+    if ytc:
+        if not ytc.get("path_safe", True):
+            yt_lbl = "BLOQUEADA (ruta pública)"
+        elif not ytc.get("exists"):
+            yt_lbl = "no configuradas (usa /setytcookies si YT pide sesión)"
+        elif ytc.get("is_expired"):
+            yt_lbl = "EXPIRADAS (renovar con /setytcookies)"
+        elif not ytc.get("valid"):
+            yt_lbl = "INVÁLIDAS (revisar con /ytcookies status)"
+        else:
+            exp_ts = int(ytc.get("earliest_expiry_ts") or 0)
+            if exp_ts > 0:
+                days_left = max(0, int((exp_ts - time.time()) // 86400))
+                tag = "expiran pronto" if ytc.get("expiring_soon") else "activas"
+                yt_lbl = f"{tag} (expira ~{days_left}d)"
+            else:
+                yt_lbl = "activas"
+        lines.append(f"  YouTube Cookies      : {yt_lbl}")
     return "\n".join(lines)
 
 

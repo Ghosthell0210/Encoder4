@@ -2581,13 +2581,26 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                 if yt_probe_mode and not last_yt_probe_err:
                     last_yt_probe_err = err_imp
 
-        # Si YouTube sigue bloqueado: auto-actualizar yt-dlp (cooldown 24 h) y luego probar Invidious
+        # Si YouTube sigue bloqueado: si las cookies expiraron probar una vez sin cookies; luego auto-actualizar yt-dlp e Invidious
         if yt_probe_mode and _is_youtube_bot_check_error(last_yt_probe_err):
+            probe_cookies_dead = "cookies are no longer valid" in (last_yt_probe_err or "").lower()
+            if yt_probe_ck is not None and probe_cookies_dead:
+                logger.warning("Cookies de YouTube expiradas en sondeo; reintentando una vez sin cookies.")
+                rc_nc, data_nc, err_nc = await _run_ytdlp_json_probe(
+                    ytdlp,
+                    url,
+                    impersonate=False,
+                    youtube_player_client="android_vr",
+                )
+                if rc_nc == 0 and data_nc is not None:
+                    return _probe_from_ytdlp_json(url, data_nc)
+                if err_nc and not _is_login_redirect_error(err_nc):
+                    last_yt_probe_err = err_nc
             upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)
             if upd_ok:
                 logger.info("yt-dlp auto-actualizado (%s); reintentando sondeo YouTube...", upd_detail)
                 retry_kw: dict[str, Any] = {"impersonate": False, "youtube_player_client": "android_vr"}
-                if yt_probe_ck is not None:
+                if yt_probe_ck is not None and not probe_cookies_dead:
                     retry_kw["cookies_file"] = yt_probe_ck
                 rc_up, data_up, err_up = await _run_ytdlp_json_probe(ytdlp, url, **retry_kw)
                 if rc_up == 0 and data_up is not None:
@@ -5729,6 +5742,29 @@ async def download_from_url(
                     yt_real_err = err_imp
 
         if yt_mode and _is_youtube_bot_check_error(yt_real_err or last_err):
+            # Si las cookies guardadas expiraron, intentar una pasada limpia sin cookies antes de los respaldos externos
+            cookies_dead = "cookies are no longer valid" in (yt_real_err or last_err or "").lower()
+            if cookies_file is not None and cookies_dead and not cancel_event.is_set():
+                logger.warning("Cookies de YouTube expiradas en descarga; reintentando una vez sin cookies.")
+                rc_nc, file_nc, err_nc = await _run_ytdlp_download(
+                    ytdlp,
+                    url,
+                    dest_dir,
+                    cancel_event,
+                    max_height,
+                    extra_headers,
+                    cookies_file=None,
+                    impersonate=False,
+                    on_progress=on_progress,
+                    audio_lang=audio_lang,
+                    audio_only=audio_only,
+                    youtube_player_client="android_vr",
+                )
+                if rc_nc == 0 and file_nc is not None:
+                    return file_nc
+                if err_nc and not _is_login_redirect_error(err_nc):
+                    yt_real_err = err_nc
+
             # Capa 2: auto-actualizar yt-dlp (cooldown 24 h) y reintentar una vez antes de respaldos externos
             upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)
             if upd_ok and not cancel_event.is_set():
@@ -5740,7 +5776,7 @@ async def download_from_url(
                     cancel_event,
                     max_height,
                     extra_headers,
-                    cookies_file=cookies_file,
+                    cookies_file=None if cookies_dead else cookies_file,
                     impersonate=False,
                     on_progress=on_progress,
                     audio_lang=audio_lang,

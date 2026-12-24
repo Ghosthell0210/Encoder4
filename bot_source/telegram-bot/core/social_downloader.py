@@ -32,7 +32,7 @@ MAX_GALLERY_ITEMS = 10
 MAX_ASSET_BYTES = 1900 * 1024 * 1024
 DEFAULT_SOCIAL_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 PLATFORM_LABELS: dict[str, str] = {

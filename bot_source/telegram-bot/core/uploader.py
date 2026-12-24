@@ -4555,7 +4555,12 @@ async def download_from_url(
                             broken_urls.add(g_u.strip())
                         msg_h = f"{_src_label(host_u)}: archivo eliminado o no encontrado (404)"
                     else:
-                        msg_h = f"{_src_label(host_u)}: {str(exc)[:100]}"
+                        h_lbl = _src_label(host_u)
+                        exc_msg = str(exc)[:100]
+                        if exc_msg.lower().startswith((f"{h_lbl.lower()}:", f"{h_lbl.lower()} ")):
+                            msg_h = exc_msg
+                        else:
+                            msg_h = f"{h_lbl}: {exc_msg}"
                     ccv_errs.append(msg_h)
                     host_embed_errs.append(msg_h)
                     return None
@@ -4922,7 +4927,11 @@ async def download_from_url(
                     except Exception as exc:
                         if classify_download_error(exc)[0] == "not_found":
                             broken_afv_urls.add(embed_u.strip())
-                        afv_errs.append(f"Mega: {str(exc)[:100]}")
+                        exc_msg = str(exc)[:100]
+                        if exc_msg.lower().startswith(("mega:", "mega ")):
+                            afv_errs.append(exc_msg)
+                        else:
+                            afv_errs.append(f"Mega: {exc_msg}")
                         return None
                 emb_hdrs = {**extra_headers, "Referer": afv_post.url}
                 if is_direct_animeflv_player_url(embed_u, afv_post):

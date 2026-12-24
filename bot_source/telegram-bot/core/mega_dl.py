@@ -463,7 +463,10 @@ class MegaClient:
             if code in _RETRYABLE_API_CODES and attempt < _MAX_API_TRIES - 1:
                 await asyncio.sleep(min(30.0, (3.0 if code == -4 else 1.0) * 2**attempt))
                 continue
-            raise MegaError(f"Mega: {_api_error_text(code)} ({code}).")
+            api_err_msg = _api_error_text(code)
+            if "mega" in api_err_msg.lower():
+                raise MegaError(f"{api_err_msg} ({code}).")
+            raise MegaError(f"Mega: {api_err_msg} ({code}).")
         raise MegaError(f"Mega no respondió correctamente ({last_text or 'reintentos agotados'}).")
 
     # ---- resolución de enlaces -------------------------------------------------

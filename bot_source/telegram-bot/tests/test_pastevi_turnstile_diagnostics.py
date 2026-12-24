@@ -69,6 +69,13 @@ class _FakePage:
         self._token_len = token_len
         self.clicks = 0
         self.revealed = False
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def close(self) -> None:
+        self.closed = True
 
     def set_default_timeout(self, _ms: int) -> None:
         return None
@@ -121,10 +128,16 @@ class _FakeBrowserEnv:
         env = self
 
         class _FakeContext:
-            def on(self, _ev: str, _fn) -> None:
-                return None
+            def __init__(self) -> None:
+                self._page_listeners: list = []
+
+            def on(self, ev: str, fn) -> None:
+                if ev == "page":
+                    self._page_listeners.append(fn)
 
             async def new_page(self):
+                for listener in list(self._page_listeners):
+                    listener(env.page)
                 return env.page
 
         class _FakeBrowser:
@@ -234,6 +247,7 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
             )
             self.assertNotIn("user_agent", browser_env.context_kwargs)
             self.assertEqual(page.clicks, 2)
+            self.assertFalse(page.closed)
             self.assertTrue(browser_env.closed)
             self.assertTrue(xvfb_proc.terminated)
             self.assertTrue(xvfb_proc.waited)
@@ -288,6 +302,63 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
             self.assertIn("iframes=1", joined)
             self.assertIn("clicks=1", joined)
             self.assertIn("token_len=0", joined)
+
+        asyncio.run(_run())
+
+    def test_blizzpaste_does_not_close_main_page_and_uses_xvfb_native_ua(self) -> None:
+        from core import blizzboygames
+
+        blizzboygames._BLIZZPASTE_CACHE.clear()
+
+        async def _run() -> None:
+            page = _FakePage(popup_gate=False, reveal_after_submit=True, token_len=120)
+            browser_env = _FakeBrowserEnv(page)
+            xvfb_proc = _FakeXvfbProc()
+            fake_sub = types.ModuleType("core.submanhwa")
+
+            async def _ready(_b):
+                return True, Path("/usr/bin/chromium")
+
+            fake_sub._ensure_patchright_ready_once = _ready  # type: ignore[attr-defined]
+            fake_sub._select_browser_engine = lambda _b, _e, prefer_patchright=True: (  # type: ignore[attr-defined]
+                "patchright",
+                Path("/usr/bin/chromium"),
+                True,
+            )
+            fake_sub._start_ephemeral_xvfb = lambda _e: (xvfb_proc, ":98")  # type: ignore[attr-defined]
+
+            async def _no_click(_p):
+                return False
+
+            fake_sub._try_click_cf_turnstile = _no_click  # type: ignore[attr-defined]
+            fake_pr_pkg = types.ModuleType("patchright")
+            fake_pr_api = browser_env.build_playwright_module()
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "core.submanhwa": fake_sub,
+                    "patchright": fake_pr_pkg,
+                    "patchright.async_api": fake_pr_api,
+                },
+            ):
+                with mock.patch.object(blizzboygames, "_is_safe_public_http_url", return_value=True):
+                    links, err = await blizzboygames.resolve_blizzpaste_links(
+                        "https://blizzpaste.com/test",
+                        timeout_sec=10.0,
+                    )
+            self.assertEqual(err, "")
+            self.assertEqual(links, ["https://www.mediafire.com/file/abc123/game.rar/file"])
+            self.assertFalse(page.closed)
+            self.assertFalse(browser_env.launch_kwargs.get("headless"))
+            self.assertEqual(browser_env.launch_kwargs.get("env", {}).get("DISPLAY"), ":98")
+            self.assertNotIn("user_agent", browser_env.context_kwargs)
+            self.assertNotIn(
+                "--disable-blink-features=AutomationControlled",
+                browser_env.launch_kwargs.get("args", []),
+            )
+            self.assertTrue(xvfb_proc.terminated)
+            self.assertTrue(xvfb_proc.waited)
 
         asyncio.run(_run())
 

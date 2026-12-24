@@ -43,7 +43,7 @@ _MAX_PASTEBIN_BYTES = 512 * 1024
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 _ANCHOR_RE = re.compile(r'<a[^>]+href=["\'](https?://[^"\'<>\s]+)["\'][^>]*>(.*?)</a>', re.I | re.S)
@@ -657,18 +657,19 @@ async def resolve_blizzpaste_links(
         from core.submanhwa import (
             _ensure_patchright_ready_once,
             _select_browser_engine,
+            _start_ephemeral_xvfb,
             _try_click_cf_turnstile,
         )
     except Exception as exc:
         logger.warning("No se pudo importar runtime Patchright para blizzpaste: %s", exc)
-        return [], "El navegador automatizado (Patchright) no está disponible en el servidor."
+        return [], "El navegador automático (Patchright) no está disponible en el servidor."
 
     base = Path(bin_dir or ".")
     safe_env = build_disk_safe_env(base)
     await _ensure_patchright_ready_once(base)
     engine, exe_path, is_full_chrome = _select_browser_engine(base, safe_env, prefer_patchright=True)
     if not engine:
-        return [], "Patchright/Chromium no está instalado para resolver la verificación anti-bot de blizzpaste."
+        return [], "El navegador automático (Patchright/Chromium) no está instalado en el servidor."
 
     try:
         if engine == "patchright":
@@ -677,7 +678,22 @@ async def resolve_blizzpaste_links(
             from playwright.async_api import async_playwright  # type: ignore
     except ImportError as exc:
         logger.warning("Motor %s no importable al resolver blizzpaste: %s", engine, exc)
-        return [], "No se pudo iniciar Patchright/Playwright para resolver blizzpaste."
+        return [], "No se pudo iniciar Patchright/Playwright en el servidor."
+
+    xvfb_proc = None
+    launch_env = dict(safe_env)
+    use_headless = True
+    display_mode = "headless"
+    if is_full_chrome:
+        try:
+            xvfb_proc, active_disp = _start_ephemeral_xvfb(launch_env)
+        except Exception as xvfb_exc:
+            logger.warning("No se pudo iniciar Xvfb para blizzpaste; usando headless: %s", xvfb_exc)
+            xvfb_proc, active_disp = None, ""
+        if active_disp:
+            launch_env["DISPLAY"] = active_disp
+            use_headless = False
+            display_mode = "xvfb" if xvfb_proc is not None else "display"
 
     launch_args = [
         "--no-sandbox",
@@ -686,28 +702,35 @@ async def resolve_blizzpaste_links(
         "--disable-software-rasterizer",
         "--disable-crash-reporter",
         "--disable-breakpad",
-        "--disable-blink-features=AutomationControlled",
+        "--window-size=1280,720",
+        "--no-first-run",
+        "--no-default-browser-check",
     ]
-    if is_full_chrome:
+    if use_headless and is_full_chrome:
         launch_args.insert(0, "--headless=new")
+    if engine != "patchright":
+        launch_args.append("--disable-blink-features=AutomationControlled")
 
     masked = _mask_url_for_log(clean_u)
+    popup_tasks: list[asyncio.Task[None]] = []
+    turnstile_clicks = 0
+    ad_clicked = False
+    submitted = False
+    has_turnstile = False
+    btn_state: dict[str, Any] = {"hasBtn": False, "disabled": True, "btnType": "", "btnText": "", "hasToken": False}
     try:
         async with async_playwright() as p:
             launch_kwargs: dict[str, Any] = {
-                "headless": True,
+                "headless": use_headless,
                 "args": launch_args,
-                "env": safe_env,
+                "env": launch_env,
             }
             if exe_path is not None:
                 launch_kwargs["executable_path"] = str(exe_path)
             browser = await p.chromium.launch(**launch_kwargs)
             try:
-                context = await browser.new_context(
-                    user_agent=_USER_AGENT,
-                    locale="es-ES",
-                )
-                popup_tasks: list[asyncio.Task[None]] = []
+                # Sin user_agent fijo para evitar desajustes con la versión real de Chromium instalada
+                context = await browser.new_context(locale="es-ES")
 
                 async def _close_popup(pop_page: Any) -> None:
                     try:
@@ -717,18 +740,18 @@ async def resolve_blizzpaste_links(
                     except Exception as pop_exc:
                         logger.debug("Cierre de popup publicitario blizzpaste falló: %s", pop_exc)
 
+                page = await context.new_page()
+
                 def _on_new_page(new_pg: Any) -> None:
+                    if new_pg is page:
+                        return
                     popup_tasks.append(asyncio.create_task(_close_popup(new_pg)))
 
                 context.on("page", _on_new_page)
-                page = await context.new_page()
                 page.set_default_timeout(int(timeout_sec * 1000))
                 await page.goto(clean_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
 
                 deadline = time.monotonic() + timeout_sec
-                turnstile_clicks = 0
-                ad_clicked = False
-                submitted = False
 
                 while time.monotonic() < deadline:
                     html_now = await page.content()
@@ -766,7 +789,7 @@ async def resolve_blizzpaste_links(
 
                     # Paso 1: una vez habilitado 'Ver enlace', pulsar y simular retorno del popup publicitario
                     if btn_state.get("hasBtn") and not btn_state.get("disabled") and not ad_clicked:
-                        if btn_state.get("btnType") == "button" and "ver enlace" in btn_state.get("btnText", ""):
+                        if btn_state.get("btnType") == "button" and "ver enlace" in str(btn_state.get("btnText") or "").lower():
                             try:
                                 await page.locator("#popupCaptchaButton").first.click(timeout=5000)
                                 ad_clicked = True
@@ -784,7 +807,7 @@ async def resolve_blizzpaste_links(
 
                     # Paso 2: enviar formulario 'Continuar' cuando ya está en modo submit con token
                     if btn_state.get("hasBtn") and not btn_state.get("disabled") and not submitted:
-                        is_submit_ready = btn_state.get("btnType") == "submit" or "continuar" in btn_state.get("btnText", "")
+                        is_submit_ready = btn_state.get("btnType") == "submit" or "continuar" in str(btn_state.get("btnText") or "").lower()
                         if is_submit_ready and (btn_state.get("hasToken") or not has_turnstile):
                             try:
                                 await page.locator("#popupCaptchaButton, button[type='submit']").first.click(timeout=5000)
@@ -801,16 +824,45 @@ async def resolve_blizzpaste_links(
                 if resolved:
                     _BLIZZPASTE_CACHE[clean_u] = (time.time(), resolved)
                     return resolved, ""
-                logger.warning("blizzpaste Turnstile no se resolvió a tiempo (%s)", masked)
-                return [], "Cloudflare Turnstile bloqueó la resolución automática de blizzpaste."
+                logger.warning(
+                    "blizzpaste Turnstile no se resolvió a tiempo (%s) | engine=%s mode=%s turnstile=%s clicks=%d has_token=%s ad_clicked=%s submitted=%s btn_disabled=%s btn_text=%r",
+                    masked,
+                    engine,
+                    display_mode,
+                    has_turnstile,
+                    turnstile_clicks,
+                    btn_state.get("hasToken"),
+                    ad_clicked,
+                    submitted,
+                    btn_state.get("disabled"),
+                    btn_state.get("btnText"),
+                )
+                if has_turnstile and not btn_state.get("hasToken"):
+                    return [], f"Cloudflare Turnstile no completó la verificación a tiempo ({int(timeout_sec)} s, {turnstile_clicks} intento(s))."
+                if submitted:
+                    return [], "Se envió el formulario de blizzpaste pero no aparecieron enlaces compatibles."
+                return [], "No se pudo completar el paso automático de blizzpaste a tiempo."
             finally:
                 for t in popup_tasks:
                     if not t.done():
                         t.cancel()
                 await browser.close()
     except Exception as exc:
-        logger.warning("Error resolviendo blizzpaste (%s): %s", masked, exc)
-        return [], f"No se pudo resolver blizzpaste automáticamente ({type(exc).__name__})."
+        logger.warning(
+            "Error resolviendo blizzpaste (%s) | engine=%s mode=%s: %s",
+            masked,
+            engine,
+            display_mode,
+            exc,
+        )
+        return [], f"Error del navegador al abrir blizzpaste ({type(exc).__name__})."
+    finally:
+        if xvfb_proc is not None and xvfb_proc.poll() is None:
+            try:
+                xvfb_proc.terminate()
+                xvfb_proc.wait(timeout=3)
+            except Exception as x_exc:
+                logger.warning("Error cerrando Xvfb en blizzpaste: %s", x_exc)
 
 
 def build_blizzboygames_filename(title: str, *, release_tag: str = "", ext: str = ".rar") -> str:

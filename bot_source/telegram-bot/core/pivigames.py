@@ -42,7 +42,7 @@ _MAX_CACHE_ENTRIES = 64
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 _PASSWORD_STOPWORDS = {
@@ -741,11 +741,14 @@ async def resolve_pastevi_links(
                     except Exception as pop_exc:
                         logger.debug("Cierre de popup publicitario pastevi falló: %s", pop_exc)
 
+                page = await context.new_page()
+
                 def _on_new_page(new_pg: Any) -> None:
+                    if new_pg is page:
+                        return
                     popup_tasks.append(asyncio.create_task(_close_popup(new_pg)))
 
                 context.on("page", _on_new_page)
-                page = await context.new_page()
                 page.set_default_timeout(int(timeout_sec * 1000))
                 await page.goto(clean_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
 

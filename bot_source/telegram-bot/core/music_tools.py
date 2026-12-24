@@ -32,7 +32,7 @@ LRCLIB_API_BASE = "https://lrclib.net/api"
 LRCLIB_USER_AGENT = "HydroCompress/4.0 (TelegramBot; +https://lrclib.net)"
 DEFAULT_HTTP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 SUPPORTED_AUDIO_FORMATS: tuple[str, ...] = ("mp3", "m4a", "opus", "flac")

@@ -424,16 +424,16 @@ class TestErrorClassifyAndQueueReason(unittest.TestCase):
                 dl_mock = mock.AsyncMock(side_effect=RuntimeError("HTTP Error 404: Not Found"))
                 with (
                     mock.patch.object(queue_manager, "download_from_url", dl_mock),
-                    self.assertLogs("hydrocompress.queue", level="ERROR") as log_cm,
+                    self.assertLogs("hydrocompress.queue", level="INFO") as log_cm,
                 ):
                     await mgr._execute_job(job)
 
                 self.assertEqual(dl_mock.await_count, 1)
-                self.assertTrue(any("[not_found" in line for line in log_cm.output))
+                self.assertTrue(any("detenido por archivo/enlace eliminado o expirado" in line for line in log_cm.output))
+                self.assertFalse(any("ERROR:" in line for line in log_cm.output))
                 self.assertTrue(st_msg.edits)
                 last_msg = st_msg.edits[-1]
-                self.assertIn("Motivo:", last_msg)
-                self.assertIn("not_found", last_msg)
+                self.assertIn("eliminado", last_msg.lower())
 
         asyncio.run(_run())
 

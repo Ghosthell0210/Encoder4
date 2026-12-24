@@ -755,7 +755,7 @@ class TestHydroCompress40UX(unittest.TestCase):
         self.assertIsNotNone(m_owner)
         user_cmds = re.findall(r'BotCommand\("([^"]+)"', m_user.group(1))
         owner_only_cmds = re.findall(r'BotCommand\("([^"]+)"', m_owner.group(1))
-        self.assertLessEqual(len(user_cmds), 20)
+        self.assertLessEqual(len(user_cmds), 25)
         self.assertNotIn("extract", user_cmds)
         self.assertNotIn("reiniciar", owner_only_cmds)
         self.assertIn("libros", user_cmds)

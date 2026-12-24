@@ -543,8 +543,9 @@ def register_pcgames_handlers(
                 ("AnkerGames", anker_raw, anker_items),
             ):
                 if isinstance(raw, BaseException):
-                    logger.warning("Búsqueda %s falló (%s): %s", lbl, clean_q[:40], raw)
-                    errs.append(f"{lbl}: {str(raw)[:80]}")
+                    err_detail = f"{type(raw).__name__}: {raw}" if str(raw).strip() else type(raw).__name__
+                    logger.warning("Búsqueda %s falló (%s): %s", lbl, clean_q[:40], err_detail)
+                    errs.append(f"{lbl}: {err_detail[:80]}")
                 else:
                     target.extend(list(raw or []))
 
@@ -912,10 +913,10 @@ def register_pcgames_handlers(
                         resolved_urls, resolve_err = await resolver_fn(raw_target, bin_dir=bin_d)
                         if not resolved_urls:
                             clean_err = (resolve_err or "").strip()
-                            if clean_err and not paste_is_blizz:
+                            if clean_err:
                                 friendly = clean_err
                             else:
-                                friendly = describe_user_error_sentence(clean_err or "cloudflare turnstile")
+                                friendly = describe_user_error_sentence("cloudflare turnstile")
                             safe_paste = html.escape(raw_target, quote=True)
                             pw_hint = f"\n🔑 Contraseña RAR: {pw_lbl}" if pw_lbl else ""
                             manual_tip = (

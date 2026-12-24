@@ -63,10 +63,30 @@ class _FakeLocator:
 
 
 class _FakePage:
-    def __init__(self, *, popup_gate: bool, reveal_after_submit: bool, token_len: int) -> None:
+    def __init__(
+        self,
+        *,
+        popup_gate: bool,
+        reveal_after_submit: bool,
+        token_len: int,
+        url: str = "https://pastevi.com/?v=kce",
+        http_status: int = 200,
+        title: str = "Pastevi",
+        body_snippet: str = "Contenido de prueba",
+        raw_html: str | None = None,
+        has_btn: bool = True,
+        eval_error: Exception | None = None,
+    ) -> None:
         self._popup_gate = popup_gate
         self._reveal_after_submit = reveal_after_submit
         self._token_len = token_len
+        self.url = url
+        self._http_status = http_status
+        self._title = title
+        self._body_snippet = body_snippet
+        self._raw_html = raw_html
+        self._has_btn = has_btn
+        self._eval_error = eval_error
         self.clicks = 0
         self.revealed = False
         self.closed = False
@@ -80,10 +100,13 @@ class _FakePage:
     def set_default_timeout(self, _ms: int) -> None:
         return None
 
-    async def goto(self, _url: str, **_kwargs) -> None:
-        return None
+    async def goto(self, url: str, **_kwargs):
+        self.url = url
+        return types.SimpleNamespace(status=self._http_status)
 
     async def content(self) -> str:
+        if self._raw_html is not None:
+            return self._raw_html
         if self.revealed:
             return '<a href="https://www.mediafire.com/file/abc123/game.rar/file">MediaFire</a>'
         popup_attr = "https://ads.example/go" if self._popup_gate else ""
@@ -96,14 +119,18 @@ class _FakePage:
     async def evaluate(self, script: str):
         if "dispatchEvent" in script:
             return None
+        if self._eval_error is not None:
+            raise self._eval_error
         return {
+            "title": self._title,
+            "bodySnippet": self._body_snippet,
             "hasPopupGate": self._popup_gate,
-            "hasBtn": True,
-            "disabled": False,
-            "btnText": "Continuar",
+            "hasBtn": self._has_btn,
+            "disabled": not self._has_btn,
+            "btnText": "Continuar" if self._has_btn else "",
             "hasToken": self._token_len > 5,
             "tokenLen": self._token_len,
-            "iframeCount": 1,
+            "iframeCount": 1 if self._raw_html is None else 0,
         }
 
     def locator(self, _sel: str):
@@ -297,6 +324,12 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
             joined = "\n".join(cm.output)
             self.assertIn("[REDACTED]", joined)
             self.assertNotIn("v=kce", joined)
+            self.assertIn("status=200", joined)
+            self.assertIn("final=https://pastevi.com/?[REDACTED]", joined)
+            self.assertIn("title='Pastevi'", joined)
+            self.assertIn("html_len=", joined)
+            self.assertIn("eval_err=''", joined)
+            self.assertIn("body='Contenido de prueba'", joined)
             self.assertIn("engine=patchright", joined)
             self.assertIn("mode=headless", joined)
             self.assertIn("iframes=1", joined)
@@ -304,6 +337,179 @@ class TestPasteviTurnstileDiagnostics(unittest.TestCase):
             self.assertIn("token_len=0", joined)
 
         asyncio.run(_run())
+
+    def test_http_403_without_form_exits_early_and_logs_masked_diagnostics(self) -> None:
+        import time as _time
+
+        async def _run() -> None:
+            page = _FakePage(
+                popup_gate=False,
+                reveal_after_submit=False,
+                token_len=0,
+                url="https://pastevi.com/?v=kce&token=secret",
+                http_status=403,
+                title="Blocked https://pastevi.com/?v=kce",
+                body_snippet="Access denied ref https://pastevi.com/?token=secret",
+                raw_html="<html><body>Access denied</body></html>",
+                has_btn=False,
+            )
+            browser_env = _FakeBrowserEnv(page)
+            fake_sub = types.ModuleType("core.submanhwa")
+
+            async def _ready(_b):
+                return True, Path("/usr/bin/chromium")
+
+            fake_sub._ensure_patchright_ready_once = _ready  # type: ignore[attr-defined]
+            fake_sub._select_browser_engine = lambda _b, _e, prefer_patchright=True: (  # type: ignore[attr-defined]
+                "patchright",
+                Path("/usr/bin/chromium"),
+                True,
+            )
+            fake_sub._start_ephemeral_xvfb = lambda _e: (None, "")  # type: ignore[attr-defined]
+
+            async def _no_click(_p):
+                return False
+
+            fake_sub._try_click_cf_turnstile = _no_click  # type: ignore[attr-defined]
+            fake_pr_pkg = types.ModuleType("patchright")
+            fake_pr_api = browser_env.build_playwright_module()
+
+            t0 = _time.monotonic()
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "core.submanhwa": fake_sub,
+                    "patchright": fake_pr_pkg,
+                    "patchright.async_api": fake_pr_api,
+                },
+            ):
+                with mock.patch.object(pivigames, "_is_safe_public_http_url", return_value=True):
+                    with self.assertLogs(pivigames.logger, level="WARNING") as cm:
+                        links, err = await pivigames.resolve_pastevi_links(
+                            "https://pastevi.com/?v=kce&token=secret",
+                            timeout_sec=12.0,
+                        )
+            elapsed = _time.monotonic() - t0
+            self.assertEqual(links, [])
+            self.assertEqual(err, "pastevi rechazó el acceso al navegador automático (HTTP 403).")
+            self.assertLess(elapsed, 8.0)
+            launch_args = browser_env.launch_kwargs.get("args", [])
+            self.assertIn("--disable-gpu", launch_args)
+            self.assertIn("--dns-result-order=ipv4first", launch_args)
+            joined = "\n".join(cm.output)
+            self.assertIn("status=403", joined)
+            self.assertIn("final=https://pastevi.com/?[REDACTED]", joined)
+            self.assertIn("title=", joined)
+            self.assertIn("html_len=39", joined)
+            self.assertIn("body=", joined)
+            self.assertNotIn("v=kce", joined)
+            self.assertNotIn("token=secret", joined)
+
+        asyncio.run(_run())
+
+    def test_http_404_and_eval_error_diagnostics_are_masked(self) -> None:
+        async def _run_404() -> None:
+            page = _FakePage(
+                popup_gate=False,
+                reveal_after_submit=False,
+                token_len=0,
+                http_status=404,
+                title="Not Found",
+                body_snippet="Missing page",
+                raw_html="<html><body>Not found</body></html>",
+                has_btn=False,
+            )
+            browser_env = _FakeBrowserEnv(page)
+            fake_sub = types.ModuleType("core.submanhwa")
+
+            async def _ready(_b):
+                return True, Path("/usr/bin/chromium")
+
+            fake_sub._ensure_patchright_ready_once = _ready  # type: ignore[attr-defined]
+            fake_sub._select_browser_engine = lambda _b, _e, prefer_patchright=True: (  # type: ignore[attr-defined]
+                "patchright",
+                Path("/usr/bin/chromium"),
+                True,
+            )
+            fake_sub._start_ephemeral_xvfb = lambda _e: (None, "")  # type: ignore[attr-defined]
+
+            async def _no_click(_p):
+                return False
+
+            fake_sub._try_click_cf_turnstile = _no_click  # type: ignore[attr-defined]
+            fake_pr_pkg = types.ModuleType("patchright")
+            fake_pr_api = browser_env.build_playwright_module()
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "core.submanhwa": fake_sub,
+                    "patchright": fake_pr_pkg,
+                    "patchright.async_api": fake_pr_api,
+                },
+            ):
+                with mock.patch.object(pivigames, "_is_safe_public_http_url", return_value=True):
+                    with self.assertLogs(pivigames.logger, level="WARNING") as cm:
+                        links, err = await pivigames.resolve_pastevi_links(
+                            "https://pastevi.com/?v=missing",
+                            timeout_sec=12.0,
+                        )
+            self.assertEqual(links, [])
+            self.assertEqual(err, "Este enlace de pastevi no existe o fue eliminado (HTTP 404).")
+            self.assertIn("status=404", "\n".join(cm.output))
+            self.assertNotIn("v=missing", "\n".join(cm.output))
+
+        async def _run_eval_err() -> None:
+            page = _FakePage(
+                popup_gate=False,
+                reveal_after_submit=False,
+                token_len=0,
+                raw_html="<html><body>empty</body></html>",
+                eval_error=RuntimeError("boom at https://pastevi.com/?token=leak"),
+            )
+            browser_env = _FakeBrowserEnv(page)
+            fake_sub = types.ModuleType("core.submanhwa")
+
+            async def _ready(_b):
+                return True, Path("/usr/bin/chromium")
+
+            fake_sub._ensure_patchright_ready_once = _ready  # type: ignore[attr-defined]
+            fake_sub._select_browser_engine = lambda _b, _e, prefer_patchright=True: (  # type: ignore[attr-defined]
+                "patchright",
+                Path("/usr/bin/chromium"),
+                True,
+            )
+            fake_sub._start_ephemeral_xvfb = lambda _e: (None, "")  # type: ignore[attr-defined]
+
+            async def _no_click(_p):
+                return False
+
+            fake_sub._try_click_cf_turnstile = _no_click  # type: ignore[attr-defined]
+            fake_pr_pkg = types.ModuleType("patchright")
+            fake_pr_api = browser_env.build_playwright_module()
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "core.submanhwa": fake_sub,
+                    "patchright": fake_pr_pkg,
+                    "patchright.async_api": fake_pr_api,
+                },
+            ):
+                with mock.patch.object(pivigames, "_is_safe_public_http_url", return_value=True):
+                    with self.assertLogs(pivigames.logger, level="WARNING") as cm:
+                        links, _err = await pivigames.resolve_pastevi_links(
+                            "https://pastevi.com/?v=evalerr",
+                            timeout_sec=1.5,
+                        )
+            self.assertEqual(links, [])
+            joined = "\n".join(cm.output)
+            self.assertIn("eval_err='RuntimeError: boom at https://pastevi.com/?[REDACTED]'", joined)
+            self.assertNotIn("token=leak", joined)
+            self.assertNotIn("v=evalerr", joined)
+
+        asyncio.run(_run_404())
+        asyncio.run(_run_eval_err())
 
     def test_blizzpaste_does_not_close_main_page_and_uses_xvfb_native_ua(self) -> None:
         from core import blizzboygames

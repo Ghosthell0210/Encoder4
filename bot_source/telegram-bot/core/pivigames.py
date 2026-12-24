@@ -692,10 +692,12 @@ async def resolve_pastevi_links(
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-gpu",
         "--disable-software-rasterizer",
         "--disable-crash-reporter",
         "--disable-breakpad",
         "--window-size=1280,720",
+        "--dns-result-order=ipv4first",
         "--no-first-run",
         "--no-default-browser-check",
     ]
@@ -706,6 +708,12 @@ async def resolve_pastevi_links(
 
     masked = _mask_url_for_log(clean_u)
     last_state: dict[str, Any] = {
+        "httpStatus": 0,
+        "finalUrl": masked,
+        "title": "",
+        "htmlLen": 0,
+        "bodySnippet": "",
+        "evalErr": "",
         "hasTurnstile": False,
         "iframeCount": 0,
         "hasToken": False,
@@ -750,13 +758,23 @@ async def resolve_pastevi_links(
 
                 context.on("page", _on_new_page)
                 page.set_default_timeout(int(timeout_sec * 1000))
-                await page.goto(clean_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                goto_resp = await page.goto(clean_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                if goto_resp is not None:
+                    last_state["httpStatus"] = int(getattr(goto_resp, "status", 0) or 0)
+                cur_url = str(getattr(page, "url", "") or "")
+                if cur_url:
+                    last_state["finalUrl"] = _mask_url_for_log(cur_url)
 
-                deadline = time.monotonic() + timeout_sec
+                start_ts = time.monotonic()
+                deadline = start_ts + timeout_sec
                 last_click_ts = 0.0
                 await asyncio.sleep(1.0)
                 while time.monotonic() < deadline:
                     html_now = await page.content()
+                    last_state["htmlLen"] = len(html_now or "")
+                    cur_url = str(getattr(page, "url", "") or "")
+                    if cur_url:
+                        last_state["finalUrl"] = _mask_url_for_log(cur_url)
                     direct = extract_download_links_from_rendered_html(html_now)
                     if direct:
                         _PASTEVI_CACHE[clean_u] = (time.time(), direct)
@@ -772,7 +790,10 @@ async def resolve_pastevi_links(
                                 const tok = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
                                 const tokVal = tok && tok.value ? String(tok.value).trim() : '';
                                 const frames = document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]').length;
+                                const rawBody = document.body ? String(document.body.innerText || '') : '';
                                 return {
+                                    title: String(document.title || '').trim().slice(0, 64),
+                                    bodySnippet: rawBody.replace(/\\s+/g, ' ').trim().slice(0, 100),
                                     hasPopupGate: popupUrl.length > 0,
                                     hasBtn: !!btn,
                                     disabled: btn ? !!btn.disabled : true,
@@ -785,9 +806,12 @@ async def resolve_pastevi_links(
                         )
                         if isinstance(dom_state, dict):
                             last_state.update(dom_state)
+                            last_state["evalErr"] = ""
                     except Exception as eval_exc:
+                        last_state["evalErr"] = f"{type(eval_exc).__name__}: {str(eval_exc)[:80]}"
                         logger.debug("Lectura estado DOM en pastevi falló: %s", eval_exc)
 
+                    http_st = int(last_state.get("httpStatus") or 0)
                     has_turnstile = (
                         "cf-turnstile" in low
                         or "challenges.cloudflare.com" in low
@@ -795,6 +819,36 @@ async def resolve_pastevi_links(
                     )
                     last_state["hasTurnstile"] = has_turnstile
                     has_token = bool(last_state.get("hasToken"))
+
+                    # Salida rápida si la página respondió error claro o quedó vacía sin formulario ni Turnstile
+                    if (
+                        http_st in {403, 404, 410, 503}
+                        and not has_turnstile
+                        and not last_state.get("hasBtn")
+                        and (time.monotonic() - start_ts) >= 4.0
+                    ):
+                        safe_title = _URL_IN_TEXT_RE.sub(
+                            lambda m: _mask_url_for_log(m.group(0)),
+                            str(last_state.get("title") or ""),
+                        )
+                        safe_snippet = _URL_IN_TEXT_RE.sub(
+                            lambda m: _mask_url_for_log(m.group(0)),
+                            str(last_state.get("bodySnippet") or ""),
+                        )
+                        logger.warning(
+                            "pastevi devolvió página sin formulario (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s body=%r",
+                            masked,
+                            http_st,
+                            last_state.get("finalUrl"),
+                            safe_title,
+                            int(last_state.get("htmlLen") or 0),
+                            engine,
+                            display_mode,
+                            safe_snippet,
+                        )
+                        if http_st in {404, 410}:
+                            return [], f"Este enlace de pastevi no existe o fue eliminado (HTTP {http_st})."
+                        return [], f"pastevi rechazó el acceso al navegador automático (HTTP {http_st})."
 
                     now_ts = time.monotonic()
                     if has_turnstile and not has_token and turnstile_clicks < 5 and (now_ts - last_click_ts) >= 3.0:
@@ -848,9 +902,25 @@ async def resolve_pastevi_links(
                 if direct:
                     _PASTEVI_CACHE[clean_u] = (time.time(), direct)
                     return direct, ""
+                safe_title = _URL_IN_TEXT_RE.sub(
+                    lambda m: _mask_url_for_log(m.group(0)),
+                    str(last_state.get("title") or ""),
+                )
+                safe_eval_err = _URL_IN_TEXT_RE.sub(
+                    lambda m: _mask_url_for_log(m.group(0)),
+                    str(last_state.get("evalErr") or ""),
+                )
+                safe_snippet = _URL_IN_TEXT_RE.sub(
+                    lambda m: _mask_url_for_log(m.group(0)),
+                    str(last_state.get("bodySnippet") or ""),
+                )
                 logger.warning(
-                    "pastevi Turnstile no se resolvió a tiempo (%s) | engine=%s mode=%s turnstile=%s iframes=%d clicks=%d token_len=%d popup_gate=%s popup_clicked=%s submitted=%s btn_disabled=%s btn_text=%r",
+                    "pastevi Turnstile no se resolvió a tiempo (%s) | status=%d final=%s title=%r html_len=%d engine=%s mode=%s turnstile=%s iframes=%d clicks=%d token_len=%d popup_gate=%s popup_clicked=%s submitted=%s btn_disabled=%s btn_text=%r eval_err=%r body=%r",
                     masked,
+                    int(last_state.get("httpStatus") or 0),
+                    last_state.get("finalUrl"),
+                    safe_title,
+                    int(last_state.get("htmlLen") or 0),
                     engine,
                     display_mode,
                     last_state.get("hasTurnstile"),
@@ -862,6 +932,8 @@ async def resolve_pastevi_links(
                     submitted,
                     last_state.get("disabled"),
                     last_state.get("btnText"),
+                    safe_eval_err,
+                    safe_snippet,
                 )
                 if last_state.get("hasTurnstile") and not last_state.get("hasToken"):
                     return [], f"Cloudflare Turnstile no completó la verificación a tiempo ({int(timeout_sec)} s, {turnstile_clicks} intento(s))."

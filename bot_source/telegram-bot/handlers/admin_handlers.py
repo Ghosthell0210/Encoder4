@@ -41,6 +41,7 @@ from core.health_backup import (
     write_backup_json_temp,
 )
 from core.error_dossier import daily_error_log_path, read_daily_error_summary
+from core.incident_reporter import redact_secrets
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import (
     ModuleAuditor,
@@ -65,6 +66,7 @@ from core.ui_helpers import (
 from core.user_session import UserSessionManager
 from core.web_sniffer import clear_failed_dns_cache
 from core.youtube_fallback import (
+    _redact_url_for_log,
     classify_youtube_error,
     clear_youtube_cookies_file,
     extract_youtube_video_id,
@@ -1917,7 +1919,13 @@ def register_admin_handlers(
                     )
                     return
                 kind = classify_youtube_error(err_txt)
-                tail = sanitize_url_for_log((err_txt or "").splitlines()[-1] if err_txt else "sin detalle")[:180]
+                err_lines = [ln.strip() for ln in (err_txt or "").splitlines() if ln.strip()]
+                picked_err = next(
+                    (ln for ln in err_lines if ln.upper().startswith("ERROR:")),
+                    err_lines[-1] if err_lines else "sin detalle",
+                )
+                tail = _redact_url_for_log(redact_secrets(picked_err))[:180]
+                logger.warning("Prueba /ytcookies test falló (%s): %s", kind, tail)
                 hint_map = {
                     "cookies_expired": "Las cookies ya no son válidas en YouTube; expórtalas de nuevo con `/setytcookies`.",
                     "ip_blocked": "YouTube sigue limitando esta IP o pidió verificación adicional.",

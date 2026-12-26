@@ -17,6 +17,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -261,7 +262,7 @@ def ensure_ytdlp(bin_dir: Path) -> str | None:
     env = build_disk_safe_env(bin_dir)
     base = _disk_base_dir(bin_dir)
     for extra in (["--prefix", str(base / ".local")], ["--user"], []):
-        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, "yt-dlp"]
+        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, "yt-dlp[default]"]
         try:
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             if res.returncode == 0:
@@ -273,13 +274,56 @@ def ensure_ytdlp(bin_dir: Path) -> str | None:
     return _detect_ytdlp(bin_dir)
 
 
+_YTDLP_FLAG_CACHE: dict[tuple[str, float, str], bool] = {}
+
+
 def detect_js_runtime() -> tuple[str, str] | None:
     """Detecta un runtime JavaScript (deno o node) para retos EJS de yt-dlp."""
     for name in ("deno", "node"):
         found = shutil.which(name)
         if found:
             return name, found
+    try:
+        user_deno = Path.home() / ".deno" / "bin" / "deno"
+        if user_deno.is_file() and os.access(user_deno, os.X_OK):
+            return "deno", str(user_deno)
+    except (OSError, RuntimeError) as exc:
+        logger.debug("No se pudo comprobar ~/.deno/bin/deno: %s", exc)
     return None
+
+
+def ytdlp_remote_components_args(ytdlp: str) -> list[str]:
+    """Devuelve ['--remote-components', 'ejs:github'] solo si el binario yt-dlp soporta la bandera."""
+    cmd_str = (ytdlp or "").strip()
+    if not cmd_str:
+        return []
+    parts = shlex.split(cmd_str)
+    if not parts:
+        return []
+    mtime = 0.0
+    exe_path = Path(parts[0])
+    if exe_path.is_file():
+        try:
+            mtime = exe_path.stat().st_mtime
+        except OSError as exc:
+            logger.debug("No se pudo leer mtime de yt-dlp %s: %s", exe_path, exc)
+    cache_key = (cmd_str, mtime, "--remote-components")
+    supported = _YTDLP_FLAG_CACHE.get(cache_key)
+    if supported is None:
+        try:
+            res = subprocess.run(
+                [*parts, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            help_txt = (res.stdout or "") + "\n" + (res.stderr or "")
+            supported = "--remote-components" in help_txt
+        except Exception as exc:
+            logger.warning("No se pudo verificar soporte --remote-components en yt-dlp: %s", exc)
+            supported = False
+        _YTDLP_FLAG_CACHE[cache_key] = supported
+    return ["--remote-components", "ejs:github"] if supported else []
 
 
 def _has_bgutil_pot_plugin() -> bool:
@@ -376,7 +420,7 @@ def maybe_update_ytdlp(
 
         base = _disk_base_dir(bin_dir)
         for extra in (["--prefix", str(base / ".local")], ["--user"], []):
-            cmd = [sys.executable, "-m", "pip", "install", "-U", "--no-cache-dir", "--quiet", *extra, "yt-dlp"]
+            cmd = [sys.executable, "-m", "pip", "install", "-U", "--no-cache-dir", "--quiet", *extra, "yt-dlp[default]"]
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             if res.returncode == 0:
                 _register_local_site_packages(base)

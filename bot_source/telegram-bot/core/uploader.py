@@ -275,6 +275,7 @@ from core.ffmpeg_bootstrap import (
     find_playwright_chromium_executable,
     has_curl_cffi,
     maybe_update_ytdlp,
+    ytdlp_remote_components_args,
 )
 try:
     from core.youtube_fallback import (
@@ -870,6 +871,7 @@ async def _run_ytdlp_json_probe(
         js_rt = detect_js_runtime()
         if js_rt:
             cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+        cmd.extend(await asyncio.to_thread(ytdlp_remote_components_args, ytdlp))
         cmd.extend(detect_bgutil_pot_args())
     if impersonate:
         cmd.extend(["--impersonate", "chrome"])
@@ -2630,7 +2632,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
 
         last_yt_probe_err = err_txt if yt_probe_mode else ""
         if err_txt:
-            logger.warning("yt-dlp probe avisos: %s", err_txt[:220])
+            logger.warning("yt-dlp probe avisos (cookies=%s): %s", bool(yt_probe_ck), err_txt[:220])
 
         # En YouTube, rotar clientes sin cookies también durante el sondeo inicial
         if yt_probe_mode:
@@ -3332,6 +3334,7 @@ async def _run_ytdlp_download(
             js_rt = detect_js_runtime()
             if js_rt:
                 cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+            cmd.extend(ytdlp_remote_components_args(ytdlp))
             cmd.extend(detect_bgutil_pot_args())
         if impersonate:
             cmd.extend(["--impersonate", "chrome"])

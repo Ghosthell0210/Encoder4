@@ -180,73 +180,28 @@ def format_manga_ficha_caption(
     dest_lbl = "💾 Servidor (/ls · 48h)" if save_to_server else "📥 Telegram"
     src_name = "Olympus Scanlation" if getattr(manga, "source_site", "") == "olympus" else "SubManhwa"
     lines = [
-        f"📖 <b>{html.escape(manga.title)}</b>",
+        f"📖 <b>HYDROCOMPRESS · {html.escape(manga.title)}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"🌐 <b>Fuente:</b> {src_name} · 📚 <b>Capítulos:</b> <code>{len(manga.chapters)}</code>",
-        f"📂 <b>Destino:</b> {dest_lbl}",
+        "📚 <b>CATÁLOGO</b>",
+        f"├ Fuente: {src_name}",
+        f"├ Capítulos: <code>{len(manga.chapters)}</code>",
+        f"└ Destino: {dest_lbl}",
     ]
-    if manga.status:
-        lines.append(f"📌 <b>Estado:</b> {html.escape(manga.status)}")
-    if manga.author:
-        lines.append(f"✍️ <b>Autor:</b> {html.escape(manga.author[:60])}")
-    if manga.genres:
-        lines.append(f"🏷️ <b>Géneros:</b> {html.escape(', '.join(manga.genres[:5]))}")
+    if manga.status or manga.author or manga.genres:
+        lines.append("\n🧾 <b>INFORMACIÓN</b>")
+        if manga.status:
+            lines.append(f"├ Estado: {html.escape(manga.status)}")
+        if manga.author:
+            lines.append(f"├ Autor: {html.escape(manga.author[:60])}")
+        if manga.genres:
+            lines.append(f"└ Géneros: {html.escape(', '.join(manga.genres[:5]))}")
     if direct_chapter is not None:
-        lines.append(f"🔖 <b>Capítulo enlazado:</b> <code>{html.escape(direct_chapter.label[:56])}</code>")
+        lines.extend(["", "🔖 <b>CAPÍTULO ENLAZADO</b>", f"<code>{html.escape(direct_chapter.label[:56])}</code>"])
     if manga.overview:
         ov = manga.overview[:340] + ("…" if len(manga.overview) > 340 else "")
-        lines.append(f"\n<i>{html.escape(ov)}</i>")
-    lines.append("\n👇 <b>Elige un capítulo en .CBZ o descarga todos en .ZIP:</b>")
+        lines.extend(["", "📝 <b>SINOPSIS</b>", f"<i>{html.escape(ov)}</i>"])
+    lines.extend(["", "👇 <b>Elige un capítulo en .CBZ o descarga todos en .ZIP.</b>"])
     return "\n".join(lines)[:1020]
-
-
-def build_manga_home_keyboard(
-    details_id: str,
-    manga: SubmanhwaManga,
-    *,
-    save_to_server: bool = False,
-    search_id: str = "",
-    direct_chapter_idx: int | None = None,
-) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
-    if direct_chapter_idx is not None and 0 <= direct_chapter_idx < len(manga.chapters):
-        ch_obj = manga.chapters[direct_chapter_idx]
-        rows.append([
-            InlineKeyboardButton(
-                f"📥 Bajar {_chapter_short_label(ch_obj)} (.cbz)",
-                callback_data=f"manga:ep:{details_id}:{direct_chapter_idx}",
-            )
-        ])
-
-    if manga.chapters:
-        rows.append([
-            InlineKeyboardButton(
-                f"📑 Elegir Capítulo ({len(manga.chapters)})",
-                callback_data=f"manga:ch:{details_id}:0",
-            ),
-            InlineKeyboardButton(
-                "⌨️ Rango por Texto",
-                callback_data=f"manga:txt:{details_id}:0",
-            ),
-        ])
-        rows.append([
-            InlineKeyboardButton(
-                f"📦 Descargar TODOS ({len(manga.chapters)} caps en ZIP)",
-                callback_data=f"manga:allzip:{details_id}",
-            )
-        ])
-
-    dest_txt = "📂 Destino: 💾 Servidor (/ls)" if save_to_server else "📂 Destino: 📥 Telegram"
-    rows.append([
-        InlineKeyboardButton(dest_txt, callback_data=f"manga:dest:{details_id}:home:0")
-    ])
-
-    nav_tail: list[InlineKeyboardButton] = []
-    if search_id:
-        nav_tail.append(InlineKeyboardButton("⬅️ Resultados", callback_data=f"manga:back_s:{details_id}"))
-    nav_tail.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"manga:close:{details_id}"))
-    rows.append(nav_tail)
-    return InlineKeyboardMarkup(rows)
 
 
 def format_manga_chapters_caption(
@@ -262,13 +217,20 @@ def format_manga_chapters_caption(
     safe_page = max(0, min(page, total_pages - 1))
     sel = selected_indices or set()
     dest_lbl = "💾 Servidor (/ls)" if save_to_server else "📥 Telegram"
-    mode_lbl = "☑️ Multi-selección ACTIVA (marca varios o escribe rango)" if select_mode else "👆 Pulsa un capítulo para bajarlo en .CBZ"
+    mode_lbl = "🟢 MULTI-SELECCIÓN ACTIVA" if select_mode else "🔵 SELECCIÓN INDIVIDUAL"
 
     lines = [
-        f"📑 <b>{html.escape(manga.title)}</b>",
-        f"📚 <b>Total:</b> <code>{total}</code> capítulos · 📄 Página <code>{safe_page + 1}/{total_pages}</code>",
-        f"📂 <b>Destino:</b> {dest_lbl}" + (f" · ✅ <b>Elegidos:</b> <code>{len(sel)}</code>" if sel else ""),
-        f"ℹ️ {mode_lbl}",
+        f"📑 <b>HYDROCOMPRESS · {html.escape(manga.title)}</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "📚 <b>LISTADO DE CAPÍTULOS</b>",
+        f"├ Total: <code>{total}</code>",
+        f"├ Página: <code>{safe_page + 1}/{total_pages}</code>",
+        f"├ Destino: {dest_lbl}",
+        f"└ Seleccionados: <code>{len(sel)}</code>",
+        "",
+        "⚙️ <b>MODO DE DESCARGA</b>",
+        f"└ {mode_lbl}",
+        "👇 <i>Pulsa un capítulo para descargarlo en .CBZ; también puedes usar selección múltiple.</i>",
     ]
     return "\n".join(lines)[:1020]
 

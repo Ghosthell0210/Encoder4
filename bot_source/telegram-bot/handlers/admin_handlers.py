@@ -246,26 +246,15 @@ def register_admin_handlers(
         threads = int(settings.get("max_threads", str(config.max_cpu_threads)))
         uploader = settings.get("large_file_uploader", config.large_file_uploader)
         alerts = settings.get("error_alerts", "1") == "1"
-
-        active, pending = (
-            queue_mgr.get_queue_snapshot()
-            if hasattr(queue_mgr, "get_queue_snapshot")
-            else ([], [])
-        )
+        active, pending = queue_mgr.get_queue_snapshot() if hasattr(queue_mgr, "get_queue_snapshot") else ([], [])
         t_per_job = queue_mgr.threads_per_job() if hasattr(queue_mgr, "threads_per_job") else threads
         telem = quick_owner_telemetry(config.work_dir, t_per_job)
         heals = self_healer.stats.internal_restarts if self_healer else 0
         restarts = self_healer.stats.process_restarts if self_healer else 0
         px_summary = net_guard.get_net_guard().proxy_status_summary()
-        px_label = (
-            f"ON ({px_summary['count']}: {px_summary['active_masked']})"
-            if px_summary["enabled"]
-            else "OFF (conexión directa)"
-        )
-
+        px_label = f"ON ({px_summary['count']}: {px_summary['active_masked']})" if px_summary["enabled"] else "OFF (conexión directa)"
         net_snap = await asyncio.to_thread(collect_antiflood_snapshot, config, queue_mgr)
         tg_badge = "TgCrypto OK" if net_snap["tgcrypto_active"] else "TgCrypto FALTA"
-
         ram_gb = float(getattr(config, "max_ram_gb", 4.0) or 4.0)
         disk_gb = float(getattr(config, "max_disk_gb", 30.0) or 30.0)
         res_gb = float(getattr(config, "disk_reserve_gb", 2.0) or 2.0)
@@ -276,7 +265,6 @@ def register_admin_handlers(
         ram_pct = (telem.bot_ram_bytes / ram_budget_bytes * 100.0) if ram_budget_bytes > 0 else 0.0
         active_users = len({getattr(j, "user_id", 0) for j in active})
         pending_users = len({getattr(j, "user_id", 0) for j in pending})
-
         http_line = "Apagado"
         if direct_store is not None and hasattr(direct_store, "status_summary"):
             st = direct_store.status_summary()
@@ -290,24 +278,34 @@ def register_admin_handlers(
             else:
                 http_line = f"Inactivo (puerto {st['port']})"
 
-        text = (
-            "🛠️ **Panel de Administración · HydroCompress**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Acceso:** `{'Público' if access_mode == 'public' else 'Privado (lista blanca)'}`\n"
-            f"├ **Cola:** `{len(active)}/{max_jobs} activos` (`{active_users} usr`) · `{len(pending)} en espera` (`{pending_users} usr`) · `Máx/usr: {max_user_jobs}`\n"
-            f"├ **CPU:** `{telem.cpu_pct:.1f}%` · `{threads}/{_effective_cpu_cap()} hilos` (`{cpu_mode}`)\n"
-            f"├ **RAM Bot:** `{human_size(telem.bot_ram_bytes)} / {ram_gb:g} GiB` (`{ram_pct:.1f}%` · `{ram_mode}`)\n"
-            f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
-            f"├ **Disco:** `{human_size(telem.disk_free_bytes)} libre` · Tope `{disk_gb:g} GiB` (`{disk_mode}` · Reserva `{res_gb:g} GiB`)\n"
-            f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · P2P=OFF (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
-            f"├ **Subida >2GB:** `{uploader}`\n"
-            f"├ **Servidor HTTP /ls:** `{safe_code(http_line, 64)}`\n"
-            f"├ **Proxies Web:** `{safe_code(px_label, 52)}`\n"
-            f"├ **Cuenta Premium:** `{user_session.status_label()}`\n"
-            f"└ **Auto-Reparación:** `{heals} internas · {restarts} proceso`"
-        )
+        lines = [
+            "🛠️ **HYDROCOMPRESS · CENTRO DE ADMINISTRACIÓN**",
+            f"`{DIVIDER}`",
+            "📥 **COLA Y ACCESO**",
+            f"├ Acceso: `{'Público' if access_mode == 'public' else 'Privado (lista blanca)'}`",
+            f"├ Trabajos: `{len(active)}/{max_jobs} activos` · `{len(pending)} en espera`",
+            f"└ Usuarios en cola: `{active_users} activos · {pending_users} en espera` · Máx/usr: `{max_user_jobs}`",
+            "",
+            "🖥️ **RECURSOS DEL BOT**",
+            f"├ CPU: `{telem.cpu_pct:.1f}%` · `{threads}/{_effective_cpu_cap()} hilos` ({cpu_mode})",
+            f"├ RAM Bot: `{human_size(telem.bot_ram_bytes)} / {ram_gb:g} GiB` · `{ram_pct:.1f}%` ({ram_mode})",
+            f"├ RAM Host: `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`",
+            f"└ Disco: `{human_size(telem.disk_free_bytes)} libre` · Tope `{disk_gb:g} GiB` · Reserva `{res_gb:g} GiB` ({disk_mode})",
+            "",
+            "🌐 **RED Y SERVICIOS**",
+            f"├ Red: `{net_snap['mtproto_sockets']} sockets / {net_snap['mtproto_workers']} partes` · {tg_badge}",
+            f"├ Conexiones: `TCP {net_snap['tcp_connections']} · UDP {net_snap['udp_connections']}` · P2P=OFF",
+            f"├ Subida >2GB: `{uploader}`",
+            f"├ Servidor HTTP /ls: `{safe_code(http_line, 64)}`",
+            f"└ Proxies web: `{safe_code(px_label, 52)}`",
+            "",
+            "🧰 **ESTADO INTERNO**",
+            f"├ Cuenta Premium: `{user_session.status_label()}`",
+            f"├ Auto-reparaciones: `{heals}` internas · `{restarts}` reinicios",
+            f"└ Alertas de error: `{'ACTIVAS' if alerts else 'SILENCIADAS'}`",
+        ]
         kb = build_admin_keyboard(access_mode, max_jobs, threads, uploader, alerts)
-        return text, kb
+        return "\n".join(lines), kb
 
     async def _render_limits_view(note: str = "") -> tuple[str, InlineKeyboardMarkup]:
         settings = await db.get_all_settings()
@@ -593,22 +591,31 @@ def register_admin_handlers(
         log_path = config.data_dir / "bot.log"
         tail = read_last_log_lines(log_path, lines=35, errors_only=errors_only)
         safe_tail = tail[-3300:].replace("```", "'''")
-        label = "Últimos Errores/Avisos" if errors_only else "Últimas 35 Líneas"
+        label = "ÚLTIMOS ERRORES Y AVISOS" if errors_only else "ÚLTIMAS 35 LÍNEAS"
+        state = "🔴 Vista filtrada de errores" if errors_only else "🟢 Registro general"
         return (
-            f"📜 **{label} (`data/bot.log`)**\n"
+            "📜 **HYDROCOMPRESS · REGISTROS DEL BOT**\n"
             f"`{DIVIDER}`\n"
+            "🗂️ **ARCHIVO Y ESTADO**\n"
+            f"├ Archivo: `data/bot.log`\n"
+            f"└ Vista: {state}\n\n"
+            f"📋 **{label}**\n"
             f"```\n{safe_tail}\n```\n"
-            "*(Comandos: `/logs errdoc` errores del día · `/logs hoy` resumen · `/logs file` bot.log)*"
+            "💡 _Usa los botones para consultar errores del día o descargar el registro completo._"
         )
 
     def _render_daily_errors_text() -> str:
         err_path, total, summary = read_daily_error_summary(config.data_dir, max_chars=2900, max_entries=6)
         safe_sum = summary.replace("```", "'''")
         return (
-            f"🧾 **Errores del Día (`{err_path.name}` · `{total}` registro/s)**\n"
+            "🧾 **HYDROCOMPRESS · DOSSIER DE ERRORES**\n"
             f"`{DIVIDER}`\n"
+            "📊 **RESUMEN DEL DÍA**\n"
+            f"├ Archivo: `{safe_code(err_path.name, 80)}`\n"
+            f"└ Registros: `{total}`\n\n"
+            "🔎 **CAUSAS Y DETALLES**\n"
             f"```\n{safe_sum}\n```\n"
-            "*(Pulsa **📄 Descargar Errores Hoy** o usa `/logs errdoc` para bajar el archivo completo)*"
+            "💡 _Pulsa Descargar Errores Hoy o usa /logs errdoc para obtener el archivo completo._"
         )
 
     def _user_cap_summary(uid: int) -> tuple[int, int | None, int | None, int]:
@@ -682,13 +689,18 @@ def register_admin_handlers(
         global_cap, custom_max, user_pref, ceiling = _user_cap_summary(target_uid)
         eff_now = min(user_pref, ceiling) if user_pref is not None else ceiling
         lines = [
-            f"🎛️ **Techo de Subidas · `{target_uid}` ({uname})**",
+            f"👤 **HYDROCOMPRESS · LÍMITE DE USUARIO**",
             f"`{DIVIDER}`",
-            f"├ **Techo asignado:** `{f'{custom_max} (propio)' if custom_max is not None else f'{global_cap} (global)'}`",
-            f"├ **Preferencia del usuario:** `{user_pref if user_pref is not None else 'Sin limitar (usa techo)'}`",
-            f"└ **Efectivo ahora:** `{eff_now}` *(estricto)*",
+            "🔐 **IDENTIFICACIÓN**",
+            f"├ Usuario: `{target_uid}`",
+            f"└ Alias: `{uname}`",
             "",
-            "Elige el techo máximo permitido para este usuario en `/ajustes`:",
+            "⚙️ **CAPACIDAD ASIGNADA**",
+            f"├ Techo: `{f'{custom_max} (propio)' if custom_max is not None else f'{global_cap} (global)'}`",
+            f"├ Preferencia: `{user_pref if user_pref is not None else 'Sin limitar (usa techo)'}`",
+            f"└ Límite efectivo: `{eff_now}` trabajos simultáneos",
+            "",
+            "💡 _Selecciona el máximo permitido para este usuario._",
         ]
         vals_row = [
             InlineKeyboardButton(
@@ -854,7 +866,7 @@ def register_admin_handlers(
         )
 
     async def _run_update_flow(reply_target: Message, custom_note: str = "") -> None:
-        wait = await safe_reply_text(reply_target, "🔄 **Descargando última versión desde GitHub...**")
+        wait = await safe_reply_text(reply_target, "🔄 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n📥 Consultando y descargando la versión disponible desde GitHub...")
         repo_root = Path.cwd()
         ok, msg, changed, summary = await pull_from_github_detailed(
             repo_root,
@@ -862,21 +874,21 @@ def register_admin_handlers(
             custom_note=custom_note,
         )
         if not ok:
-            await safe_edit_text(wait, f"❌ **Error actualizando:**\n`{safe_code(msg, 300)}`")
+            await safe_edit_text(wait, "🔴 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n❌ **Descarga fallida**\n" + f"`{safe_code(msg, 300)}`")
             return
         if not changed:
-            await safe_edit_text(wait, f"✅ {safe_code(msg, 300)}")
+            await safe_edit_text(wait, "🟢 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n✅ " + safe_code(msg, 300))
             return
 
         await safe_edit_text(
             wait,
-            f"✅ {safe_code(msg, 240)}\n\n🧪 **Validando sintaxis e imports antes de reiniciar...**",
+            "🔄 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n" + f"✅ {safe_code(msg, 240)}\n\n🧪 **VALIDACIÓN PREVIA**\n└ Comprobando sintaxis e imports antes de reiniciar...",
         )
         valid, errs = await pre_restart_validate(config.base_dir)
         if not valid:
             await safe_edit_text(
                 wait,
-                "⚠️ **Actualización descargada pero falló validación pre-reinicio:**\n"
+                "🟡 **HYDROCOMPRESS · VALIDACIÓN DE ACTUALIZACIÓN**\n`" + DIVIDER + "`\n⚠️ **Descarga completada; validación fallida:**\n"
                 + "\n".join(f"• `{safe_code(e, 140)}`" for e in errs[:6]),
             )
             return
@@ -886,7 +898,7 @@ def register_admin_handlers(
             await db.set_setting("pending_update_channel_notice", custom_note)
         else:
             await db.set_setting("pending_update_channel_notice", "")
-        await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
+        await safe_edit_text(wait, "🟢 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n" + f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación correcta. Reiniciando el bot...**")
         if on_restart_requested is not None:
             if hasattr(db, "checkpoint"):
                 try:
@@ -1522,53 +1534,43 @@ def register_admin_handlers(
         q = str(history_state.get("query") or "").strip()
         page = max(0, int(history_state.get("page") or 0))
         items, total_cnt, total_bytes = await db.query_processed_history(
-            filter_kind=fk,
-            query=q,
-            limit=_hist_per_page,
-            offset=page * _hist_per_page,
+            filter_kind=fk, query=q, limit=_hist_per_page, offset=page * _hist_per_page,
         )
         total_pages = max(1, (total_cnt + _hist_per_page - 1) // _hist_per_page)
         if page >= total_pages:
             page = total_pages - 1
             history_state["page"] = page
             items, total_cnt, total_bytes = await db.query_processed_history(
-                filter_kind=fk,
-                query=q,
-                limit=_hist_per_page,
-                offset=page * _hist_per_page,
+                filter_kind=fk, query=q, limit=_hist_per_page, offset=page * _hist_per_page,
             )
-
         q_tag = f" · Búsqueda: `{safe_code(q, 24)}`" if q else ""
         lines = [
-            f"📜 **Historial de Procesados** *(solo dueño)*",
+            "📚 **HYDROCOMPRESS · HISTORIAL DE PROCESADOS**",
             f"`{DIVIDER}`",
-            f"├ **Filtro:** `{_hist_filter_label(fk)}`{q_tag}",
-            f"└ **Total:** `{total_cnt}` elemento(s) · `{human_size(total_bytes)}` *(pág. {page + 1}/{total_pages})*",
+            "📊 **RESUMEN**",
+            f"├ Filtro: `{_hist_filter_label(fk)}`{q_tag}",
+            f"└ Total: `{total_cnt} elementos` · `{human_size(total_bytes)}` · pág. `{page + 1}/{total_pages}`",
+            "",
+            "🗃️ **REGISTROS**",
         ]
         if not items:
-            lines.append("\n_No hay registros que coincidan con este filtro o búsqueda._")
+            lines.append("└ _No hay registros que coincidan con el filtro o la búsqueda._")
         else:
-            lines.append("")
             for idx, rec in enumerate(items, start=page * _hist_per_page + 1):
-                dt_txt = (
-                    datetime.fromtimestamp(rec.created_at, tz=timezone.utc).strftime("%d/%m %H:%M")
-                    if rec.created_at > 0
-                    else "N/D"
-                )
+                dt_txt = datetime.fromtimestamp(rec.created_at, tz=timezone.utc).strftime("%d/%m %H:%M") if rec.created_at > 0 else "N/D"
                 act = (rec.action_kind or rec.category or "archivo").upper()
                 site_part = f" · {rec.source_site}" if rec.source_site else ""
                 size_part = human_size(rec.file_size) if rec.file_size > 0 else "0 B"
                 src_clean = sanitize_url_for_log(rec.source_url) if rec.source_url else ""
                 src_part = f" · `{safe_code(src_clean, 48)}`" if src_clean else ""
                 lines.append(
-                    f"`{idx}.` **{safe_code(rec.title or rec.item_key, 44)}**\n"
-                    f"   └ `{act}{site_part}` · `{size_part}` · `{dt_txt} UTC`{src_part}"
+                    f"\n**{idx}. {safe_code(rec.title or rec.item_key, 44)}**\n"
+                    f"├ `{act}{site_part}` · `{size_part}`\n"
+                    f"└ `{dt_txt} UTC`{src_part}"
                 )
-
         def _fbtn(kind: str, label: str) -> InlineKeyboardButton:
             mark = "✅ " if fk == kind else ""
             return InlineKeyboardButton(f"{mark}{label}", callback_data=f"adm:hist_f:{kind}")
-
         rows: list[list[InlineKeyboardButton]] = [
             [_fbtn("all", "Todos"), _fbtn("compress", "Comprimir"), _fbtn("leech", "Leech")],
             [_fbtn("video", "Cine/Series"), _fbtn("other", "Otros")],
@@ -1578,7 +1580,6 @@ def register_admin_handlers(
             util_row.append(InlineKeyboardButton("✖️ Limpiar búsqueda", callback_data="adm:hist_clearq"))
         util_row.append(InlineKeyboardButton("🧹 Limpiar +30d", callback_data="adm:hist_prune"))
         rows.append(util_row)
-
         nav_page: list[InlineKeyboardButton] = []
         if page > 0:
             nav_page.append(InlineKeyboardButton("◀️ Anterior", callback_data=f"adm:hist_p:{page - 1}"))

@@ -367,7 +367,7 @@ def format_home_card(
     session_state = "🟢 VINCULADA" if session_label and session_label.lower() not in {"desconectada", "no vinculada", "sin vincular"} else "⚪ NO VINCULADA"
     role_hdr = "👑 **HYDROCOMPRESS 4.0 · CENTRO DE CONTROL**" if is_owner else "🌊 **HYDROCOMPRESS 4.0**"
 
-    return "\\n".join(
+    return "\n".join(
         [
             role_hdr,
             f"`{DIVIDER}`",

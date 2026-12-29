@@ -766,19 +766,37 @@ def register_admin_handlers(
                 "├ `/proxy set socks5://ip:1080,http://ip2:8080`\n"
                 "└ `/proxy test` · `/proxy off`"
             )
+        proxies = summary["proxies"]
+        active_count = sum(1 for item in proxies if item["is_active"])
+        cooldown_count = sum(1 for item in proxies if item["in_cooldown"])
+        ready_count = max(0, len(proxies) - active_count - cooldown_count)
         lines = [
             "🌐 **HYDROCOMPRESS · PROXIES WEB**",
             f"`{DIVIDER}`",
-            f"📊 **ESTADO:** `🟢 ACTIVOS · {summary['count']} CONFIGURADOS`",
+            "🟢 **SERVICIO ACTIVO**",
+            f"├ Configurados: `{summary['count']}`",
+            f"├ En uso: `{active_count}` · Disponibles: `{ready_count}`",
+            f"└ En espera: `{cooldown_count}`",
             "",
             "🔌 **NODOS CONFIGURADOS**",
         ]
-        for idx, item in enumerate(summary["proxies"], start=1):
-            mark = "🟢" if item["is_active"] else ("⏸️" if item["in_cooldown"] else "⚪")
+        for idx, item in enumerate(proxies, start=1):
+            if item["is_active"]:
+                mark, state = "🟢", "En uso"
+            elif item["in_cooldown"]:
+                mark, state = "⏸️", "En espera"
+            else:
+                mark, state = "⚪", "Disponible"
             lines.append(
-                f"{mark} `#{idx}` `{safe_code(item['masked'], 64)}` *(fallos: {item['failures']})*"
+                f"{mark} **Nodo {idx}** · `{safe_code(item['masked'], 64)}`\n"
+                f"   └ {state} · Fallos: `{item['failures']}`"
             )
-        lines.append("\n*(Usa `/proxy test`, `/proxy add <url>`, `/proxy off`)*")
+        lines.append(
+            "\n⚙️ **ACCIONES**\n"
+            "├ `/proxy test` · Probar conexión\n"
+            "├ `/proxy add <url>` · Añadir nodo\n"
+            "└ `/proxy off` · Volver a conexión directa"
+        )
         return "\n".join(lines)
 
     @app.on_message(filters.command("admin"))

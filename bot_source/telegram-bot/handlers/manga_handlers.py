@@ -91,16 +91,17 @@ def _format_manga_search_summary(
     safe_page = max(0, min(page, total_pages - 1))
     start_idx = safe_page * _SEARCH_PAGE_SIZE
     page_items = results[start_idx : start_idx + _SEARCH_PAGE_SIZE]
-
     lines = [
-        "📖 <b>Buscador de Manga / Manhwa</b>",
-        f"🔎 Consulta: <code>{safe_q}</code> · Resultados: <b>{total}</b>",
+        "📖 <b>HYDROCOMPRESS · BUSCADOR DE MANGA</b>",
         "━━━━━━━━━━━━━━━━━━━━",
+        "🔎 <b>CONSULTA Y RESULTADOS</b>",
+        f"├ Término: <code>{safe_q}</code>",
+        f"└ Obras encontradas: <code>{total}</code>",
+        "",
+        "📚 <b>OBRAS DISPONIBLES</b>",
     ]
     if not page_items:
-        lines.append("<i>No se encontraron obras para esta búsqueda.</i>")
-        return "\n".join(lines)
-
+        lines.append("└ <i>No se encontraron obras para esta búsqueda.</i>")
     for idx, item in enumerate(page_items, start=start_idx + 1):
         is_oly = getattr(item, "source_site", "submanhwa") == "olympus"
         badge = "📚" if is_oly else "📖"
@@ -113,11 +114,9 @@ def _format_manga_search_summary(
         if item.rating and item.rating != "0":
             meta_bits.append(f"⭐ {item.rating}")
         meta_s = f"\n    <i>{html.escape(' · '.join(meta_bits))}</i>" if meta_bits else ""
-        lines.append(f"<b>{idx}.</b> {badge} <b>{html.escape(item.title[:80])}</b>{meta_s}")
-
-    lines.append(f"\n📄 Página {safe_page + 1} de {total_pages} · Elige una obra:")
-    return "\n".join(lines)
-
+        lines.append(f"• <b>{idx}. {badge} {html.escape(item.title[:80])}</b>{meta_s}")
+    lines.append(f"\n📄 <i>Página {safe_page + 1}/{total_pages}. Selecciona una obra para abrir su ficha.</i>")
+    return "\n".join(lines)[:3900]
 
 def build_manga_search_keyboard(
     search_id: str,

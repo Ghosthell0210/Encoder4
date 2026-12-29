@@ -1864,9 +1864,19 @@ def register_futbol_handlers(
                 if hasattr(db, "clear_user_futbol_rtmp"):
                     await db.clear_user_futbol_rtmp(uid)
                 await message.reply_text(
-                    "🗑️ Configuración RTMP borrada."
+                    (
+                        "🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "🗑️ <b>CONFIGURACIÓN RTMP ELIMINADA</b>\n"
+                        "La configuración global fue borrada."
+                    )
                     if is_owner
-                    else "🗑️ Tu RTMP personal fue borrado (se usará el RTMP global cuando esté libre).",
+                    else (
+                        "🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "🗑️ <b>RTMP PERSONAL ELIMINADO</b>\n"
+                        "Se usará el RTMP global cuando esté disponible."
+                    ),
                     parse_mode=ParseMode.HTML,
                 )
                 return
@@ -1875,31 +1885,40 @@ def register_futbol_handlers(
                 g_u, g_k = await _get_rtmp_config()
                 if p_u and p_k:
                     await message.reply_text(
-                        f"📡 <b>Tu RTMP personal configurado</b>\n"
-                        f"├ URL: <code>{html.escape(mask_url_credentials(p_u))}</code>\n"
+                        f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"📡 <b>RTMP PERSONAL</b>\n"
+                        f"├ Servidor: <code>{html.escape(mask_url_credentials(p_u))}</code>\n"
                         f"└ Clave: <code>{html.escape(mask_stream_key(p_k))}</code>\n\n"
-                        "Para cambiarlo usa:\n"
-                        "<code>/futbol rtmp rtmps://... tu_stream_key</code>\n"
-                        "Para borrarlo y usar el global: <code>/futbol rtmp off</code>",
+                        "⚙️ <b>ACCIONES</b>\n"
+                        "Cambiar: <code>/futbol rtmp rtmps://... tu_stream_key</code>\n"
+                        "Eliminar y usar el global: <code>/futbol rtmp off</code>",
                         parse_mode=ParseMode.HTML,
                     )
                 elif g_u and g_k:
                     src_note = "RTMP global configurado" if is_owner else "Usando RTMP global como respaldo"
                     await message.reply_text(
-                        f"📡 <b>{src_note}</b>\n"
-                        f"├ URL: <code>{html.escape(mask_url_credentials(g_u))}</code>\n"
+                        f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"📡 <b>{html.escape(src_note.upper())}</b>\n"
+                        f"├ Servidor: <code>{html.escape(mask_url_credentials(g_u))}</code>\n"
                         f"└ Clave: <code>{html.escape(mask_stream_key(g_k))}</code>\n\n"
+                        "⚙️ <b>CONFIGURACIÓN PERSONAL</b>\n"
                         "Para usar tu propio grupo/canal envía:\n"
                         "<code>/futbol rtmp rtmps://... tu_stream_key</code>\n"
-                        + ("Para borrarlo: <code>/futbol rtmp off</code>" if is_owner else ""),
+                        + ("Eliminar la configuración: <code>/futbol rtmp off</code>" if is_owner else ""),
                         parse_mode=ParseMode.HTML,
                     )
                 else:
                     await message.reply_text(
-                        "📡 <b>Configurar directo RTMP de Telegram</b>\n"
-                        "1. En tu canal o grupo de Telegram abre un <b>Video Chat / Directo</b> → <b>Transmitir con (OBS / FFmpeg)</b>.\n"
-                        "2. Copia la URL del servidor (<code>rtmps://...</code>) y la Stream Key.\n"
-                        "3. Envía:\n"
+                        "🟡 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "📡 <b>RTMP SIN CONFIGURAR</b>\n\n"
+                        "📋 <b>CONFIGURACIÓN</b>\n"
+                        "1. En tu canal o grupo abre un <b>Video Chat / Directo</b>.\n"
+                        "2. Selecciona <b>Transmitir con OBS / FFmpeg</b>.\n"
+                        "3. Copia la URL del servidor (<code>rtmps://...</code>) y la Stream Key.\n\n"
+                        "▶️ <b>COMANDO</b>\n"
                         "<code>/futbol rtmp rtmps://url_servidor stream_key</code>",
                         parse_mode=ParseMode.HTML,
                     )
@@ -1907,7 +1926,13 @@ def register_futbol_handlers(
             try:
                 clean_u, clean_k = sanitize_rtmp_credentials(parts[2], parts[3])
             except ValueError as exc:
-                await message.reply_text(f"⚠️ Configuración RTMP inválida: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+                await message.reply_text(
+                    "🔴 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "⚠️ <b>CONFIGURACIÓN RTMP NO VÁLIDA</b>\n"
+                    f"<code>{html.escape(str(exc))}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             if is_owner:
                 await db.set_setting("futbol_rtmp_url", clean_u)
@@ -1919,10 +1944,13 @@ def register_futbol_handlers(
                 await db.set_setting("futbol_rtmp_key", clean_k)
             scope_lbl = "global" if is_owner else "personal (tu grupo/canal)"
             await message.reply_text(
-                f"✅ <b>Destino RTMP {scope_lbl} guardado de forma segura</b>\n"
+                f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📡 <b>DESTINO RTMP {scope_lbl.upper()} GUARDADO</b>\n"
                 f"├ Servidor: <code>{html.escape(mask_url_credentials(clean_u))}</code>\n"
                 f"└ Clave: <code>{html.escape(mask_stream_key(clean_k))}</code>\n\n"
-                "Ahora entra a <code>/futbol</code> y elige cualquier partido para transmitir en tu propio directo.",
+                "▶️ <b>PRÓXIMO PASO</b>\n"
+                "Entra a <code>/futbol</code> y elige un partido para iniciar la transmisión.",
                 parse_mode=ParseMode.HTML,
             )
             return

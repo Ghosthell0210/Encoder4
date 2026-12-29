@@ -7502,18 +7502,21 @@ def register_user_handlers(
         if act == "open":
             # Confirmar el callback antes de listar: Telegram invalida consultas
             # que permanecen pendientes mientras se calcula la vista.
-            await query.answer()
+            with contextlib.suppress(Exception):
+                await query.answer()
             await _show_ls(query.message, uid, rel_path=arg, edit=True)
             return
 
         if act == "refresh":
-            await query.answer()
+            with contextlib.suppress(Exception):
+                await query.answer()
             ctx_sel = _get_ls_sel_ctx(uid)
             await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
             return
 
         if act == "parent":
-            await query.answer()
+            with contextlib.suppress(Exception):
+                await query.answer()
             ctx_sel = _get_ls_sel_ctx(uid)
             current_rel = str(ctx_sel.get("rel_path") or "")
             parent_rel = current_rel.rsplit("/", 1)[0] if "/" in current_rel else ""
@@ -7521,7 +7524,8 @@ def register_user_handlers(
             return
 
         if act == "openidx":
-            await query.answer()
+            with contextlib.suppress(Exception):
+                await query.answer()
             state_rel, state_entries = pending_ls_state.get(uid, ("", []))
             try:
                 entry_idx = int(arg)

@@ -611,32 +611,48 @@ def register_user_handlers(
     async def _build_stats_text() -> str:
         st = await db.get_stats()
         saved_pct = (st.total_saved_bytes / st.total_input_bytes * 100.0) if st.total_input_bytes > 0 else 0.0
-        return (
-            "📊 **Estadísticas Globales**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Trabajos completados:** `{st.total_jobs}`\n"
-            f"├ **Entregas vía enlace (>2GB):** `{st.total_link_deliveries}`\n"
-            f"├ **Volumen original:** `{human_size(st.total_input_bytes)}`\n"
-            f"├ **Volumen final:** `{human_size(st.total_output_bytes)}`\n"
-            f"└ **Espacio ahorrado:** `{human_size(st.total_saved_bytes)}` (`{saved_pct:.1f}%`)"
+        return "\n".join(
+            [
+                "📊 **HYDROCOMPRESS · ESTADÍSTICAS GLOBALES**",
+                f"`{DIVIDER}`",
+                "🧾 **ACTIVIDAD**",
+                f"├ Trabajos completados: `{st.total_jobs}`",
+                f"└ Entregas mediante enlace (>2 GB): `{st.total_link_deliveries}`",
+                "",
+                "💾 **VOLUMEN PROCESADO**",
+                f"├ Tamaño original: `{human_size(st.total_input_bytes)}`",
+                f"├ Tamaño final: `{human_size(st.total_output_bytes)}`",
+                f"└ Espacio ahorrado: `{human_size(st.total_saved_bytes)}` · `{saved_pct:.1f}%`",
+                "",
+                "ℹ️ _Estadísticas acumuladas del bot._",
+            ]
         )
 
     def _build_queue_text() -> str:
         active, pending = queue_mgr.get_queue_snapshot()
-        if not active and not pending:
-            return (
-                "📋 **Estado de la Cola**\n"
-                f"`{DIVIDER}`\n"
-                "└ 📭 La cola está vacía en este momento."
-            )
         lines = [
-            f"📋 **Cola Activa ({len(active)}/{queue_mgr.concurrency_limit} en curso · {len(pending)} en espera)**",
+            "📋 **HYDROCOMPRESS · ESTADO DE LA COLA**",
             f"`{DIVIDER}`",
+            f"📊 **RESUMEN**",
+            f"├ En ejecución: `{len(active)}/{queue_mgr.concurrency_limit}`",
+            f"└ En espera: `{len(pending)}`",
         ]
-        for j in active:
-            lines.append(f"⚙️ `{j.job_id}` · `{safe_code(j.filename, 36)}` — `{safe_code(j.stage, 36)}`")
-        for idx, j in enumerate(pending, start=1):
-            lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{safe_code(j.filename, 36)}`")
+        if active:
+            lines.extend(["", "⚙️ **TRABAJOS EN EJECUCIÓN**"])
+            for idx, job in enumerate(active, start=1):
+                lines.append(
+                    f"{idx}. `{safe_code(job.job_id, 16)}` · `{safe_code(job.filename, 42)}`"
+                    f"\n   └ Estado: `{safe_code(job.stage or 'Procesando', 42)}`"
+                )
+        if pending:
+            lines.extend(["", "⏳ **TRABAJOS EN ESPERA**"])
+            for idx, job in enumerate(pending, start=1):
+                lines.append(
+                    f"{idx}. `{safe_code(job.job_id, 16)}` · `{safe_code(job.filename, 42)}`"
+                )
+        if not active and not pending:
+            lines.extend(["", "🟢 **COLA LIBRE**", "No hay trabajos activos ni pendientes."])
+        lines.extend(["", "💡 _Usa /cancel para cancelar tus propios trabajos._"])
         return "\n".join(lines)
 
     @app.on_message(filters.command("start"))

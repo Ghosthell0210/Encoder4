@@ -2449,22 +2449,20 @@ def register_user_handlers(
         )
 
         txt = (
-            f"📺 **Serie Detectada**\n"
+            "📺 **HYDROCOMPRESS · FICHA DE SERIE**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
-            f"{meta_line}"
-            f"{genres_line}"
-            f"{langs_line}"
-            f"{servers_line}"
-            f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-            f"├ **Capítulos:** `{catalog.total_episodes}` · **Descarga:** `{res_lbl}`\n"
-            f"{avail_line}"
-            f"{weight_line}"
-            f"{prov_line}"
-            f"├ **Entrega:** `{batch_line}`\n"
-            f"├ **Destino:** `{dest_line}`\n"
+            "🎬 **INFORMACIÓN DE LA SERIE**\n"
+            f"├ Título: `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
+            f"{meta_line}{genres_line}{langs_line}{servers_line}"
+            f"├ Temporadas: `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
+            f"├ Capítulos: `{catalog.total_episodes}`\n"
+            f"{avail_line}{weight_line}{prov_line}"
+            "\n⚙️ **CONFIGURACIÓN DE DESCARGA**\n"
+            f"├ Resolución: `{res_lbl}`\n"
+            f"├ Entrega: `{batch_line}`\n"
+            f"└ Destino: `{dest_line}`\n"
             f"{ov_line}"
-            f"└ **Ajusta opciones, re-escanea o elige temporada:**"
+            "\n💡 _Ajusta las opciones o selecciona una temporada._"
         )
         kb = build_series_seasons_keyboard(
             s_job_id,
@@ -2516,14 +2514,19 @@ def register_user_handlers(
             sel_summary = f"├ **Elegidos ({len(sel_indices)}):** `{tags}`\n"
         fmt_sample = season.episodes[0].formatted_filename("mp4") if season.episodes else "Serie.mp4"
         txt = (
-            f"📂 **{safe_code(catalog.series_title, 48, fallback='Serie')} · Temporada {season.season_number}**\n"
+            "📺 **HYDROCOMPRESS · CAPÍTULOS DE TEMPORADA**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
+            f"🎞️ **TEMPORADA {season.season_number}**\n"
+            f"├ Serie: `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
+            f"├ Capítulos disponibles: `{len(season.episodes)}`\n"
             f"{sel_summary}"
-            f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
+            "\n⚙️ **CONFIGURACIÓN**\n"
+            f"├ Resolución: `{res_lbl}`\n"
+            f"├ Modo: `{mode_lbl}`\n"
             f"{prov_line}"
-            f"├ **Entrega:** `{batch_lbl}` · **Destino:** `{dest_lbl}`\n"
-            f"└ **Formato:** `{safe_code(fmt_sample, 54)}`"
+            f"├ Entrega: `{batch_lbl}`\n"
+            f"├ Destino: `{dest_lbl}`\n"
+            f"└ Formato: `{safe_code(fmt_sample, 54)}`"
         )
         kb = build_series_episodes_keyboard(
             s_job_id,
@@ -2742,16 +2745,19 @@ def register_user_handlers(
             else ""
         )
         txt = (
-            f"📂 **Carpeta {host_lbl} Detectada**\n"
+            f"📂 **HYDROCOMPRESS · CARPETA {host_lbl}**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Carpeta:** `{safe_code(folder.title, 48, fallback='Carpeta')}`\n"
-            f"├ **Archivos:** `{len(folder.items)}` · **Total:** `{human_size(folder.total_size)}`\n"
-            f"{skip_line}"
-            f"{sel_line}"
-            f"├ **Modo:** `{mode_lbl}`\n"
+            "🗂️ **CONTENIDO DETECTADO**\n"
+            f"├ Carpeta: `{safe_code(folder.title, 48, fallback='Carpeta')}`\n"
+            f"├ Archivos: `{len(folder.items)}`\n"
+            f"└ Tamaño total: `{human_size(folder.total_size)}`\n"
+            f"{skip_line}{sel_line}"
+            "\n⚙️ **CONFIGURACIÓN DE PROCESAMIENTO**\n"
+            f"├ Modo: `{mode_lbl}`\n"
             f"{parts_line}"
-            f"├ **Entrega:** `{batch_lbl}` · **Destino:** `{dest_lbl}`\n"
-            f"└ **Marca archivos específicos o encola todos:**"
+            f"├ Entrega: `{batch_lbl}`\n"
+            f"└ Destino: `{dest_lbl}`\n"
+            "\n💡 _Selecciona archivos concretos o encola la carpeta completa._"
         )
         kb = build_host_folder_keyboard(
             f_job_id,

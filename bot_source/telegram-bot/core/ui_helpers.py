@@ -1875,7 +1875,7 @@ def build_ls_keyboard(
     else:
         rows.append(
             [
-                InlineKeyboardButton("🔄 Refrescar", callback_data=f"ls:open:{rel_path}"),
+                InlineKeyboardButton("🔄 Refrescar", callback_data="ls:refresh"),
                 InlineKeyboardButton("📁 Nueva carp.", callback_data="ls:mkdir"),
                 InlineKeyboardButton("🏠 Menú", callback_data="menu:home"),
             ]
@@ -1892,7 +1892,7 @@ def build_ls_item_keyboard(
     """Teclado de acciones rápidas para un elemento individual de /ls."""
     rows: list[list[InlineKeyboardButton]] = []
     if entry.is_dir:
-        rows.append([InlineKeyboardButton("📁 Abrir carpeta", callback_data=f"ls:open:{entry.rel_path}")])
+        rows.append([InlineKeyboardButton("📁 Abrir carpeta", callback_data=f"ls:openidx:{idx}")])
     elif entry.is_video:
         rows.append(
             [

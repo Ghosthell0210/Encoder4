@@ -328,16 +328,19 @@ def register_admin_handlers(
         ram_pct = (telem.bot_ram_bytes / ram_budget_bytes * 100.0) if ram_budget_bytes > 0 else 0.0
 
         lines = [
-            "🎛️ **Límites Exactos & Hardware del Bot**",
+            "🎛️ **HYDROCOMPRESS · LÍMITES Y HARDWARE**",
             f"`{DIVIDER}`",
-            f"├ **RAM Asignada (`{ram_mode}`):** `{ram_gb:g} GiB` *(Bot actual: `{human_size(telem.bot_ram_bytes)}` · `{ram_pct:.1f}%`)*",
-            f"├ **CPUs / Hilos (`{cpu_mode}`):** `{cpu_threads}` (`{cpu_threads * 100}%` · Detectados: `{_effective_cpu_cap()}`)",
-            f"├ **Disco Asignado (`{disk_mode}`):** `{disk_gb:g} GiB` *(Reserva segura: `{reserve_gb:g} GiB`)*",
-            f"├ **Máx. Extracción Archivos:** `{extract_gb:g} GiB`",
-            f"├ **Cola Simultánea Global:** `{max_jobs}` trabajo(s) a la vez",
-            f"└ **Máx. Simultáneos por Usuario:** `{max_user_jobs}` *(reparto justo multiusuario)*",
+            "🖥️ **RECURSOS ASIGNADOS**",
+            f"├ RAM ({ram_mode}): `{ram_gb:g} GiB` · Actual: `{human_size(telem.bot_ram_bytes)} ({ram_pct:.1f}%)`",
+            f"├ CPU ({cpu_mode}): `{cpu_threads} hilos` · Detectados: `{_effective_cpu_cap()}`",
+            f"└ Disco ({disk_mode}): `{disk_gb:g} GiB` · Reserva: `{reserve_gb:g} GiB`",
             "",
-            "💡 _Pulsa un botón o usa `/limites 10gb ram 6 cpu 50gb disco cola 3` para fijar cifras exactas (o `/limites auto`)._",
+            "⚙️ **LÍMITES DE TRABAJO**",
+            f"├ Extracción máxima: `{extract_gb:g} GiB`",
+            f"├ Cola global: `{max_jobs}` trabajos",
+            f"└ Por usuario: `{max_user_jobs}` simultáneos",
+            "",
+            "💡 _Usa los botones o /limites para ajustar estos valores._",
         ]
         if note:
             lines.append(f"\n✅ {note}")
@@ -532,13 +535,17 @@ def register_admin_handlers(
         cpu_budget_pct = max(1, int(getattr(config, "max_cpu_threads", 1) or 1)) * 100
 
         lines = [
-            "📡 **Monitor en Tiempo Real**",
+            "📡 **HYDROCOMPRESS · MONITOR EN VIVO**",
             f"`{DIVIDER}`",
-            f"├ **Uptime:** `{human_duration(snap.uptime_sec)}`",
-            f"├ **CPU Bot / Límite:** `{snap.bot_tree_cpu_pct:.1f}% / {cpu_budget_pct}%` *(Host: `{snap.host_cpu_pct:.1f}%`)*",
-            f"├ **RAM Bot / Límite:** `{human_size(snap.bot_tree_ram_bytes)} / {ram_gb:g} GiB` (`{ram_pct:.1f}%` · Host `{human_size(snap.host_ram_used_bytes)}/{human_size(snap.host_ram_total_bytes)}`)",
-            f"├ **Disco Temp / Libre:** `{human_size(snap.temp_disk_bytes)}` / `{human_size(snap.disk_free_bytes)}`",
-            f"└ **Cola:** `{len(active)}/{queue_mgr.concurrency_limit} activos` · `{len(pending)} en espera`",
+            "🖥️ **RECURSOS DEL SERVIDOR**",
+            f"├ CPU Bot / límite: `{snap.bot_tree_cpu_pct:.1f}% / {cpu_budget_pct}%` · Host: `{snap.host_cpu_pct:.1f}%`",
+            f"├ RAM Bot / límite: `{human_size(snap.bot_tree_ram_bytes)} / {ram_gb:g} GiB` · Uso: `{ram_pct:.1f}%`",
+            f"├ RAM Host: `{human_size(snap.host_ram_used_bytes)} / {human_size(snap.host_ram_total_bytes)}`",
+            f"└ Disco temporal / libre: `{human_size(snap.temp_disk_bytes)} / {human_size(snap.disk_free_bytes)}`",
+            "",
+            "📊 **ACTIVIDAD**",
+            f"├ Uptime: `{human_duration(snap.uptime_sec)}`",
+            f"└ Cola: `{len(active)}/{queue_mgr.concurrency_limit} activos` · `{len(pending)} en espera`",
         ]
         if active:
             lines.append("\n⚙️ **Trabajos Activos:**")
@@ -562,14 +569,18 @@ def register_admin_handlers(
             rep.max_ram_bytes, rep.max_cpu_pct, rep.max_disk_bytes
         )
         lines = [
-            "📈 **Consumo Real por Trabajo**",
+            "📈 **HYDROCOMPRESS · CONSUMO POR TRABAJO**",
             f"`{DIVIDER}`",
-            f"├ **Trabajos medidos:** `{rep.total_measured}`",
-            f"├ **RAM Pico / Media:** `{human_size(rep.max_ram_bytes)}` / `{human_size(rep.avg_ram_bytes)}`",
-            f"├ **CPU Pico / Media:** `{rep.max_cpu_pct:.1f}%` / `{rep.avg_cpu_pct:.1f}%`",
-            f"├ **Disco Pico / Media:** `{human_size(rep.max_disk_bytes)}` / `{human_size(rep.avg_disk_bytes)}`",
-            f"└ **Sugerencia Pelican:** `{rec_ram:.1f} GiB RAM · {rec_cpu}% CPU · {rec_disk:.0f} GiB Disco`\n",
-            "🕒 **Últimos Trabajos:**",
+            "📊 **MÉTRICAS REGISTRADAS**",
+            f"├ Trabajos medidos: `{rep.total_measured}`",
+            f"├ RAM pico / media: `{human_size(rep.max_ram_bytes)} / {human_size(rep.avg_ram_bytes)}`",
+            f"├ CPU pico / media: `{rep.max_cpu_pct:.1f}% / {rep.avg_cpu_pct:.1f}%`",
+            f"└ Disco pico / media: `{human_size(rep.max_disk_bytes)} / {human_size(rep.avg_disk_bytes)}`",
+            "",
+            "🧩 **REFERENCIA PARA PELICAN**",
+            f"└ `{rec_ram:.1f} GiB RAM · {rec_cpu}% CPU · {rec_disk:.0f} GiB Disco`",
+            "",
+            "🕒 **ÚLTIMOS TRABAJOS**",
         ]
         for item in rep.recent:
             lines.append(
@@ -627,9 +638,13 @@ def register_admin_handlers(
             else max(1, min(12, int(getattr(config, "max_user_concurrent_jobs", 1) or 1)))
         )
         lines = [
-            f"👥 **Usuarios Autorizados ({len(users)})**",
+            "👥 **HYDROCOMPRESS · USUARIOS AUTORIZADOS**",
             f"`{DIVIDER}`",
-            f"*(Límite global por usuario: `{global_cap}`)*",
+            "🔐 **ACCESO Y CAPACIDAD**",
+            f"├ Usuarios registrados: `{len(users)}`",
+            f"└ Límite global por usuario: `{global_cap}`",
+            "",
+            "📋 **LISTADO DE USUARIOS**",
         ]
         rows: list[list[InlineKeyboardButton]] = []
         btn_pair: list[InlineKeyboardButton] = []

@@ -969,7 +969,7 @@ class HealthMonitor:
         results = self.get_last_results()
         alert_lbl = "ACTIVAS" if alerts_enabled else "DESACTIVADAS"
         if not results:
-            return "\\n".join([
+            return "\n".join([
                 "🩺 **HYDROCOMPRESS · ESTADO DE SALUD**",
                 f"`{DIVIDER}`",
                 "📊 **RESUMEN**",
@@ -1003,4 +1003,4 @@ class HealthMonitor:
             lines.append(f"{prefix} {icon} **{safe_code(res.label, 28)}:** `{safe_code(res.detail, 120)}`{lat}")
             if res.status != "ok" and res.hint:
                 lines.append(f"   ↳ _{safe_code(res.hint, 120)}_")
-        return "\\n".join(lines)
+        return "\n".join(lines)

@@ -7506,6 +7506,12 @@ def register_user_handlers(
             await _show_ls(query.message, uid, rel_path=arg, edit=True)
             return
 
+        if act == "refresh":
+            await query.answer()
+            ctx_sel = _get_ls_sel_ctx(uid)
+            await _show_ls(query.message, uid, rel_path=str(ctx_sel.get("rel_path") or ""), edit=True)
+            return
+
         if act == "parent":
             await query.answer()
             ctx_sel = _get_ls_sel_ctx(uid)

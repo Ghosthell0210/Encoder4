@@ -967,15 +967,35 @@ class HealthMonitor:
 
     def format_health_report(self, *, alerts_enabled: bool) -> str:
         results = self.get_last_results()
-        alert_lbl = "ON" if alerts_enabled else "OFF"
-        lines = [
-            "🩺 **Salud del Bot y Dominios** *(solo dueño)*",
-            f"`{DIVIDER}`",
-            f"├ **Alertas automáticas:** `{alert_lbl}` *(cada 5m sistema · 15m red)*",
-        ]
+        alert_lbl = "ACTIVAS" if alerts_enabled else "DESACTIVADAS"
         if not results:
-            lines.append("└ Aún no se han ejecutado comprobaciones. Pulsa **Comprobar ahora**.")
-            return "\n".join(lines)
+            return "\\n".join([
+                "🩺 **HYDROCOMPRESS · ESTADO DE SALUD**",
+                f"`{DIVIDER}`",
+                "📊 **RESUMEN**",
+                "└ ⚠️ Aún no se han ejecutado comprobaciones.",
+                "",
+                f"🔔 Alertas automáticas: `{alert_lbl}`",
+                "💡 Pulsa **Comprobar ahora** para iniciar el diagnóstico.",
+            ])
+        ok_count = sum(1 for item in results if item.status == "ok")
+        warn_count = sum(1 for item in results if item.status == "warn")
+        error_count = sum(1 for item in results if item.status not in {"ok", "warn"})
+        overall_icon = "❌" if error_count else ("⚠️" if warn_count else "✅")
+        overall_label = "Requiere atención" if error_count or warn_count else "Todo correcto"
+        lines = [
+            "🩺 **HYDROCOMPRESS · ESTADO DE SALUD**",
+            f"`{DIVIDER}`",
+            "📊 **RESUMEN DEL DIAGNÓSTICO**",
+            f"├ Estado general: {overall_icon} **{overall_label}**",
+            f"├ Comprobaciones: `{len(results)}`",
+            f"└ Correctas: `{ok_count}` · Avisos: `{warn_count}` · Errores: `{error_count}`",
+            "",
+            "🔔 **ALERTAS AUTOMÁTICAS**",
+            f"└ {alert_lbl} · Sistema cada 5 min · Red cada 15 min",
+            "",
+            "🔎 **COMPROBACIONES**",
+        ]
         for idx, res in enumerate(results):
             prefix = "└" if idx == len(results) - 1 else "├"
             icon = "✅" if res.status == "ok" else ("⚠️" if res.status == "warn" else "❌")
@@ -983,4 +1003,4 @@ class HealthMonitor:
             lines.append(f"{prefix} {icon} **{safe_code(res.label, 28)}:** `{safe_code(res.detail, 120)}`{lat}")
             if res.status != "ok" and res.hint:
                 lines.append(f"   ↳ _{safe_code(res.hint, 120)}_")
-        return "\n".join(lines)
+        return "\\n".join(lines)

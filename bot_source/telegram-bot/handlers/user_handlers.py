@@ -1852,7 +1852,7 @@ def register_user_handlers(
                 rem_sec = int(getattr(e, "ttl_remaining_sec", 0) or 0)
                 ttl_s = f" · ⏳ {max(1, (rem_sec + 3599) // 3600)}h" if (rem_sec > 0 and not e.is_pinned) else ""
                 detail_s = f"{human_size(e.size)}{ttl_s}"
-            list_lines.append(f"`{idx + 1:02d}` {pin_s}{icon} **{safe_code(e.name, 42)}**\n    <code>{detail_s}</code>")
+            list_lines.append(f"`{idx + 1:02d}` {pin_s}{icon} **{safe_code(e.name, 42)}**\n    `{detail_s}`")
 
         if not entries:
             if search_q or active_filter != "all":

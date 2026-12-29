@@ -427,7 +427,7 @@ def format_user_settings_card(
     ceiling_note = f"asignado · global: {global_user_cap}" if has_custom_cap else "global"
     send_lbl = "Documento" if send_as_document else "Video"
     canal_suffix = " (propio)" if has_personal_channel else ""
-    return "\\n".join(
+    return "\n".join(
         [
             "⚙️ **HYDROCOMPRESS · AJUSTES PERSONALES**",
             f"`{DIVIDER}`",

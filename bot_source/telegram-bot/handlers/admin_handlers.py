@@ -715,9 +715,13 @@ def register_admin_handlers(
         agent_on = bool(getattr(config, "agent_enabled", False) and getattr(config, "agent_webhook_url", ""))
         api_on = bool(getattr(config, "agent_api_enabled", False) and getattr(config, "agent_auth_secret", ""))
         lines = [
-            "🩺 **Diagnósticos e Incidentes**",
+            "🩺 **HYDROCOMPRESS · DIAGNÓSTICOS**",
             f"`{DIVIDER}`",
-            f"├ **Webhook:** `{'Activo' if agent_on else 'Local'}` · **API:** `{'ON' if api_on else 'OFF'}`",
+            "🔌 **SERVICIOS DEL AGENTE**",
+            f"├ Webhook: `{'🟢 ACTIVO' if agent_on else '⚪ LOCAL'}`",
+            f"└ API: `{'🟢 ON' if api_on else '⚪ OFF'}`",
+            "",
+            "📋 **INCIDENTES Y DIAGNÓSTICOS**",
         ]
         if incidents:
             lines.append("├ **Últimos incidentes:**")
@@ -742,15 +746,20 @@ def register_admin_handlers(
         summary = net_guard.get_net_guard().proxy_status_summary()
         if not summary["enabled"]:
             return (
-                "🌐 **Pool de Proxies Web: OFF** *(conexión directa)*\n"
+                "🌐 **HYDROCOMPRESS · PROXIES WEB**\n"
                 f"`{DIVIDER}`\n"
+                "⚪ **ESTADO:** DESACTIVADO · Conexión directa\n\n"
+                "⚙️ **COMANDOS**\n"
                 "├ `/proxy add http://user:pass@ip:puerto`\n"
                 "├ `/proxy set socks5://ip:1080,http://ip2:8080`\n"
                 "└ `/proxy test` · `/proxy off`"
             )
         lines = [
-            f"🌐 **Pool de Proxies Web ({summary['count']} configurado/s)**",
+            "🌐 **HYDROCOMPRESS · PROXIES WEB**",
             f"`{DIVIDER}`",
+            f"📊 **ESTADO:** `🟢 ACTIVOS · {summary['count']} CONFIGURADOS`",
+            "",
+            "🔌 **NODOS CONFIGURADOS**",
         ]
         for idx, item in enumerate(summary["proxies"], start=1):
             mark = "🟢" if item["is_active"] else ("⏸️" if item["in_cooldown"] else "⚪")

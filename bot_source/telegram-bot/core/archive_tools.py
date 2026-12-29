@@ -561,7 +561,7 @@ def resolve_workspace_path(workspace_root: Path, rel_path: str) -> Path:
     """Resuelve una ruta relativa dentro de workspace_root bloqueando path traversal."""
     root = workspace_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    clean_rel = (rel_path or "").strip().lstrip("/\\")
+    clean_rel = (rel_path or "").strip().replace("\\", "/").lstrip("/")
     candidate = (root / clean_rel).resolve()
     try:
         candidate.relative_to(root)

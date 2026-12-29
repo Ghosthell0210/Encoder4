@@ -2,8 +2,9 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg git p7zip-full unrar-free ca-certificates curl \
+RUN (sed -i 's/Components: main$/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true) \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg git p7zip-full unrar nodejs ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

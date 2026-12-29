@@ -234,6 +234,65 @@ def format_manga_chapters_caption(
     return "\n".join(lines)[:1020]
 
 
+def build_manga_home_keyboard(
+    details_id: str,
+    manga: SubmanhwaManga,
+    *,
+    save_to_server: bool = False,
+    search_id: str = "",
+    direct_chapter_idx: int | None = None,
+) -> InlineKeyboardMarkup:
+    total = len(manga.chapters)
+    rows: list[list[InlineKeyboardButton]] = []
+    if direct_chapter_idx is not None and 0 <= direct_chapter_idx < total:
+        short_lbl = _chapter_short_label(manga.chapters[direct_chapter_idx])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📥 Descargar {short_lbl} (.cbz)",
+                    callback_data=f"manga:ep:{details_id}:{direct_chapter_idx}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"📚 Ver Capítulos ({total})",
+                callback_data=f"manga:ch:{details_id}:0",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"📦 Descargar TODOS ({total} en ZIP)",
+                callback_data=f"manga:allzip:{details_id}",
+            ),
+            InlineKeyboardButton(
+                "⌨️ Rango Texto",
+                callback_data=f"manga:txt:{details_id}:0",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "💾 Destino: Servidor (/ls)" if save_to_server else "📥 Destino: Telegram",
+                callback_data=f"manga:dest:{details_id}:home:0",
+            )
+        ]
+    )
+    nav_row: list[InlineKeyboardButton] = []
+    if search_id:
+        nav_row.append(
+            InlineKeyboardButton("⬅️ Resultados", callback_data=f"manga:back_s:{search_id}")
+        )
+    nav_row.append(InlineKeyboardButton("🏠 Menú", callback_data="menu:home"))
+    nav_row.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"manga:close:{details_id}"))
+    rows.append(nav_row)
+    return InlineKeyboardMarkup(rows)
+
+
 def build_manga_chapters_keyboard(
     details_id: str,
     manga: SubmanhwaManga,

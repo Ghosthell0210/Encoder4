@@ -8018,6 +8018,10 @@ def register_user_handlers(
         if not ctx:
             await query.answer("Carpeta expirada. Envía el enlace nuevamente.", show_alert=True)
             return
+        ctx_owner = ctx.get("user_id")
+        if ctx_owner is not None and int(ctx_owner) != int(query.from_user.id) and int(query.from_user.id) != int(config.owner_id):
+            await query.answer("No tienes permiso para gestionar esta carpeta.", show_alert=True)
+            return
 
         folder: HostFolder = ctx["folder"]
 
@@ -8141,11 +8145,18 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^job:"))
     async def cb_job(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            await query.answer()
             return
         _, act, job_id = parts
+        uid = int(query.from_user.id)
+        job_owner = queue_mgr.get_job_owner_id(job_id)
+        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
+            await query.answer("No tienes permiso para modificar este trabajo.", show_alert=True)
+            return
         if act == "cancel":
             ok = queue_mgr.cancel_job(job_id)
             await query.answer("Cancelando trabajo..." if ok else "El trabajo ya terminó.")
@@ -8160,8 +8171,14 @@ def register_user_handlers(
             return
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            await query.answer()
             return
         _, act, job_id = parts
+        uid = int(query.from_user.id)
+        job_owner = queue_mgr.get_job_owner_id(job_id)
+        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
+            await query.answer("No tienes permiso para responder a este trabajo.", show_alert=True)
+            return
         if act == "skip":
             ok = queue_mgr.resolve_password_prompt_by_job(job_id, None)
             await query.answer("Omitiendo archivo comprimido..." if ok else "La espera ya terminó.")
@@ -8176,8 +8193,14 @@ def register_user_handlers(
             return
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            await query.answer()
             return
         _, act, job_id = parts
+        uid = int(query.from_user.id)
+        job_owner = queue_mgr.get_job_owner_id(job_id)
+        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
+            await query.answer("No tienes permiso para confirmar este trabajo.", show_alert=True)
+            return
         if act == "yes":
             ok = queue_mgr.resolve_low_disk_confirm_by_job(job_id, True)
             await query.answer("Confirmado: iniciando extracción con poco disco." if ok else "La solicitud ya expiró.")

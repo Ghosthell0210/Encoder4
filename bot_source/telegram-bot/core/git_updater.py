@@ -1052,6 +1052,11 @@ async def pull_from_github_detailed(
             ext_dir = tmp_dir / "extracted"
             ext_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path, "r") as zf:
+                ext_root = ext_dir.resolve()
+                for member in zf.infolist():
+                    target_path = (ext_root / member.filename).resolve()
+                    if not target_path.is_relative_to(ext_root):
+                        raise ValueError(f"Entrada ZIP insegura bloqueada: {member.filename}")
                 zf.extractall(ext_dir)
 
             sub_roots = list(ext_dir.iterdir())

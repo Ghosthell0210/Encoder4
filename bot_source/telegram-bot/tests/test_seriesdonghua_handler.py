@@ -221,6 +221,7 @@ class TestSeriesDonghuaHandler(unittest.TestCase):
             mock.patch.object(uploader, "is_animeyt_url", return_value=False),
             mock.patch.object(uploader, "identify_file_host", return_value=None),
             mock.patch.object(uploader, "_head_direct_url", side_effect=_fake_head),
+            mock.patch.object(uploader, "filter_available_download_options", new=mock.AsyncMock(side_effect=lambda opts, **_kw: (list(opts), 0, 0))),
             mock.patch.object(uploader, "ensure_ytdlp", return_value=None),
             mock.patch.object(uploader, "sniff_web_media", side_effect=_fake_sniff),
             tempfile.TemporaryDirectory() as td,

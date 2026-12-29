@@ -474,7 +474,7 @@ class FastTransferPool:
         def _consume_prog_task(task_obj: asyncio.Task[None]) -> None:
             pending_prog_tasks.discard(task_obj)
             if not task_obj.cancelled():
-                with contextlib.suppress(BaseException):
+                with contextlib.suppress(Exception):
                     task_obj.exception()
 
         def _schedule_progress(force: bool = False) -> None:
@@ -819,7 +819,7 @@ def _wrap_hydro_cb(
 
     def _consume_fut(fut: Any) -> None:
         if not fut.cancelled():
-            with contextlib.suppress(BaseException):
+            with contextlib.suppress(Exception):
                 fut.exception()
 
     async def _progress(current: int, total: int) -> None:

@@ -987,7 +987,22 @@ def _extract_deb_to_dir(deb_path: Path, dest_dir: Path, bin_dir: Path | None = N
             for inner in tmp_ex.glob("data.tar*"):
                 if inner.suffix == ".tar" or str(inner).endswith((".tar.gz", ".tar.xz", ".tar.bz2")):
                     with tarfile.open(inner, mode="r:*") as tf:
-                        tf.extractall(dest_dir)
+                        dest_root = dest_dir.resolve()
+                        safe_members = []
+                        for member in tf.getmembers():
+                            target_path = (dest_root / member.name).resolve()
+                            if not target_path.is_relative_to(dest_root):
+                                raise ValueError(f"Entrada TAR insegura bloqueada: {member.name}")
+                            if member.issym() or member.islnk():
+                                link_raw = member.linkname or ""
+                                if link_raw.startswith("/"):
+                                    link_target = (dest_root / link_raw.lstrip("/")).resolve()
+                                else:
+                                    link_target = (target_path.parent / link_raw).resolve()
+                                if not link_target.is_relative_to(dest_root):
+                                    raise ValueError(f"Enlace TAR inseguro bloqueado: {member.name}")
+                            safe_members.append(member)
+                        tf.extractall(dest_dir, members=safe_members)
                     return True
                 subprocess.run([seven_z, "x", "-y", f"-o{dest_dir}", str(inner)], capture_output=True, timeout=60)
                 return True

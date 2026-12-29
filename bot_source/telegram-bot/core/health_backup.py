@@ -46,6 +46,11 @@ def sanitize_url_for_log(url: str) -> str:
     if not raw:
         return ""
     masked = mask_url_credentials(raw)
+    if "://" not in masked and (
+        any(ch.isspace() for ch in masked)
+        or (("[" in masked or "]" in masked) and not masked.startswith("["))
+    ):
+        return masked
     try:
         parsed = urlparse(masked if "://" in masked else f"https://{masked}")
         if not parsed.hostname:

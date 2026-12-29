@@ -504,8 +504,6 @@ def resolve_host_doh_sync(hostname: str) -> list[str]:
 
     ips: list[str] = []
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
 
     providers = (
         (f"https://1.1.1.1/dns-query?name={clean_host}&type=A", {"Accept": "application/dns-json", "Host": "cloudflare-dns.com"}),

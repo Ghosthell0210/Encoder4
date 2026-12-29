@@ -4301,7 +4301,7 @@ def register_user_handlers(
                 "ranking", "top", "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "lsmodo", "pack", "zip", "rar", "7z", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
-                "seturl", "setduckdns", "webapptls", "tasas", "eltoque", "settasas",
+                "seturl", "setduckdns", "webapptls",
                 "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy", "setytcookies", "ytcookies",
             ]
         )

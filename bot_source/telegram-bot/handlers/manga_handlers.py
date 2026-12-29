@@ -836,11 +836,18 @@ def register_manga_handlers(
 
         awaiting_manga_search_users.add(uid)
         await message.reply_text(
-            "📖 <b>Buscador de Manga / Manhwa (SubManhwa + Olympus)</b>\n"
+            "📖 <b>HYDROCOMPRESS · BUSCADOR DE MANGA</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Envíame ahora el <b>nombre del manga/manhwa</b> o pega un enlace de "
-            "<code>submanhwa.com</code> u <code>olympusbiblioteca.com</code>.\n"
-            "• Descarga capítulos sueltos en <code>.cbz</code> o todos juntos en <code>.zip</code>.",
+            "🌐 <b>FUENTES</b>\n"
+            "├ SubManhwa\n"
+            "└ Olympus Biblioteca\n\n"
+            "🔎 <b>QUÉ PUEDES ENVIAR</b>\n"
+            "├ Nombre del manga o manhwa\n"
+            "└ Enlace de <code>submanhwa.com</code> u <code>olympusbiblioteca.com</code>\n\n"
+            "📦 <b>FORMATOS</b>\n"
+            "├ Capítulos individuales: <code>.cbz</code>\n"
+            "└ Descarga conjunta: <code>.zip</code>\n\n"
+            "📩 Envía tu consulta o pulsa Cancelar para salir.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [

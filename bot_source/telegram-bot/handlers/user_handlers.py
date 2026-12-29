@@ -1826,23 +1826,17 @@ def register_user_handlers(
             logger.warning("No se pudo consultar espacio libre en disco para /ls: %s", exc)
 
         loc = f"/{rel_path}" if rel_path else "/"
-        cap_txt = "ON (todo se guarda aquí)" if capture_on else "OFF (solo no-videos)"
+        cap_txt = "🟢 ACTIVADA · todo se guarda aquí" if capture_on else "⚪ DESACTIVADA · solo no-videos"
         flt_labels = {"all": "Todo", "video": "Videos", "archive": "Archivos", "dir": "Carpetas", "other": "Otros"}
-        sort_labels = {"name": "Nombre", "size": "Tamaño ↓", "date": "Fecha ↓"}
-        meta_line = (
-            f"├ **Vista:** `{flt_labels.get(active_filter, active_filter)}` · "
-            f"**Orden:** `{sort_labels.get(sort_by, sort_by)}`"
-        )
-        if search_q:
-            meta_line += f" · **Búsq:** `{safe_code(search_q, 24)}`"
-        meta_line += "\n"
+        sort_labels = {"name": "Nombre ↑", "size": "Tamaño ↓", "date": "Fecha ↓"}
 
         extra_sel = ""
         if select_mode:
             sel_b, sel_f = measure_workspace_items(config.workspace_dir, sorted(selected_rels))
             extra_sel = (
-                f"├ **Modo selección:** `ACTIVO`\n"
-                f"├ **Marcados:** `{len(selected_rels)}` (`{sel_f}` archivo(s) · `{human_size(sel_b)}`)\n"
+                "\n\n🟦 **SELECCIÓN ACTIVA**\n"
+                f"├ Marcados: `{len(selected_rels)}` elemento(s)\n"
+                f"└ Contenido: `{sel_f}` archivo(s) · `{human_size(sel_b)}`"
             )
 
         start_idx = cur_page * eff_size
@@ -1851,35 +1845,51 @@ def register_user_handlers(
         for idx in range(start_idx, end_idx):
             e = entries[idx]
             icon = "📁" if e.is_dir else ("🗜️" if e.is_archive else ("🎬" if e.is_video else "📄"))
-            pin_s = "📌" if getattr(e, "is_pinned", False) else ""
+            pin_s = "📌 " if getattr(e, "is_pinned", False) else ""
             if e.is_dir:
-                detail_s = "carpeta"
+                detail_s = "Carpeta"
             else:
                 rem_sec = int(getattr(e, "ttl_remaining_sec", 0) or 0)
-                ttl_s = f" · ⏳{max(1, (rem_sec + 3599) // 3600)}h" if (rem_sec > 0 and not e.is_pinned) else ""
+                ttl_s = f" · ⏳ {max(1, (rem_sec + 3599) // 3600)}h" if (rem_sec > 0 and not e.is_pinned) else ""
                 detail_s = f"{human_size(e.size)}{ttl_s}"
-            list_lines.append(f"`{idx + 1}.` {pin_s}{icon} `{safe_code(e.name, 42)}` — {detail_s}")
+            list_lines.append(f"`{idx + 1:02d}` {pin_s}{icon} **{safe_code(e.name, 42)}**\n    <code>{detail_s}</code>")
 
         if not entries:
             if search_q or active_filter != "all":
-                list_block = "\n\n_Sin coincidencias con el filtro o búsqueda actual._"
+                list_block = "\n\n🔎 **Sin resultados**\n_No hay coincidencias con el filtro o la búsqueda actual._"
             else:
-                list_block = "\n\n_Esta carpeta está vacía._"
+                list_block = "\n\n📂 **Esta carpeta está vacía**\n_Los archivos y subcarpetas aparecerán aquí cuando estén disponibles._"
         else:
-            list_block = "\n\n" + "\n".join(list_lines)
+            list_block = "\n\n📂 **CONTENIDO**\n" + "\n".join(list_lines)
 
         banner_block = f"{status_banner}\n`{DIVIDER}`\n" if status_banner else ""
+        storage_block = (
+            f"💾 **ALMACENAMIENTO DEL WORKSPACE**\n"
+            f"├ Total: `{human_size(ws_total_bytes)}` · `{ws_total_files}` archivo(s)\n"
+            f"└ En esta carpeta: `{human_size(total_dir_bytes)}`"
+        )
+        if disk_line:
+            storage_block += "\n" + disk_line.rstrip("\n").replace("├ **Disco (límite bot):**", "📊 **Disco del bot:**").replace("├ **Disco:**", "📊 **Disco:**")
+        meta_bits = [
+            f"Vista: `{flt_labels.get(active_filter, active_filter)}`",
+            f"Orden: `{sort_labels.get(sort_by, sort_by)}`",
+        ]
+        if search_q:
+            meta_bits.append(f"Búsqueda: `{safe_code(search_q, 24)}`")
         text = (
             f"{banner_block}"
-            f"📁 **Explorador Workspace (`/ls`)**\n"
+            f"📁 **WORKSPACE EXPLORER**  ·  `/ls`\n"
             f"`{DIVIDER}`\n"
-            f"├ **Ruta:** `{safe_code(loc, 80)}` · **Ítems:** `{len(entries)}/{len(all_entries)}` (📌 `{pinned_cnt}`)\n"
-            f"├ **Carpeta:** `{human_size(total_dir_bytes)}` · **Total /ls:** `{human_size(ws_total_bytes)}` (`{ws_total_files}` arch.)\n"
-            f"{disk_line}"
-            f"{meta_line}"
-            f"├ **Captura:** `{cap_txt}`\n"
+            f"📍 **UBICACIÓN ACTUAL**\n"
+            f"`{safe_code(loc, 100)}`\n"
+            f"├ Elementos visibles: `{len(entries)}` / `{len(all_entries)}`\n"
+            f"└ Fijados en esta carpeta: `{pinned_cnt}`\n\n"
+            f"{storage_block}\n\n"
+            f"⚙️ **PREFERENCIAS**\n"
+            f"├ {' · '.join(meta_bits)}\n"
+            f"├ Captura: `{cap_txt}`\n"
+            f"└ Auto-borrado: `48 horas` · 📌 protege los fijados"
             f"{extra_sel}"
-            f"└ **Auto-borrado:** `48h` (usa 📌 para fijar)"
             f"{list_block}"
         )
         kb = build_ls_keyboard(

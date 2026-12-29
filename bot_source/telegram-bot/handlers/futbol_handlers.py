@@ -1832,8 +1832,12 @@ def register_futbol_handlers(
             if len(parts) < 3:
                 cur = await _get_futbol_domain()
                 await message.reply_text(
-                    f"🌐 Dominio actual de Fútbol Libre: <code>{html.escape(cur)}</code>\n"
-                    "Uso: <code>/futbol dominio https://nuevo-dominio</code>",
+                    f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🌐 <b>DOMINIO ACTUAL</b>\n"
+                    f"<code>{html.escape(cur)}</code>\n\n"
+                    "⚙️ <b>CAMBIAR DOMINIO</b>\n"
+                    "<code>/futbol dominio https://nuevo-dominio</code>",
                     parse_mode=ParseMode.HTML,
                 )
                 return
@@ -1841,13 +1845,19 @@ def register_futbol_handlers(
                 norm_dom = normalize_futbol_domain(parts[2])
             except ValueError as exc:
                 await message.reply_text(
-                    f"⚠️ Dominio inválido: <code>{html.escape(str(exc))}</code>",
+                    f"🔴 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚠️ <b>DOMINIO NO VÁLIDO</b>\n"
+                    f"<code>{html.escape(str(exc))}</code>",
                     parse_mode=ParseMode.HTML,
                 )
                 return
             await db.set_setting("futbol_domain", norm_dom)
             await message.reply_text(
-                f"✅ Dominio de Fútbol Libre actualizado a: <code>{html.escape(norm_dom)}</code>",
+                f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🌐 <b>DOMINIO ACTUALIZADO</b>\n"
+                f"<code>{html.escape(norm_dom)}</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -1962,15 +1972,22 @@ def register_futbol_handlers(
             if len(parts) < 3:
                 cur_tz = await _get_futbol_tz()
                 await message.reply_text(
-                    f"🕒 Zona horaria actual: <code>{html.escape(cur_tz)}</code>\n"
-                    "Uso: <code>/futbol tz America/Caracas</code>",
+                    f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🕒 <b>ZONA HORARIA ACTUAL</b>\n"
+                    f"<code>{html.escape(cur_tz)}</code>\n\n"
+                    "⚙️ <b>CAMBIAR ZONA HORARIA</b>\n"
+                    "<code>/futbol tz America/Caracas</code>",
                     parse_mode=ParseMode.HTML,
                 )
                 return
             new_tz = parts[2].strip()
             await db.set_setting("futbol_tz", new_tz)
             await message.reply_text(
-                f"✅ Zona horaria de Fútbol Libre actualizada a: <code>{html.escape(new_tz)}</code>",
+                f"🟢 <b>HYDROCOMPRESS · FÚTBOL</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🕒 <b>ZONA HORARIA ACTUALIZADA</b>\n"
+                f"<code>{html.escape(new_tz)}</code>",
                 parse_mode=ParseMode.HTML,
             )
             return

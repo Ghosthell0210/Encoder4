@@ -7500,8 +7500,35 @@ def register_user_handlers(
                 return
 
         if act == "open":
-            await _show_ls(query.message, uid, rel_path=arg, edit=True)
+            # Confirmar el callback antes de listar: Telegram invalida consultas
+            # que permanecen pendientes mientras se calcula la vista.
             await query.answer()
+            await _show_ls(query.message, uid, rel_path=arg, edit=True)
+            return
+
+        if act == "parent":
+            await query.answer()
+            ctx_sel = _get_ls_sel_ctx(uid)
+            current_rel = str(ctx_sel.get("rel_path") or "")
+            parent_rel = current_rel.rsplit("/", 1)[0] if "/" in current_rel else ""
+            await _show_ls(query.message, uid, rel_path=parent_rel, edit=True)
+            return
+
+        if act == "openidx":
+            await query.answer()
+            state_rel, state_entries = pending_ls_state.get(uid, ("", []))
+            try:
+                entry_idx = int(arg)
+            except (TypeError, ValueError):
+                entry_idx = -1
+            if entry_idx < 0 or entry_idx >= len(state_entries):
+                await safe_reply_text(query.message, "⚠️ Esta vista de /ls expiró. Ejecuta /ls de nuevo.")
+                return
+            target_entry = state_entries[entry_idx]
+            if not target_entry.is_dir:
+                await safe_reply_text(query.message, "⚠️ La carpeta ya no está disponible. Actualiza /ls.")
+                return
+            await _show_ls(query.message, uid, rel_path=target_entry.rel_path, edit=True)
             return
 
         if act == "tokpack":

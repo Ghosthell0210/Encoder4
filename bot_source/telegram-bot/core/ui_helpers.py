@@ -1780,7 +1780,7 @@ def build_ls_keyboard(
         nav_top = [InlineKeyboardButton(f"⇅ {sort_lbl}", callback_data="ls:sort")]
         if rel_path:
             parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
-            nav_top.append(InlineKeyboardButton("⬆️ Subir", callback_data=f"ls:open:{parent}"))
+            nav_top.append(InlineKeyboardButton("⬆️ Subir", callback_data="ls:parent"))
             if "/" in str(rel_path):
                 nav_top.append(InlineKeyboardButton("⌂ Raíz", callback_data="ls:open:"))
         rows.append(nav_top)
@@ -1812,7 +1812,7 @@ def build_ls_keyboard(
         if entry.is_dir:
             rows.append(
                 [
-                    InlineKeyboardButton(label_main, callback_data=f"ls:open:{entry.rel_path}"),
+                    InlineKeyboardButton(label_main, callback_data=f"ls:openidx:{idx}"),
                     InlineKeyboardButton("⚙️", callback_data=f"ls:item:{idx}"),
                     InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
                 ]

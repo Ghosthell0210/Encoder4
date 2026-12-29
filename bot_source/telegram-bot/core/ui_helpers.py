@@ -419,34 +419,37 @@ def format_user_settings_card(
     ls_capture_mode: bool = False,
     has_personal_channel: bool = False,
 ) -> str:
-    """Tarjeta limpia de preferencias personales y límites del usuario."""
+    """Panel de preferencias personales con jerarquía visual uniforme."""
     pos_labels = {"tl": "Arriba Izq.", "tr": "Arriba Der.", "bl": "Abajo Izq.", "br": "Abajo Der."}
     wm_pos_lbl = pos_labels.get((watermark_pos or "br").lower(), watermark_pos or "br")
     wm_lbl = f"{safe_code(watermark_text, 28)} ({wm_pos_lbl})" if watermark_text else "Desactivada"
     conc_note = "estricto en orden" if eff_conc == 1 else "estricto simultáneo"
     ceiling_note = f"asignado · global: {global_user_cap}" if has_custom_cap else "global"
     send_lbl = "Documento" if send_as_document else "Video"
-    ls_cap_lbl = "Activado" if ls_capture_mode else "Desactivado"
     canal_suffix = " (propio)" if has_personal_channel else ""
-    return "\n".join(
+    return "\\n".join(
         [
-            "⚙️ **Mis Ajustes y Límites · HydroCompress**",
+            "⚙️ **HYDROCOMPRESS · AJUSTES PERSONALES**",
             f"`{DIVIDER}`",
-            f"├ **Subidas simultáneas:** `{eff_conc} / {user_ceiling}` *({conc_note})*",
-            f"├ **Techo permitido:** `{user_ceiling}` *({ceiling_note})*",
-            f"├ **Tus trabajos ahora:** `{active_jobs} activo(s) · {pending_jobs} en cola`",
-            f"├ **Modo de envío:** `{send_lbl}`",
-            f"├ **Modo Lotes (`/auto`):** `{'Activado' if auto_mode else 'Desactivado'}`",
-            f"├ **Captura `/ls`:** `{ls_cap_lbl}`",
-            f"├ **Canal destino (`/canal`):** `{safe_code(canal_label, 32)}`{canal_suffix}",
-            f"├ **Vigilancia (`/canales`):** `{watched_count} seguimientos`",
-            f"├ **Miniatura (`/setthumb`):** `{'Personalizada' if has_thumb else 'Automática'}`",
-            f"└ **Marca de agua:** `{wm_lbl}`",
+            "📊 **CAPACIDAD Y ACTIVIDAD**",
+            f"├ Simultáneas: `{eff_conc} / {user_ceiling}` *({conc_note})*",
+            f"├ Límite permitido: `{user_ceiling}` *({ceiling_note})*",
+            f"└ Trabajos: `{active_jobs} activos · {pending_jobs} en cola`",
             "",
-            "*(El límite elegido es estricto: con `1` tus archivos salen en orden FIFO uno tras otro.)*",
+            "⚙️ **PREFERENCIAS**",
+            f"├ Envío: `{send_lbl}`",
+            f"├ Modo Lotes (/auto): `{'🟢 ACTIVADO' if auto_mode else '⚪ DESACTIVADO'}`",
+            f"├ Captura (/ls): `{'🟢 ACTIVADA' if ls_capture_mode else '⚪ DESACTIVADA'}`",
+            f"└ Canal destino (/canal): `{safe_code(canal_label, 32)}`{canal_suffix}",
+            "",
+            "🧩 **PERSONALIZACIÓN Y VIGILANCIA**",
+            f"├ Canales seguidos: `{watched_count}`",
+            f"├ Miniatura: `{'Personalizada' if has_thumb else 'Automática'}`",
+            f"└ Marca de agua: `{wm_lbl}`",
+            "",
+            "💡 _Con límite 1, los archivos se procesan en orden FIFO, uno tras otro._",
         ]
     )
-
 
 def build_user_settings_keyboard(
     *,

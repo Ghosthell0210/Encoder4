@@ -1355,12 +1355,18 @@ def register_futbol_handlers(
                 "Pulsa <b>➕ Añadir favorito</b> o usa <code>/futbol fav Real Madrid</code>."
             )
         else:
+            enabled_count = sum(1 for fav in favs if fav.enabled)
+            lines.extend([
+                f"📌 <b>FAVORITOS · {len(favs)}</b>",
+                f"🟢 Activos: <b>{enabled_count}</b>  ·  ⏸ Pausados: <b>{len(favs) - enabled_count}</b>",
+                "━━━━━━━━━━━━━━━━━━━━",
+            ])
             for f in favs[:10]:
                 state_ic = "🟢" if f.enabled else "⏸"
                 act_lbl = ACTION_LABELS.get(f.action, f.action)
                 lines.append(
-                    f"{state_ic} <b>{html.escape(f.keyword)}</b> · "
-                    f"<code>{f.lead_minutes}m</code> · <code>{html.escape(act_lbl)}</code>"
+                    f"{state_ic} <b>{html.escape(f.keyword)}</b>\n"
+                    f"   └ <code>{f.lead_minutes} min</code> · <code>{html.escape(act_lbl)}</code>"
                 )
                 rows.append([
                     InlineKeyboardButton(
@@ -1416,6 +1422,18 @@ def register_futbol_handlers(
                 "skipped_conflict": "⚠️",
                 "failed": "❌",
             }
+            status_counts = {
+                key: sum(1 for schedule in scheds if schedule.status == key)
+                for key in st_icons
+            }
+            lines.extend([
+                f"📋 <b>RESUMEN · {len(scheds)}</b>",
+                f"⏳ Pendientes: <b>{status_counts['pending']}</b>  ·  🔔 Avisados: <b>{status_counts['reminded']}</b>",
+                f"▶️ En curso: <b>{status_counts['running']}</b>  ·  ⚠️ Conflictos: <b>{status_counts['skipped_conflict']}</b>",
+                f"❌ Fallidos: <b>{status_counts['failed']}</b>",
+                "━━━━━━━━━━━━━━━━━━━━",
+                "🗓 <b>PRÓXIMOS EVENTOS</b>",
+            ])
             for sc in scheds[:10]:
                 ic = st_icons.get(sc.status, "•")
                 when_txt = format_local_time_hm(sc.start_ts, target_tz)

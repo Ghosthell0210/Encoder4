@@ -340,7 +340,6 @@ class BotConfig:
 
     large_file_uploader: str = "split"
     gofile_token: str = ""
-    eltoque_api_token: str = ""
     public_download_base_url: str = ""
     direct_link_host: str = "0.0.0.0"
     direct_link_port: int = 8080
@@ -549,7 +548,6 @@ class BotConfig:
             default_access_mode=access_mode,
             large_file_uploader=uploader,
             gofile_token=_env_str("GOFILE_TOKEN"),
-            eltoque_api_token=_env_str("ELTOQUE_API_TOKEN"),
             public_download_base_url=public_base_url,
             direct_link_host=_env_str("DIRECT_LINK_HOST", "0.0.0.0"),
             direct_link_port=dl_port,
@@ -682,6 +680,3 @@ def apply_runtime_settings_to_config(config: BotConfig, settings: dict[str, str]
         except ValueError:
             pass
 
-    raw_eltoque = str(settings.get("eltoque_api_token", "") or "").strip()
-    if raw_eltoque:
-        config.eltoque_api_token = raw_eltoque

@@ -368,16 +368,25 @@ def register_user_handlers(
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
     # Reutiliza el uso global del Workspace al navegar por /ls; evita un os.walk completo por cada carpeta.
     ls_usage_cache: dict[str, Any] = {"checked_at": 0.0, "bytes": 0, "files": 0}
+    ls_usage_lock = asyncio.Lock()
 
     async def _get_ls_workspace_usage() -> tuple[int, int]:
         now = time.monotonic()
         if now - float(ls_usage_cache["checked_at"]) < 15.0:
             return int(ls_usage_cache["bytes"]), int(ls_usage_cache["files"])
-        # No bloquear el event loop mientras se inspecciona el Workspace completo.
-        usage = await asyncio.to_thread(get_workspace_usage_bytes, config.workspace_dir)
-        ls_usage_cache["bytes"], ls_usage_cache["files"] = usage
-        ls_usage_cache["checked_at"] = time.monotonic()
-        return usage
+
+        # Evita que varias aperturas simultáneas de /ls repitan el mismo recorrido.
+        async with ls_usage_lock:
+            # Otra petición pudo actualizar la caché mientras esperábamos el lock.
+            now = time.monotonic()
+            if now - float(ls_usage_cache["checked_at"]) < 15.0:
+                return int(ls_usage_cache["bytes"]), int(ls_usage_cache["files"])
+
+            # No bloquear el event loop mientras se inspecciona el Workspace completo.
+            usage = await asyncio.to_thread(get_workspace_usage_bytes, config.workspace_dir)
+            ls_usage_cache["bytes"], ls_usage_cache["files"] = usage
+            ls_usage_cache["checked_at"] = time.monotonic()
+            return usage
     pending_ls_select: dict[int, dict[str, Any]] = {}
     pending_ls_pack_results: dict[str, dict[str, Any]] = {}
     pending_ls_extract: dict[str, dict[str, Any]] = {}

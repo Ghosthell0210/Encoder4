@@ -354,25 +354,39 @@ def format_home_card(
     canal_label: str = "Este chat",
     session_label: str = "Desconectada",
 ) -> str:
-    """Tarjeta compacta de bienvenida y centro de control para /start."""
-    auto_badge = "ON" if auto_mode else "OFF"
+    """Panel principal de /start con la misma jerarquía visual del explorador /ls."""
     if active_count or pending_count:
         queue_badge = f"{active_count}/{concurrency_limit} activos · {pending_count} en espera"
+        queue_state = "🟡 EN PROCESO"
     else:
-        queue_badge = "Libre (0 en curso)"
+        queue_badge = "Libre · 0 en curso"
+        queue_state = "🟢 LIBRE"
 
-    role_hdr = "👑 **HydroCompress 4.0 · Centro de Control**" if is_owner else "🌊 **HydroCompress 4.0**"
-    lines = [
-        role_hdr,
-        f"`{DIVIDER}`",
-        "Envía **videos**, **archivos**, **enlaces**, **torrents** o explora el catálogo:",
-        "",
-        f"├ **Cola:** `{queue_badge}`",
-        f"├ **Destino (`/canal`):** `{safe_code(canal_label, 32)}`",
-        f"├ **Cuenta 4 GB:** `{safe_code(session_label, 32)}`",
-        f"└ **Modo Lotes:** `{auto_badge}`",
-    ]
-    return "\n".join(lines)
+    auto_badge = "🟢 ACTIVADO" if auto_mode else "⚪ DESACTIVADO"
+    session_text = safe_code(session_label, 32)
+    session_state = "🟢 VINCULADA" if session_label and session_label.lower() not in {"desconectada", "no vinculada", "sin vincular"} else "⚪ NO VINCULADA"
+    role_hdr = "👑 **HYDROCOMPRESS 4.0 · CENTRO DE CONTROL**" if is_owner else "🌊 **HYDROCOMPRESS 4.0**"
+
+    return "\\n".join(
+        [
+            role_hdr,
+            f"`{DIVIDER}`",
+            "📍 **PANEL PRINCIPAL**",
+            "Envía videos, archivos, enlaces, torrents o explora el catálogo.",
+            "",
+            "📊 **ESTADO DE TRABAJOS**",
+            f"├ Cola: `{queue_badge}`",
+            f"└ Estado: `{queue_state}`",
+            "",
+            "⚙️ **CONFIGURACIÓN**",
+            f"├ Destino (/canal): `{safe_code(canal_label, 32)}`",
+            f"├ Cuenta 4 GB: `{session_text}` · {session_state}",
+            f"└ Modo Lotes (/auto): `{auto_badge}`",
+            "",
+            "🧭 **ACCESO RÁPIDO**",
+            "Usa los botones del menú para abrir herramientas, ajustes y catálogo.",
+        ]
+    )
 
 
 def build_search_prompt_keyboard(cancel_cb: str = "menu:cancel_input") -> InlineKeyboardMarkup:

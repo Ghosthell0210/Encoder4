@@ -3632,20 +3632,25 @@ def register_user_handlers(
         page_items = filtered[start : start + per_page]
         type_lbl = {"all": "Todo", "movies": "Películas", "tvshows": "Series", "animes": "Animes"}.get(active_filter, "Todo")
         lines = [
-            f"🔎 **Buscador CompucaliTV**",
+            "🔎 **HYDROCOMPRESS · BUSCADOR COMPUCALI**",
             f"`{DIVIDER}`",
-            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-            f"├ **Filtro:** `{type_lbl}` · **Resultados:** `{total}`",
-            "└ **Selecciona un título para ver calidades y descargar:**",
+            "🎯 **CONSULTA**",
+            f"├ Término: `{safe_code(query_text, 48)}`",
+            f"└ Filtro: `{type_lbl}` · Resultados: `{total}`",
+            "",
+            "📚 **RESULTADOS DISPONIBLES**",
         ]
+        if not page_items:
+            lines.append("└ _No hay resultados en esta página._")
         for idx, item in enumerate(page_items, start=start + 1):
             meta_parts = []
             if item.rating and item.rating != "0":
                 meta_parts.append(f"⭐ {item.rating}")
             if item.runtime_min > 0:
                 meta_parts.append(f"{item.runtime_min}m")
-            meta_s = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`{meta_s}")
+            meta_s = f" · {' · '.join(meta_parts)}" if meta_parts else ""
+            lines.append(f"• `{idx}.` **{safe_code(item.title, 52)}**{meta_s}")
+        lines.append(f"\n📄 _Página {safe_page + 1}/{total_pages}. Selecciona un título para ver sus opciones._")
         return "\n".join(lines)
 
     async def _run_compucali_search(message: Message, query_text: str) -> None:
@@ -3704,33 +3709,30 @@ def register_user_handlers(
         page_items = filtered[start : start + per_page]
         src_lbl = {
             "all": "Todo (Cine, Series, Anime, Donghuas y Manga)",
-            "compucalitv": "CompucaliTV",
-            "mega_mkv": "Mega-MKV",
-            "gatonplay": "Gatonplay",
-            "animeyt": "AnimeYT",
-            "animeflv": "AnimeFLV",
-            "lacartoons": "LACartoons",
-            "submanhwa": "SubManhwa",
-            "olympus": "Olympus",
-            "donghuas": "Donghuas (3 webs)",
-            "seriesdonghua": "SeriesDonghua",
-            "donghualife": "DonghuaLife",
-            "xiansear": "Xiansear",
+            "compucalitv": "CompucaliTV", "mega_mkv": "Mega-MKV", "gatonplay": "Gatonplay",
+            "animeyt": "AnimeYT", "animeflv": "AnimeFLV", "lacartoons": "LACartoons",
+            "submanhwa": "SubManhwa", "olympus": "Olympus", "donghuas": "Donghuas (3 webs)",
+            "seriesdonghua": "SeriesDonghua", "donghualife": "DonghuaLife", "xiansear": "Xiansear",
         }.get(active_source, "Todo")
         lines = [
-            "🔎 **Buscador Unificado**",
+            "🔎 **HYDROCOMPRESS · BUSCADOR UNIFICADO**",
             f"`{DIVIDER}`",
-            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-            f"├ **Fuente:** `{src_lbl}` · **Resultados:** `{total}`",
-            "└ **Selecciona un título para ver calidades o capítulos:**",
+            "🎯 **CONSULTA Y FUENTE**",
+            f"├ Término: `{safe_code(query_text, 48)}`",
+            f"└ Fuente: `{src_lbl}` · Resultados: `{total}`",
+            "",
+            "📚 **RESULTADOS DISPONIBLES**",
         ]
+        if not page_items:
+            lines.append("└ _No hay resultados en esta página._")
         for idx, item in enumerate(page_items, start=start + 1):
             meta_parts: list[str] = [item.site_label]
             if item.year:
                 meta_parts.append(item.year)
             if item.rating and item.rating != "0":
                 meta_parts.append(f"⭐ {item.rating}")
-            lines.append(f"`{idx}.` {item.site_badge} `{safe_code(item.title, 48)}` ({' · '.join(meta_parts)})")
+            lines.append(f"• `{idx}.` {item.site_badge} **{safe_code(item.title, 48)}** · {' · '.join(meta_parts)}")
+        lines.append(f"\n📄 _Página {safe_page + 1}/{total_pages}. Selecciona un título para abrir su ficha._")
         return "\n".join(lines)
 
     async def _run_unified_search(
@@ -3854,18 +3856,18 @@ def register_user_handlers(
         safe_page = max(0, min(page, total_pages - 1))
         start = safe_page * per_page
         page_items = filtered[start : start + per_page]
-        src_lbl = {
-            "all": "AnimeYT + AnimeFLV",
-            "animeyt": "AnimeYT",
-            "animeflv": "AnimeFLV",
-        }.get(active_source, "AnimeYT + AnimeFLV")
+        src_lbl = {"all": "AnimeYT + AnimeFLV", "animeyt": "AnimeYT", "animeflv": "AnimeFLV"}.get(active_source, "AnimeYT + AnimeFLV")
         lines = [
-            "🌸 **Buscador Anime**",
+            "🌸 **HYDROCOMPRESS · BUSCADOR DE ANIME**",
             f"`{DIVIDER}`",
-            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-            f"├ **Fuente:** `{src_lbl}` · **Resultados:** `{total}`",
-            "└ **Selecciona un anime para ver episodios y descargar:**",
+            "🎯 **CONSULTA Y FUENTE**",
+            f"├ Término: `{safe_code(query_text, 48)}`",
+            f"└ Fuente: `{src_lbl}` · Resultados: `{total}`",
+            "",
+            "🍥 **ANIMES DISPONIBLES**",
         ]
+        if not page_items:
+            lines.append("└ _No hay resultados en esta página._")
         for idx, item in enumerate(page_items, start=start + 1):
             src = getattr(item, "source_site", "animeyt")
             badge = getattr(item, "site_badge", "") or ("🍥" if src == "animeflv" else "🌸")
@@ -3877,8 +3879,8 @@ def register_user_handlers(
                 meta_parts.append("Serie")
             if getattr(item, "year", ""):
                 meta_parts.append(str(item.year))
-            meta_s = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"`{idx}.` {badge} `{safe_code(item.title, 48)}`{meta_s}")
+            lines.append(f"• `{idx}.` {badge} **{safe_code(item.title, 48)}** · {' · '.join(meta_parts)}")
+        lines.append(f"\n📄 _Página {safe_page + 1}/{total_pages}. Selecciona un anime para ver sus episodios._")
         return "\n".join(lines)
 
     async def _run_anime_search(message: Message, query_text: str) -> None:
@@ -4001,26 +4003,25 @@ def register_user_handlers(
         safe_page = max(0, min(page, total_pages - 1))
         start = safe_page * per_page
         page_items = filtered[start : start + per_page]
-        store_lbl = {
-            "all": "Uptodown + APKPure",
-            "uptodown": "🟢 Uptodown",
-            "apkpure": "🔵 APKPure",
-        }.get(active_store, "Uptodown + APKPure")
+        store_lbl = {"all": "Uptodown + APKPure", "uptodown": "Uptodown", "apkpure": "APKPure"}.get(active_store, "Uptodown + APKPure")
         lines = [
-            "📱 **Buscador de APKs y XAPKs**",
+            "📱 **HYDROCOMPRESS · BUSCADOR DE APLICACIONES**",
             f"`{DIVIDER}`",
-            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-            f"├ **Tienda:** `{store_lbl}` · **Resultados:** `{total}`",
-            "└ **Elige una app para ver su icono, versión, tamaño y paquete:**",
+            "🎯 **CONSULTA Y TIENDAS**",
+            f"├ Término: `{safe_code(query_text, 48)}`",
+            f"└ Fuente: `{store_lbl}` · Resultados: `{total}`",
+            "",
+            "📦 **APLICACIONES DISPONIBLES**",
         ]
         if not page_items:
-            lines.append("⚠️ No hay resultados en esta tienda. Prueba cambiar a `Todo`.")
+            lines.append("└ ⚠️ No hay resultados en esta tienda. Prueba cambiar a Todo.")
         for idx, item in enumerate(page_items, start=start + 1):
             badge = "🟢" if getattr(item, "store", "") == "uptodown" else "🔵"
-            meta_bits: list[str] = ["Uptodown" if getattr(item, "store", "") == "uptodown" else "APKPure"]
-            if getattr(item, "package_id", ""):
-                meta_bits.append(str(item.package_id))
-            lines.append(f"`{idx}.` {badge} `{safe_code(item.title, 48)}` (`{' · '.join(meta_bits)}`)")
+            store_name = "Uptodown" if getattr(item, "store", "") == "uptodown" else "APKPure"
+            package = str(getattr(item, "package_id", "") or "").strip()
+            suffix = f" · `{safe_code(package, 54)}`" if package else ""
+            lines.append(f"• `{idx}.` {badge} **{safe_code(item.title, 48)}** · {store_name}{suffix}")
+        lines.append(f"\n📄 _Página {safe_page + 1}/{total_pages}. Elige una aplicación para abrir su ficha._")
         return "\n".join(lines)
 
     async def _show_apk_details(

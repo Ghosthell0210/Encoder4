@@ -261,42 +261,38 @@ def format_progress_card(
     ]
     if filename:
         lines.append(f"├ Archivo: `{safe_code(filename, 46)}`")
+    if resolution and resolution.strip().lower() not in {"archivo", "documento", "n/d"}:
+        lines.append(f"└ Resolución: `{safe_code(resolution.strip(), 28)}`")
     if percent is not None:
         pct = max(0.0, min(100.0, float(percent)))
-        lines.append(f"└ `{render_progress_bar(pct)}` `{pct:.1f}%`")
+        lines.extend(["", "📈 **PROGRESO**", f"└ `{render_progress_bar(pct)}` `{pct:.1f}%`"])
     if total_bytes > 0 or done_bytes > 0:
-        if total_bytes > 0:
-            lines.append(f"├ **Datos:** `{human_size(done_bytes)} / {human_size(total_bytes)}`")
-        else:
-            lines.append(f"├ **Datos:** `{human_size(done_bytes)}`")
-
-    spd_lbl = speed_text.strip() or "Calculando..."
-    eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
-    lines.append(f"├ **Vel:** `{spd_lbl}` · **ETA:** `{eta_lbl}`")
-    res_lbl = resolution.strip()
-    if res_lbl and res_lbl.lower() not in {"archivo", "documento", "n/d"}:
-        lines.append(f"├ **Resolución:** `{safe_code(res_lbl, 28)}`")
+        lines.extend(["", "📦 **TRANSFERENCIA**"])
+        data_lbl = f"{human_size(done_bytes)} / {human_size(total_bytes)}" if total_bytes > 0 else human_size(done_bytes)
+        lines.append(f"├ Datos: `{data_lbl}`")
+        spd_lbl = speed_text.strip() or "Calculando..."
+        eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
+        lines.append(f"└ Velocidad: `{spd_lbl}` · ETA: `{eta_lbl}`")
+    elif speed_text or eta_sec > 0.5:
+        lines.extend(["", "📦 **TRANSFERENCIA**"])
+        spd_lbl = speed_text.strip() or "Calculando..."
+        eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
+        lines.append(f"└ Velocidad: `{spd_lbl}` · ETA: `{eta_lbl}`")
     if extra_line:
-        lines.append(f"├ {extra_line}")
-
+        lines.extend(["", "ℹ️ **DETALLES**", extra_line])
     if owner_telemetry is not None:
         ram_used = human_size(owner_telemetry.ram_used_bytes)
         ram_tot = human_size(owner_telemetry.ram_total_bytes)
         disk_free = human_size(owner_telemetry.disk_free_bytes)
-        lines.append(
-            f"├ **Sistema:** CPU `{owner_telemetry.cpu_pct:.1f}%` · RAM `{ram_used}/{ram_tot}`"
-        )
-        lines.append(
-            f"├ **Disco Libre:** `{disk_free}` · **Hilos:** `{owner_telemetry.active_threads}`"
-        )
-
+        lines.extend([
+            "",
+            "🖥️ **TELEMETRÍA DEL SERVIDOR**",
+            f"├ CPU: `{owner_telemetry.cpu_pct:.1f}%` · RAM: `{ram_used}/{ram_tot}`",
+            f"└ Disco libre: `{disk_free}` · Hilos: `{owner_telemetry.active_threads}`",
+        ])
     if job_id:
-        lines.append(f"└ **Trabajo:** `{safe_code(job_id, 24)}`")
-    elif len(lines) > 2 and lines[-1].startswith("├ "):
-        lines[-1] = "└ " + lines[-1][2:]
+        lines.extend(["", f"🆔 **TRABAJO:** `{safe_code(job_id, 24)}`"])
     return "\n".join(lines)
-
-
 def html_esc(value: object, max_len: int = 0) -> str:
     """Escapa texto para mensajes ParseMode.HTML respetando límite opcional."""
     txt = str(value if value is not None else "")

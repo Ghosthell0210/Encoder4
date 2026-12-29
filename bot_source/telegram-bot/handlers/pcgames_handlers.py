@@ -592,10 +592,17 @@ def register_pcgames_handlers(
 
         awaiting_pcgames_search_users.add(uid)
         await message.reply_text(
-            "🎮 <b>Buscador de Juegos PC (Gamezfull + DODI + JuegosDePCFull)</b>\n"
+            "🎮 <b>HYDROCOMPRESS · JUEGOS PARA PC</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Envía ahora el nombre del juego que deseas buscar (ej. <i>GTA V, Cyberpunk 2077, Resident Evil</i>) "
-            "o pega un enlace directo de Gamezfull, DODI o JuegosDePCFull.",
+            "🌐 <b>CATÁLOGOS</b>\n"
+            "├ Gamezfull\n"
+            "├ DODI Repacks\n"
+            "└ JuegosDePCFull\n\n"
+            "🔎 <b>BUSCAR O ABRIR FICHA</b>\n"
+            "├ Escribe el nombre del juego\n"
+            "└ O pega un enlace directo de uno de los catálogos\n\n"
+            "💡 <i>Ejemplos: GTA V · Cyberpunk 2077 · Resident Evil</i>\n"
+            "📩 Envía tu consulta o pulsa Cancelar para salir.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [

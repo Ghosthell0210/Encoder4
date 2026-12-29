@@ -117,7 +117,6 @@ from handlers.futbol_handlers import register_futbol_handlers
 from handlers.manga_handlers import register_manga_handlers
 from handlers.music_handlers import register_music_handlers
 from handlers.pcgames_handlers import register_pcgames_handlers
-from handlers.rates_handlers import register_rates_handlers
 from handlers.social_handlers import register_social_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
@@ -159,7 +158,6 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("unzip", "Descomprimir .zip/.rar/.7z en /ls"),
     BotCommand("canal", "Configurar canal o grupo de destino"),
     BotCommand("canales", "Seguir canales en vivo o series"),
-    BotCommand("tasas", "Tasas de cambio en Cuba (elTOQUE v2)"),
     BotCommand("ajustes", "Tus ajustes y límite de subidas simultáneas"),
     BotCommand("queue", "Ver cola de trabajos activos"),
     BotCommand("cancel", "Cancelar trabajos o búsquedas en curso"),
@@ -183,7 +181,6 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("proxy", "Configurar o probar proxies web"),
     BotCommand("setytcookies", "Subir cookies seguras de YouTube (privado)"),
     BotCommand("ytcookies", "Estado, prueba o borrado de cookies YouTube"),
-    BotCommand("settasas", "Configurar Clave API de elTOQUE"),
     BotCommand("setduckdns", "Configurar DuckDNS + HTTPS Mini App (30035)"),
     BotCommand("webapptls", "Diagnosticar o probar HTTPS de la Mini App"),
     BotCommand("seturl", "URL pública para enlaces directos /ls"),
@@ -540,7 +537,6 @@ async def main() -> None:
         user_session=user_session,
         futbol_scheduler=futbol_scheduler,
     )
-    register_rates_handlers(app, config, db)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())

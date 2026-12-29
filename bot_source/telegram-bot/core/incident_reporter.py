@@ -50,7 +50,6 @@ _SENSITIVE_ENV_KEYS = (
     "DUCKDNS_TOKEN",
     "WEBAPP_CLOUDFLARED_TOKEN",
     "TUNNEL_TOKEN",
-    "ELTOQUE_API_TOKEN",
 )
 
 _SENSITIVE_DICT_KEYS = frozenset(
@@ -81,7 +80,6 @@ _SENSITIVE_DICT_KEYS = frozenset(
         "duckdns_token",
         "webapp_cloudflared_token",
         "tunnel_token",
-        "eltoque_api_token",
     }
 )
 
@@ -92,7 +90,7 @@ _PROXY_CREDS_RE = re.compile(
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(API_HASH|BOT_TOKEN|USER_SESSION_STRING|GOFILE_TOKEN|AGENT_AUTH_SECRET|"
-    r"WEBAPP_DUCKDNS_TOKEN|DUCKDNS_TOKEN|WEBAPP_CLOUDFLARED_TOKEN|TUNNEL_TOKEN|ELTOQUE_API_TOKEN|"
+    r"WEBAPP_DUCKDNS_TOKEN|DUCKDNS_TOKEN|WEBAPP_CLOUDFLARED_TOKEN|TUNNEL_TOKEN|"
     r"AUTHORIZATION|BEARER|PASSWORD|PASSWD|SECRET|SESSION_STRING|COOKIE)\b"
     r"(\s*[:=]\s*(?:Bearer\s+)?)([\"']?)([^\s,;\"'\n]{6,})\3"
 )

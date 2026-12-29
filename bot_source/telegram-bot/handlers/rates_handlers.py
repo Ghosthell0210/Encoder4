@@ -154,11 +154,14 @@ def register_rates_handlers(
                 else "Pide al administrador del bot que configure <code>ELTOQUE_API_TOKEN</code>."
             )
             await message.reply_text(
-                "🔑 <b>Falta la Clave API gratuita de elTOQUE</b>\n"
-                "La API v2 de elTOQUE es gratuita, pero requiere un token por aplicación.\n"
-                f"1. Solicítalo gratis aquí: {ELTOQUE_TOKEN_URL}\n"
-                f"2. Documentación oficial: {ELTOQUE_DOCS_URL}\n"
-                f"3. {setup_hint}",
+                "🔑 <b>HYDROCOMPRESS · CONFIGURACIÓN DE ELTOQUE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🟡 <b>ESTADO</b>\n"
+                "No hay una clave API configurada.\n\n"
+                "🧭 <b>CONFIGURACIÓN</b>\n"
+                f"├ Solicitud gratuita: {ELTOQUE_TOKEN_URL}\n"
+                f"├ Documentación: {ELTOQUE_DOCS_URL}\n"
+                f"└ {setup_hint}",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
@@ -323,10 +326,14 @@ def register_rates_handlers(
                 else "No configurado"
             )
             await message.reply_text(
-                f"🔑 <b>Token API elTOQUE v2</b>: {status_txt}\n"
-                "• Guardar: <code>/settasas TU_CLAVE_API</code> (el mensaje se borrará al instante)\n"
-                "• Borrar: <code>/settasas clear</code>\n"
-                f"• Registro gratuito: {ELTOQUE_TOKEN_URL}",
+                "⚙️ <b>HYDROCOMPRESS · AJUSTES DE ELTOQUE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🔐 <b>CLAVE API</b>\n"
+                f"└ Estado: {status_txt}\n\n"
+                "🧭 <b>ACCIONES</b>\n"
+                "├ Guardar: <code>/settasas TU_CLAVE_API</code> (mensaje eliminado automáticamente)\n"
+                "├ Borrar: <code>/settasas clear</code>\n"
+                f"└ Registro gratuito: {ELTOQUE_TOKEN_URL}",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
@@ -338,12 +345,22 @@ def register_rates_handlers(
             if config is not None:
                 config.eltoque_api_token = ""
             client_api.clear_cache()
-            await message.reply_text("🗑 Clave API de elTOQUE eliminada correctamente.")
+            await message.reply_text(
+                "⚙️ <b>HYDROCOMPRESS · AJUSTES DE ELTOQUE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🟢 <b>CLAVE API ELIMINADA</b>\n"
+                "La configuración se limpió y la caché fue reiniciada.",
+                parse_mode=ParseMode.HTML,
+            )
             return
 
         if any(ch.isspace() for ch in arg) or len(arg) < 16:
             await message.reply_text(
-                "⚠️ Formato inválido. Pega exactamente la Clave API de elTOQUE sin espacios."
+                "⚙️ <b>HYDROCOMPRESS · AJUSTES DE ELTOQUE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🔴 <b>FORMATO NO VÁLIDO</b>\n"
+                "Pega exactamente la Clave API de elTOQUE, sin espacios.",
+                parse_mode=ParseMode.HTML
             )
             return
 
@@ -353,7 +370,10 @@ def register_rates_handlers(
             config.eltoque_api_token = arg
         client_api.clear_cache()
         await message.reply_text(
-            f"✅ Clave API de elTOQUE guardada (<code>{mask_token_preview(arg)}</code>). "
-            "Ya puedes usar <code>/tasas</code>.",
+            "⚙️ <b>HYDROCOMPRESS · AJUSTES DE ELTOQUE</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🟢 <b>CLAVE API GUARDADA</b>\n"
+            f"├ Vista protegida: <code>{mask_token_preview(arg)}</code>\n"
+            "└ Ya puedes usar <code>/tasas</code>.",
             parse_mode=ParseMode.HTML,
         )

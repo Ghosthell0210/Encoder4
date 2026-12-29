@@ -488,13 +488,16 @@ def register_books_handlers(
 
         awaiting_books_search_users.add(uid)
         await message.reply_text(
-            "📚 <b>Buscador de Libros Legales (Español)</b>\n"
+            "📚 <b>HYDROCOMPRESS · BUSCADOR DE LIBROS</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Consulta Open Library, Google Books, Project Gutenberg e Internet Archive.\n\n"
-            "Envía ahora tu búsqueda:\n"
-            "• <b>General / Título:</b> <i>Don Quijote</i> o <code>titulo:Cien años</code>\n"
-            "• <b>Por autor:</b> <code>autor:Julio Verne</code>\n"
-            "• <b>Por temática:</b> <code>tema:ciencia ficción</code>",
+            "🔎 <b>FUENTES DISPONIBLES</b>\n"
+            "├ Open Library · Google Books\n"
+            "└ Project Gutenberg · Internet Archive\n\n"
+            "✍️ <b>CÓMO BUSCAR</b>\n"
+            "├ <b>Título:</b> <code>Don Quijote</code> o <code>titulo:Cien años</code>\n"
+            "├ <b>Autor:</b> <code>autor:Julio Verne</code>\n"
+            "└ <b>Tema:</b> <code>tema:ciencia ficción</code>\n\n"
+            "📩 Envía tu consulta o pulsa Cancelar para salir.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [

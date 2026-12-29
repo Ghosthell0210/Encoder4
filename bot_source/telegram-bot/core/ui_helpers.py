@@ -253,13 +253,17 @@ def format_progress_card(
     job_id: str = "",
     owner_telemetry: OwnerTelemetry | None = None,
 ) -> str:
-    """Formatea una tarjeta de progreso limpia para todos los usuarios + telemetría extra para el dueño."""
-    lines: list[str] = [title, f"`{DIVIDER}`"]
+    """Panel de progreso con bloques uniformes y datos operativos agrupados."""
+    lines: list[str] = [
+        f"📊 **HYDROCOMPRESS · {title}**",
+        f"`{DIVIDER}`",
+        "📁 **TRABAJO ACTUAL**",
+    ]
     if filename:
-        lines.append(f"├ **Archivo:** `{safe_code(filename, 46)}`")
+        lines.append(f"├ Archivo: `{safe_code(filename, 46)}`")
     if percent is not None:
         pct = max(0.0, min(100.0, float(percent)))
-        lines.append(f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`")
+        lines.append(f"└ `{render_progress_bar(pct)}` `{pct:.1f}%`")
     if total_bytes > 0 or done_bytes > 0:
         if total_bytes > 0:
             lines.append(f"├ **Datos:** `{human_size(done_bytes)} / {human_size(total_bytes)}`")
@@ -326,21 +330,24 @@ def format_status_card(
     detail: str = "",
     hint: str = "",
 ) -> str:
-    """Tarjeta breve estandarizada para estados (ok, warn, error, info, wait)."""
+    """Panel breve de estado con cabecera y bloques uniformes."""
     icon_map = {
-        "ok": "✅",
-        "warn": "⚠️",
-        "error": "❌",
-        "info": "ℹ️",
+        "ok": "🟢",
+        "warn": "🟡",
+        "error": "🔴",
+        "info": "🔵",
         "wait": "⏳",
     }
-    icon = icon_map.get(kind, "ℹ️")
-    lines = [f"{icon} **{title}**"]
+    icon = icon_map.get(kind, "🔵")
+    lines = [
+        f"📋 **HYDROCOMPRESS · {safe_code(title, 100)}**",
+        f"`{DIVIDER}`",
+        f"{icon} **ESTADO**",
+    ]
     if detail:
-        lines.append(f"`{DIVIDER}`")
-        lines.append(detail)
+        lines.extend(["", detail])
     if hint:
-        lines.append(f"\n💡 _{hint}_")
+        lines.extend(["", f"💡 _{hint}_"])
     return "\n".join(lines)
 
 

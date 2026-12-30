@@ -13,6 +13,7 @@ if str(BOT_ROOT) not in sys.path:
 from core.git_updater import (
     choose_update_channel_summary,
     format_update_channel_announcement,
+    summarize_update_changes,
 )
 
 
@@ -97,3 +98,6 @@ class TestChangelogGenerator(unittest.TestCase):
 
     def test_missing_summary_never_creates_generic_announcement(self):
         self.assertEqual(choose_update_channel_summary(), "")
+
+    def test_change_summary_without_evidence_stays_empty(self):
+        self.assertEqual(summarize_update_changes(), "")

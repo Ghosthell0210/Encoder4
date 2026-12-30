@@ -552,20 +552,21 @@ class SelfHealingSupervisor:
         cur_rel_id = str((bundled_note or {}).get("release_id") or "").strip()
         has_new_bundled_release = bool(cur_rel_id and cur_rel_id != last_rel_id)
         external_git_update = bool(pending_update != "1" and not pending_chan_note and prev_sha and cur_sha and prev_sha != cur_sha)
+        needs_git_summary = bool(not pending_chan_note and cur_sha and (
+            external_git_update or (pending_update == "1" and (not prev_sha or prev_sha != cur_sha))
+        ))
 
         external_summary = ""
-        if external_git_update:
+        if needs_git_summary:
             try:
+                # Si el SHA previo no existe o coincide, tomar el último commit como referencia.
                 external_summary = await build_git_range_summary(
                     self.config.base_dir,
-                    before_sha=prev_sha,
+                    before_sha=prev_sha if prev_sha and prev_sha != cur_sha else "",
                     after_sha=cur_sha,
                 )
             except Exception as exc:
-                logger.warning("No se pudo generar el resumen de la actualización externa: %s", exc)
-
-        if cur_sha and callable(getattr(self.db, "set_setting", None)):
-            await self.db.set_setting("last_announced_git_sha", cur_sha)
+                logger.warning("No se pudo generar el resumen de la actualización: %s", exc)
 
         if pending_update == "1" or pending_chan_note or external_git_update or has_new_bundled_release:
             await self.db.set_setting("pending_post_update_audit", "")
@@ -581,7 +582,18 @@ class SelfHealingSupervisor:
             if has_new_bundled_release and cur_rel_id and callable(getattr(self.db, "set_setting", None)):
                 await self.db.set_setting("last_announced_release_id", cur_rel_id)
 
-            await self._post_update_to_results_channel(chan_summary)
+            if chan_summary:
+                await self._post_update_to_results_channel(chan_summary)
+                if cur_sha and callable(getattr(self.db, "set_setting", None)):
+                    await self.db.set_setting("last_announced_git_sha", cur_sha)
+            else:
+                logger.warning(
+                    "Se omitió el anuncio de actualización: no hay un resumen verificable de los cambios."
+                )
+                await self._notify_owner(
+                    "⚠️ La actualización se aplicó, pero no se publicó un anuncio genérico: "
+                    "no se pudo recuperar un resumen verificable de los cambios."
+                )
 
             report = await auditor.run_full_audit(trigger="post_update")
             from core.module_auditor import format_audit_report

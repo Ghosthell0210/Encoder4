@@ -5598,7 +5598,7 @@ def register_user_handlers(
                 rel_v = target_p.resolve().relative_to(ws_res).as_posix()
             except ValueError:
                 dest_v = unique_workspace_path(config.workspace_dir, target_p.name)
-                shutil.copy2(target_p, dest_v)
+                await asyncio.to_thread(shutil.copy2, target_p, dest_v)
                 register_workspace_ttl(config.workspace_dir, config.data_dir, dest_v)
                 rel_v = dest_v.resolve().relative_to(ws_res).as_posix()
             parent_rel = Path(rel_v).parent.as_posix()

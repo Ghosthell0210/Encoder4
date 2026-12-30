@@ -1044,14 +1044,18 @@ async def extract_rar_volumes_low_disk(
 
     last_percent = 100
     await _emit(force=True)
-    extracted_files: list[Path] = []
-    for root, _, files in os.walk(dest_dir, followlinks=False):
-        for fn in files:
-            p = Path(root) / fn
-            if not p.is_symlink():
-                extracted_files.append(p)
+    def _scan_extracted() -> list[Path]:
+        items: list[Path] = []
+        for root, _, files in os.walk(dest_dir, followlinks=False):
+            for fn in files:
+                p = Path(root) / fn
+                if not p.is_symlink():
+                    items.append(p)
+        return sorted(items)
+
+    extracted_files = await asyncio.to_thread(_scan_extracted)
     return LowDiskExtractResult(
-        extracted_files=sorted(extracted_files),
+        extracted_files=extracted_files,
         deleted_parts=deleted_parts,
         remaining_parts=_remaining_names(),
         used_low_disk=True,

@@ -1094,7 +1094,7 @@ async def pull_from_github_detailed(
             src_root = _find_bot_source_root(extracted_root, target_app)
             copied_count, synced_files = _sync_source_tree_with_files(src_root, target_app)
             _clear_pycache(target_app)
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
             if copied_count > 0:
                 await _sync_requirements(target_app)
@@ -1105,7 +1105,7 @@ async def pull_from_github_detailed(
                 return True, f"Actualizado correctamente vía ZIP de GitHub ({copied_count} archivos sincronizados).", True, summary
             return True, "Ya estabas en la última versión.", False, ""
         except Exception as exc:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             return False, f"Error actualizando vía ZIP de GitHub: {str(exc)[:160]}", False, ""
 
     detail_err = f" ({git_fail_reason[:120]})" if git_fail_reason else ""

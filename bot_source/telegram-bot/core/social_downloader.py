@@ -22,7 +22,14 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_ffmpeg, ensure_shazamio, ensure_ytdlp
+from core.ffmpeg_bootstrap import (
+    build_disk_safe_env,
+    build_ytdlp_youtube_args,
+    ensure_ffmpeg,
+    ensure_shazamio,
+    ensure_ytdlp,
+)
+from core import net_guard
 from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.social_downloader")
@@ -235,7 +242,15 @@ async def _run_ytdlp_social(args: list[str], bin_dir: Path, timeout: float = 60.
     if not ytdlp_parts:
         return 1, "", "yt-dlp no está disponible en el servidor."
     env = build_disk_safe_env(bin_dir)
-    cmd = [*ytdlp_parts, "--no-warnings", "--no-check-certificates", *args]
+    extra_flags: list[str] = []
+    target_url = next((str(a) for a in args if str(a).startswith(("http://", "https://"))), "")
+    if target_url:
+        extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin))
+        if "--proxy" not in args:
+            active_proxy = net_guard.get_active_proxy(target_url)
+            if active_proxy:
+                extra_flags.extend(["--proxy", active_proxy])
+    cmd = [*ytdlp_parts, "--no-warnings", *extra_flags, *args]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         env=env,
@@ -351,7 +366,7 @@ async def resolve_social_media(
                 await sess.close()
 
     rc, out, err = await _run_ytdlp_social(
-        ["--dump-json", "--no-check-certificates", safe_url],
+        ["--dump-json", safe_url],
         bin_dir,
         timeout=60.0,
     )

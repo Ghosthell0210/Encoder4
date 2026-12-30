@@ -279,6 +279,7 @@ from core.ffmpeg_bootstrap import (
 )
 try:
     from core.youtube_fallback import (
+        _redact_url_for_log,
         classify_youtube_error,
         format_youtube_blocked_message,
         probe_youtube_fallback_info,
@@ -286,6 +287,8 @@ try:
         resolve_youtube_fallback_stream,
     )
 except ImportError:
+    def _redact_url_for_log(text: str) -> str:  # type: ignore
+        return re.sub(r"(https?://[^\s?#]+)\?[^\s#<>\]\"']+", r"\1?[REDACTED_QUERY]", str(text or ""))[:240]
     classify_youtube_error = None  # type: ignore
     format_youtube_blocked_message = None  # type: ignore
     probe_youtube_fallback_info = None  # type: ignore
@@ -3395,6 +3398,11 @@ async def _run_ytdlp_download(
     low_u = url.lower()
     is_segmented = any(tok in low_u for tok in (".m3u8", ".mpd"))
     active_proxy = net_guard.get_active_proxy(url)
+    yt_remote_comp_args: list[str] = (
+        await asyncio.to_thread(ytdlp_remote_components_args, ytdlp)
+        if _is_youtube_url(url)
+        else []
+    )
 
     def _build_cmd(use_fast_flags: bool) -> list[str]:
         cmd = [
@@ -3425,7 +3433,7 @@ async def _run_ytdlp_download(
             js_rt = detect_js_runtime()
             if js_rt:
                 cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
-            cmd.extend(ytdlp_remote_components_args(ytdlp))
+            cmd.extend(yt_remote_comp_args)
             cmd.extend(detect_bgutil_pot_args())
         if impersonate:
             cmd.extend(["--impersonate", "chrome"])
@@ -5633,7 +5641,7 @@ async def download_from_url(
                                     )
                             else:
                                 with contextlib.suppress(OSError):
-                                    shutil.copy2(str(extra_f), str(ext_dir / extra_f.name))
+                                    await asyncio.to_thread(shutil.copy2, str(extra_f), str(ext_dir / extra_f.name))
                         out_game, collect_err = _collect_extracted_game()
                         if out_game is not None:
                             _cleanup_gz()
@@ -5775,7 +5783,7 @@ async def download_from_url(
                         return _apply_gz_filename(ext_out)
                     raise RuntimeError(ext_err or "no se pudo descomprimir el juego multiparte")
                 except Exception:
-                    shutil.rmtree(parts_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, parts_dir, True)
                     raise
 
             gz_errs: list[str] = []

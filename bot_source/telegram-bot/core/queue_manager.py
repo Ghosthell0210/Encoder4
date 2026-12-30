@@ -1220,7 +1220,7 @@ class QueueManager:
         for batch in list(self._batches.values()):
             for item in batch.items.values():
                 if item.job_dir is not None:
-                    shutil.rmtree(item.job_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, item.job_dir, True)
         self._batches.clear()
 
     @staticmethod
@@ -2139,7 +2139,7 @@ class QueueManager:
                         try:
                             shutil.move(str(part_path), str(saved_apk_path))
                         except OSError:
-                            shutil.copy2(str(part_path), str(saved_apk_path))
+                            await asyncio.to_thread(shutil.copy2, str(part_path), str(saved_apk_path))
                             part_path.unlink(missing_ok=True)
                         apk_expires = register_workspace_ttl(
                             self.config.workspace_dir, self.config.data_dir, saved_apk_path
@@ -3005,7 +3005,7 @@ class QueueManager:
                     try:
                         shutil.move(str(output_path), str(saved_path))
                     except OSError:
-                        shutil.copy2(str(output_path), str(saved_path))
+                        await asyncio.to_thread(shutil.copy2, str(output_path), str(saved_path))
                         with contextlib.suppress(OSError):
                             output_path.unlink(missing_ok=True)
                     expires_at = register_workspace_ttl(self.config.workspace_dir, self.config.data_dir, saved_path)

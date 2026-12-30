@@ -358,6 +358,61 @@ def detect_bgutil_pot_args() -> list[str]:
     return args
 
 
+def has_bgutil_pot_support() -> bool:
+    """Indica si hay un proveedor PO Token bgutil instalado o configurado."""
+    if os.getenv("YTDLP_POT_SERVER_URL", "").strip():
+        return True
+    pot_script_home = os.getenv("YTDLP_POT_SCRIPT_HOME", "").strip()
+    if pot_script_home and Path(pot_script_home).is_dir():
+        return True
+    return _has_bgutil_pot_plugin()
+
+
+_YTDLP_VERSION_CACHE: dict[tuple[str, float], str] = {}
+
+
+def get_ytdlp_version(ytdlp: str) -> str:
+    """Devuelve la versión real del binario/módulo yt-dlp (cacheada por ruta y mtime)."""
+    cmd_str = (ytdlp or "").strip()
+    if not cmd_str:
+        return ""
+    parts = shlex.split(cmd_str)
+    if not parts:
+        return ""
+    mtime = 0.0
+    exe_path = Path(parts[0])
+    if exe_path.is_file():
+        try:
+            mtime = exe_path.stat().st_mtime
+        except OSError as exc:
+            logger.debug("No se pudo leer mtime de yt-dlp %s: %s", exe_path, exc)
+    cache_key = (cmd_str, mtime)
+    cached = _YTDLP_VERSION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    version = ""
+    try:
+        res = subprocess.run([*parts, "--version"], capture_output=True, text=True, timeout=8)
+        if res.returncode == 0:
+            version = (res.stdout or "").strip().splitlines()[0][:32]
+    except Exception as exc:
+        logger.warning("No se pudo obtener versión de yt-dlp: %s", exc)
+    _YTDLP_VERSION_CACHE[cache_key] = version
+    return version
+
+
+def build_ytdlp_youtube_args(ytdlp: str, *, include_remote_components: bool = True) -> list[str]:
+    """Construye los argumentos modernos compartidos de yt-dlp para YouTube/EJS."""
+    args: list[str] = []
+    js_rt = detect_js_runtime()
+    if js_rt:
+        args.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+    if include_remote_components:
+        args.extend(ytdlp_remote_components_args(ytdlp))
+    args.extend(detect_bgutil_pot_args())
+    return args
+
+
 def _ytdlp_update_marker_path(bin_dir: Path, data_dir: Path | None = None) -> Path | None:
     target_dir = data_dir if data_dir is not None else (bin_dir.resolve().parent / "data")
     low_parts = {p.lower() for p in target_dir.parts}

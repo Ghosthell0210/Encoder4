@@ -25,11 +25,15 @@ from core.ffmpeg_bootstrap import (
     _detect_7zz,
     _detect_ytdlp,
     build_disk_safe_env,
+    detect_js_runtime,
     find_missing_shared_libs,
+    get_ytdlp_version,
+    has_bgutil_pot_support,
     has_curl_cffi,
     has_mega_crypto,
     has_tgcrypto,
     verify_playwright_readiness,
+    ytdlp_remote_components_args,
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import get_host_health_snapshot, identify_file_host
@@ -503,7 +507,15 @@ class ModuleAuditor:
             curl_ok = await asyncio.to_thread(has_curl_cffi)
             if not yt:
                 return "fail", "yt-dlp no disponible"
+            yt_ver = await asyncio.to_thread(get_ytdlp_version, yt)
+            js_rt = await asyncio.to_thread(detect_js_runtime)
+            ejs_ok = bool(await asyncio.to_thread(ytdlp_remote_components_args, yt))
+            pot_ok = await asyncio.to_thread(has_bgutil_pot_support)
             extras = [
+                f"ver={yt_ver or '?'}",
+                f"js={js_rt[0] if js_rt else 'no'}",
+                f"ejs={'OK' if ejs_ok else 'no'}",
+                f"pot={'OK' if pot_ok else 'no'}",
                 f"curl-cffi={'OK' if curl_ok else 'no'}",
                 "torrents=desactivados",
             ]

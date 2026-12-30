@@ -1485,13 +1485,16 @@ async def extract_archive(
             f"El tamaño descomprimido supera el límite configurado (MAX_EXTRACT_GB={max_gb:.1f} GB)."
         )
 
-    extracted: list[Path] = []
-    for root, _, files in os.walk(dest_dir, followlinks=False):
-        for fn in files:
-            p = Path(root) / fn
-            if not p.is_symlink():
-                extracted.append(p)
-    return sorted(extracted)
+    def _scan_extracted() -> list[Path]:
+        items: list[Path] = []
+        for root, _, files in os.walk(dest_dir, followlinks=False):
+            for fn in files:
+                p = Path(root) / fn
+                if not p.is_symlink():
+                    items.append(p)
+        return sorted(items)
+
+    return await asyncio.to_thread(_scan_extracted)
 
 
 def sanitize_archive_stem(name: str, fallback: str = "lote") -> str:

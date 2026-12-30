@@ -23,6 +23,7 @@ from core.music_tools import (
     LyricsResult,
     MusicTrack,
     SUPPORTED_AUDIO_FORMATS,
+    _safe_log_text,
     clean_track_title_and_artist,
     download_and_tag_audio,
     fetch_lrclib_lyrics,
@@ -219,7 +220,7 @@ async def _present_music_query(
 ) -> None:
     wait = await safe_reply_text(message, f"🎵 **Buscando música:** `{safe_code(query, 80)}`...")
     try:
-        tracks = await search_music(query, config.bin_dir, limit=20)
+        tracks = await search_music(query, config.bin_dir, limit=20, data_dir=Path(config.data_dir))
     except Exception as exc:
         logger.warning("Error en búsqueda de música (%s): %s", query, exc)
         await safe_edit_text(wait, f"❌ **No se pudo buscar música:** `{safe_code(str(exc), 220)}`")
@@ -548,6 +549,7 @@ def register_music_handlers(
                     tmp_dir,
                     config.bin_dir,
                     fmt=fmt,
+                    data_dir=Path(config.data_dir),
                 )
                 if save_to_ls:
                     dest_path = unique_workspace_path(config.workspace_dir, audio_path.name)
@@ -581,7 +583,7 @@ def register_music_handlers(
                 with contextlib.suppress(Exception):
                     await status.delete()
             except Exception as exc:
-                logger.warning("Error descargando música (%s): %s", track.url, exc)
+                logger.warning("Error descargando música (%s): %s", _safe_log_text(track.url, 180), exc)
                 await safe_edit_text(
                     status,
                     f"❌ **Error preparando audio:** `{safe_code(str(exc), 220)}`",

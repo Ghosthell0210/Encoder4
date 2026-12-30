@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import html
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shlex
@@ -26,15 +27,31 @@ import aiohttp
 from core.ffmpeg_bootstrap import (
     build_disk_safe_env,
     build_ytdlp_youtube_args,
+    detect_js_runtime,
+    ensure_curl_cffi,
     ensure_ffmpeg,
     ensure_ytdlp,
+    get_js_runtime_version,
+    get_ytdlp_version,
 )
 from core import net_guard
 from core.web_sniffer import _validate_external_url
 try:
-    from core.youtube_fallback import resolve_youtube_cookies_path
+    from core.youtube_fallback import (
+        _redact_url_for_log,
+        classify_youtube_error,
+        format_youtube_blocked_message,
+        is_safe_cookie_storage_path,
+        resolve_youtube_cookies_path,
+        resolve_youtube_fallback_stream,
+    )
 except ImportError:
+    _redact_url_for_log = None  # type: ignore
+    classify_youtube_error = None  # type: ignore
+    format_youtube_blocked_message = None  # type: ignore
+    is_safe_cookie_storage_path = None  # type: ignore
     resolve_youtube_cookies_path = None  # type: ignore
+    resolve_youtube_fallback_stream = None  # type: ignore
 
 logger = logging.getLogger("hydrocompress.music_tools")
 
@@ -349,7 +366,173 @@ async def resolve_spotify_url(
     return parse_spotify_oembed_payload(payload, page_html)
 
 
-async def _run_ytdlp_cmd(args: list[str], bin_dir: Path, timeout: float = 45.0) -> tuple[int, str, str]:
+_YOUTUBE_FALLBACK_CLIENTS: tuple[str, ...] = (
+    "android_vr",
+    "tv",
+    "mweb",
+    "tv_embedded",
+    "ios",
+    "web_safari",
+    "web",
+)
+_YOUTUBE_HOSTS = frozenset({
+    "youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+})
+_QUERY_REDACT_RE = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]*")
+_BARE_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:token|access_token|auth|sig|signature|key|api_key|apikey|cookie|cookies|password|pass|session)=)[^&\s#\"'<>]+",
+    re.IGNORECASE,
+)
+
+
+def _safe_log_text(text: str, limit: int = 220) -> str:
+    raw = (text or "").strip()
+    if _redact_url_for_log is not None:
+        raw = _redact_url_for_log(raw)
+    else:
+        raw = _QUERY_REDACT_RE.sub(r"\1?[REDACTED_QUERY]", raw)
+    raw = _BARE_QUERY_SECRET_RE.sub(r"\1[REDACTED]", raw)
+    return raw[:limit]
+
+
+def _is_youtube_music_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    except ValueError as exc:
+        logger.warning("URL inválida al detectar host de YouTube en música: %s", exc)
+        return False
+    return host in _YOUTUBE_HOSTS
+
+
+def _is_youtube_retryable_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    if classify_youtube_error is not None:
+        kind = classify_youtube_error(err_text)
+        if kind in {
+            "po_token_required",
+            "cookies_expired",
+            "no_formats",
+            "outdated_ytdlp",
+            "sign_in_challenge",
+            "ip_or_rate_limited",
+            "age_or_login",
+        }:
+            return True
+    return any(
+        tok in low
+        for tok in (
+            "sign in to confirm you",
+            "not a bot",
+            "confirm your age",
+            "login required",
+            "accounts.google.com",
+            "cookies are no longer valid",
+            "po token",
+            "bot detection",
+            "no video formats found",
+            "requested format is not available",
+            "http error 403",
+            "forbidden",
+        )
+    )
+
+
+def _resolve_music_youtube_cookies(bin_dir: Path, data_dir: Path | None = None) -> Path | None:
+    """Resuelve youtube_cookies.txt igual que uploader.py y /setytcookies (sin leer ni loguear valores)."""
+    base_dir = Path(__file__).resolve().parent.parent
+    candidates: list[Path] = []
+    search_dirs: list[Path] = []
+    if data_dir is not None:
+        search_dirs.append(Path(data_dir))
+    data_dir_env = os.getenv("DATA_DIR", "").strip()
+    if data_dir_env:
+        search_dirs.append(Path(data_dir_env).expanduser())
+    search_dirs.append(bin_dir.resolve().parent / "data")
+    search_dirs.append(base_dir / "data")
+
+    for ddir in search_dirs:
+        if resolve_youtube_cookies_path is not None:
+            candidates.append(Path(resolve_youtube_cookies_path(data_dir=ddir)))
+        else:
+            env_ck = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+            if env_ck:
+                candidates.append(Path(env_ck))
+            candidates.append(ddir / "youtube_cookies.txt")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.expanduser().resolve()
+            key = str(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            if is_safe_cookie_storage_path is not None:
+                if not is_safe_cookie_storage_path(resolved):
+                    continue
+            else:
+                low_parts = {p.lower() for p in resolved.parts}
+                if "public" in low_parts or "assets" in low_parts:
+                    continue
+            if resolved.is_file() and resolved.stat().st_size > 0:
+                return resolved
+        except OSError as exc:
+            logger.warning("No se pudo inspeccionar ruta de cookies de YouTube (%s): %s", cand.name, exc)
+    return None
+
+
+def _clear_partial_source_files(work_dir: Path) -> None:
+    for item in work_dir.iterdir():
+        if item.is_file() and item.name.startswith("source."):
+            try:
+                item.unlink()
+            except OSError as exc:
+                logger.warning("No se pudo limpiar archivo parcial de audio (%s): %s", item.name, exc)
+
+
+async def _download_fallback_audio_stream(
+    fb_url: str,
+    dest_path: Path,
+    headers: dict[str, str],
+    *,
+    timeout_sec: float = 180.0,
+    max_bytes: int = 250 * 1024 * 1024,
+) -> Path:
+    safe_fb = _validate_external_url(fb_url)
+    req_headers = {"User-Agent": DEFAULT_HTTP_UA, **headers}
+    timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    total = 0
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
+        async with sess.get(safe_fb, headers=req_headers, allow_redirects=True) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Respaldo de audio devolvió HTTP {resp.status}.")
+            with dest_path.open("wb") as fh:
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError("El stream de respaldo excede el tamaño máximo permitido.")
+                    fh.write(chunk)
+    if total == 0:
+        raise RuntimeError("El stream de respaldo llegó vacío.")
+    return dest_path
+
+
+async def _run_ytdlp_cmd(
+    args: list[str],
+    bin_dir: Path,
+    timeout: float = 45.0,
+    *,
+    data_dir: Path | None = None,
+    youtube_player_client: str | None = None,
+    impersonate: bool = False,
+    use_cookies: bool = True,
+) -> tuple[int, str, str]:
     ytdlp_bin = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     if not ytdlp_bin:
         return 1, "", "yt-dlp no está disponible en el servidor."
@@ -366,10 +549,39 @@ async def _run_ytdlp_cmd(args: list[str], bin_dir: Path, timeout: float = 45.0) 
     )
     if is_yt_call:
         extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin, bin_dir=bin_dir))
-        if resolve_youtube_cookies_path is not None and "--cookies" not in args:
-            ck_path = resolve_youtube_cookies_path(data_dir=bin_dir.resolve().parent / "data")
-            if ck_path is not None and Path(ck_path).is_file():
+        if youtube_player_client:
+            extra_flags.extend(["--extractor-args", f"youtube:player_client={youtube_player_client}"])
+        if impersonate:
+            extra_flags.extend(["--impersonate", "chrome"])
+        ck_path: Path | None = None
+        if use_cookies and "--cookies" not in args:
+            ck_path = _resolve_music_youtube_cookies(bin_dir, data_dir=data_dir)
+            if ck_path is not None:
                 extra_flags.extend(["--cookies", str(ck_path)])
+        yt_ver = await asyncio.to_thread(get_ytdlp_version, ytdlp_bin)
+        js_rt = await asyncio.to_thread(detect_js_runtime, bin_dir)
+        js_ver = (
+            (await asyncio.to_thread(get_js_runtime_version, js_rt[0], js_rt[1]))[0]
+            if js_rt
+            else ""
+        )
+        ck_bytes = 0
+        if ck_path is not None:
+            try:
+                ck_bytes = int(ck_path.stat().st_size)
+            except OSError as exc:
+                logger.warning("No se pudo leer tamaño de cookies de YouTube: %s", exc)
+        logger.info(
+            "Music yt-dlp intento: exe=%s ver=%s js=%s:%s client=%s cookies=%s cookie_bytes=%d impersonate=%s",
+            ytdlp_bin,
+            yt_ver or "?",
+            js_rt[0] if js_rt else "no",
+            js_ver or "?",
+            youtube_player_client or "default",
+            "present" if ck_path is not None else "absent",
+            ck_bytes,
+            bool(impersonate),
+        )
     if target_url and "--proxy" not in args:
         active_proxy = net_guard.get_active_proxy(target_url)
         if active_proxy:
@@ -400,6 +612,7 @@ async def search_music(
     *,
     limit: int = 20,
     session: aiohttp.ClientSession | None = None,
+    data_dir: Path | None = None,
 ) -> list[MusicTrack]:
     """Busca canciones por texto o resuelve un enlace de Spotify, SoundCloud o YouTube Music."""
     raw = (query_or_url or "").strip()
@@ -416,9 +629,10 @@ async def search_music(
             rc, out, err = await _run_ytdlp_cmd(
                 ["--flat-playlist", "--dump-json", f"ytsearch{min(8, max(3, limit))}:{search_q}"],
                 bin_dir,
+                data_dir=data_dir,
             )
             if rc != 0 and not out.strip():
-                raise RuntimeError(err.strip() or "No se pudo encontrar la canción en YouTube.")
+                raise RuntimeError(_safe_log_text(err) or "No se pudo encontrar la canción en YouTube.")
             tracks = parse_ytdlp_music_entries(out, default_source="spotify", limit=min(8, limit))
             if tracks and sp_thumb:
                 tracks[0].thumbnail_url = sp_thumb
@@ -430,18 +644,20 @@ async def search_music(
         rc, out, err = await _run_ytdlp_cmd(
             ["--no-playlist", "--dump-json", safe_url],
             bin_dir,
+            data_dir=data_dir,
         )
         if rc != 0 and not out.strip():
-            raise RuntimeError(err.strip()[:220] or "No se pudo leer ese enlace de audio.")
+            raise RuntimeError(_safe_log_text(err) or "No se pudo leer ese enlace de audio.")
         tracks = parse_ytdlp_music_entries(out, default_source="soundcloud" if is_soundcloud_url(safe_url) else "youtube", limit=1)
         return tracks
 
     rc, out, err = await _run_ytdlp_cmd(
         ["--flat-playlist", "--dump-json", f"ytsearch{max(1, min(limit, 30))}:{raw}"],
         bin_dir,
+        data_dir=data_dir,
     )
     if rc != 0 and not out.strip():
-        raise RuntimeError(err.strip()[:220] or "No se encontraron resultados de música.")
+        raise RuntimeError(_safe_log_text(err) or "No se encontraron resultados de música.")
     return parse_ytdlp_music_entries(out, default_source="youtube", limit=limit)
 
 
@@ -643,6 +859,8 @@ async def download_and_tag_audio(
     dest_dir: Path,
     bin_dir: Path,
     fmt: str = "mp3",
+    *,
+    data_dir: Path | None = None,
 ) -> tuple[Path, Path | None, int]:
     """Descarga audio con yt-dlp, incrusta carátula + metadatos con FFmpeg y devuelve (audio, thumb, duracion)."""
     target_fmt = (fmt or "mp3").strip().lower().lstrip(".")
@@ -650,6 +868,7 @@ async def download_and_tag_audio(
         target_fmt = "mp3"
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_url = _validate_external_url(track.url)
+    yt_mode = _is_youtube_music_url(safe_url)
 
     work_dir = Path(tempfile.mkdtemp(prefix="mus_", dir=str(dest_dir)))
     raw_audio_tpl = str(work_dir / "source.%(ext)s")
@@ -658,20 +877,130 @@ async def download_and_tag_audio(
     final_path = dest_dir / final_name
 
     try:
+        base_args = [
+            "--no-playlist",
+            "-f",
+            "bestaudio/best",
+            "-o",
+            raw_audio_tpl,
+            safe_url,
+        ]
         rc, _out, err = await _run_ytdlp_cmd(
-            [
-                "--no-playlist",
-                "-f",
-                "bestaudio/best",
-                "-o",
-                raw_audio_tpl,
-                safe_url,
-            ],
+            base_args,
             bin_dir,
             timeout=180.0,
+            data_dir=data_dir,
         )
+        yt_real_err = err if rc != 0 else ""
+
+        if rc != 0 and yt_mode and _is_youtube_retryable_error(err):
+            for yt_client in _YOUTUBE_FALLBACK_CLIENTS:
+                _clear_partial_source_files(work_dir)
+                logger.info("Music: reintentando YouTube con player_client=%s...", yt_client)
+                rc_yt, _out_yt, err_yt = await _run_ytdlp_cmd(
+                    base_args,
+                    bin_dir,
+                    timeout=180.0,
+                    data_dir=data_dir,
+                    youtube_player_client=yt_client,
+                )
+                if rc_yt == 0 and any(p.is_file() and p.name.startswith("source.") for p in work_dir.iterdir()):
+                    rc = 0
+                    break
+                if err_yt and "no such option" not in err_yt.lower():
+                    yt_real_err = err_yt
+
+            if rc != 0 and await asyncio.to_thread(ensure_curl_cffi, bin_dir):
+                _clear_partial_source_files(work_dir)
+                logger.info("Music: reintentando YouTube con --impersonate chrome...")
+                rc_imp, _out_imp, err_imp = await _run_ytdlp_cmd(
+                    base_args,
+                    bin_dir,
+                    timeout=180.0,
+                    data_dir=data_dir,
+                    impersonate=True,
+                )
+                if rc_imp == 0 and any(p.is_file() and p.name.startswith("source.") for p in work_dir.iterdir()):
+                    rc = 0
+                elif err_imp and "no such option" not in err_imp.lower():
+                    yt_real_err = err_imp
+
+            if rc != 0:
+                ck_present = _resolve_music_youtube_cookies(bin_dir, data_dir=data_dir) is not None
+                cookies_dead = "cookies are no longer valid" in (yt_real_err or err or "").lower()
+                if ck_present:
+                    _clear_partial_source_files(work_dir)
+                    logger.warning(
+                        "Music YouTube: comparando extracción sin cookies tras fallar con cookies (archivo conservado; cookies_expired=%s).",
+                        cookies_dead,
+                    )
+                    rc_nc, _out_nc, err_nc = await _run_ytdlp_cmd(
+                        base_args,
+                        bin_dir,
+                        timeout=180.0,
+                        data_dir=data_dir,
+                        use_cookies=False,
+                    )
+                    if rc_nc == 0 and any(p.is_file() and p.name.startswith("source.") for p in work_dir.iterdir()):
+                        logger.info("Music YouTube: la extracción sin cookies funcionó; revisar la sesión almacenada.")
+                        rc = 0
+                    else:
+                        logger.warning(
+                            "Music YouTube: extracción sin cookies también falló (resultado=%s).",
+                            classify_youtube_error(err_nc) if classify_youtube_error is not None else "unknown",
+                        )
+
+            if rc != 0 and resolve_youtube_fallback_stream is not None:
+                _clear_partial_source_files(work_dir)
+                fb_res = await resolve_youtube_fallback_stream(
+                    safe_url,
+                    audio_only=True,
+                    validate_url_fn=_validate_external_url,
+                )
+                if fb_res is not None:
+                    fb_url, fb_label, fb_headers = fb_res
+                    logger.info("Music YouTube: usando respaldo anónimo (%s).", fb_label)
+                    try:
+                        if any(tok in fb_url.lower() for tok in (".m3u8", ".mpd")):
+                            fb_args = [
+                                "--no-playlist",
+                                "-f",
+                                "bestaudio/best",
+                                "-o",
+                                raw_audio_tpl,
+                                fb_url,
+                            ]
+                            rc_fb, _out_fb, err_fb = await _run_ytdlp_cmd(
+                                fb_args,
+                                bin_dir,
+                                timeout=180.0,
+                                data_dir=data_dir,
+                                use_cookies=False,
+                            )
+                            if rc_fb == 0 and any(p.is_file() and p.name.startswith("source.") for p in work_dir.iterdir()):
+                                rc = 0
+                            elif err_fb:
+                                logger.warning(
+                                    "Music YouTube: respaldo segmentado (%s) falló: %s",
+                                    fb_label,
+                                    _safe_log_text(err_fb, 180),
+                                )
+                        else:
+                            ext_out = ".webm" if "webm" in fb_url.lower() else ".m4a"
+                            await _download_fallback_audio_stream(
+                                fb_url,
+                                work_dir / f"source{ext_out}",
+                                fb_headers,
+                                timeout_sec=180.0,
+                            )
+                            rc = 0
+                    except Exception as exc:
+                        logger.warning("Music YouTube: descarga por respaldo (%s) falló: %s", fb_label, exc)
+
         if rc != 0:
-            raise RuntimeError(err.strip()[:220] or "No se pudo descargar el audio de esa canción.")
+            if yt_mode and format_youtube_blocked_message is not None and _is_youtube_retryable_error(yt_real_err or err):
+                raise RuntimeError(format_youtube_blocked_message(yt_real_err or err, used_fallback=True))
+            raise RuntimeError(_safe_log_text(yt_real_err or err) or "No se pudo descargar el audio de esa canción.")
 
         downloaded = [p for p in work_dir.iterdir() if p.is_file() and p.name.startswith("source.")]
         if not downloaded:

@@ -367,7 +367,7 @@ def register_social_handlers(
                     build_music_track_keyboard,
                 )
 
-                tracks = await search_music(song_query, config.bin_dir, limit=5)
+                tracks = await search_music(song_query, config.bin_dir, limit=5, data_dir=Path(config.data_dir))
             except Exception as exc:
                 logger.warning("Error buscando canción detectada (%s): %s", song_query, exc)
                 await safe_edit_text(

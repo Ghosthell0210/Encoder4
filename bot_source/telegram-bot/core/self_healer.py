@@ -537,7 +537,8 @@ class SelfHealingSupervisor:
             )
 
         from core.git_updater import (
-            format_bundled_release_announcement,
+            build_git_range_summary,
+            choose_update_channel_summary,
             get_current_git_sha,
             load_bundled_release_notes,
         )
@@ -552,6 +553,17 @@ class SelfHealingSupervisor:
         has_new_bundled_release = bool(cur_rel_id and cur_rel_id != last_rel_id)
         external_git_update = bool(pending_update != "1" and not pending_chan_note and prev_sha and cur_sha and prev_sha != cur_sha)
 
+        external_summary = ""
+        if external_git_update:
+            try:
+                external_summary = await build_git_range_summary(
+                    self.config.base_dir,
+                    before_sha=prev_sha,
+                    after_sha=cur_sha,
+                )
+            except Exception as exc:
+                logger.warning("No se pudo generar el resumen de la actualización externa: %s", exc)
+
         if cur_sha and callable(getattr(self.db, "set_setting", None)):
             await self.db.set_setting("last_announced_git_sha", cur_sha)
 
@@ -559,14 +571,14 @@ class SelfHealingSupervisor:
             await self.db.set_setting("pending_post_update_audit", "")
             await self.db.set_setting("pending_update_channel_notice", "")
 
-            if pending_chan_note.strip():
-                chan_summary = pending_chan_note.strip()
-            elif bundled_note is not None:
-                chan_summary = format_bundled_release_announcement(bundled_note)
-            else:
-                chan_summary = "• ⚡ **Mejorado:** Actualización de mantenimiento y mejoras generales del bot."
+            chan_summary = choose_update_channel_summary(
+                pending_summary=pending_chan_note,
+                external_summary=external_summary,
+                bundled_note=bundled_note,
+                use_bundled_note=has_new_bundled_release,
+            )
 
-            if cur_rel_id and callable(getattr(self.db, "set_setting", None)):
+            if has_new_bundled_release and cur_rel_id and callable(getattr(self.db, "set_setting", None)):
                 await self.db.set_setting("last_announced_release_id", cur_rel_id)
 
             await self._post_update_to_results_channel(chan_summary)

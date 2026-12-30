@@ -829,7 +829,7 @@ def format_update_channel_announcement(summary_text: str) -> str:
         blocks.pop()
 
     blocks.append("━━━━━━━━━━━━━━━━━━━━")
-    sha_str = f'"{detected_sha[:7]}"' if detected_sha else '"latest"'
+    sha_str = f'"{detected_sha[:7]}"' if detected_sha else '"ZIP"'
     blocks.append(f"📦 Versión: {sha_str}")
     if detected_files_count > 0:
         blocks.append(f"📁 Cambios: {detected_files_count} archivos modificados.")

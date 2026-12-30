@@ -156,6 +156,8 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
             "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         }
         with tempfile.TemporaryDirectory() as td:
+            cookie_path = Path(td) / "youtube_cookies.txt"
+            cookie_path.write_text("# test placeholder; never read by mocked yt-dlp\\n", encoding="utf-8")
             with (
                 patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
                 patch.object(uploader, "ensure_curl_cffi", return_value=False),
@@ -189,7 +191,7 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
                 patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
                 patch.object(uploader, "ensure_curl_cffi", return_value=False),
                 patch.object(uploader, "_head_direct_url", AsyncMock(return_value=(False, 0, ""))),
-                patch.object(uploader, "_find_youtube_cookies_file", return_value=None),
+                patch.object(uploader, "_find_youtube_cookies_file", return_value=cookie_path),
                 patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_dl),
                 patch.object(uploader, "maybe_update_ytdlp", return_value=(True, "updated")) as upd_mock,
                 patch.object(

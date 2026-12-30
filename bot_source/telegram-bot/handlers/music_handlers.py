@@ -428,13 +428,30 @@ def register_music_handlers(
         if action == "noop":
             await query.answer()
             return
+        def _owns_ctx(entry: dict[str, Any] | None) -> bool:
+            if not entry:
+                return True
+            e_uid = entry.get("uid")
+            q_uid = getattr(query.from_user, "id", None)
+            if e_uid is None or q_uid is None:
+                return True
+            return int(e_uid) == int(q_uid) or int(q_uid) == int(config.owner_id)
+
         if action == "close":
+            ctx_c = pending_music_searches.get(token)
+            if ctx_c and not _owns_ctx(ctx_c):
+                await query.answer("No tienes permiso para cerrar esta búsqueda.", show_alert=True)
+                return
             pending_music_searches.pop(token, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
             await query.answer()
             return
         if action == "tclose":
+            tctx_c = pending_music_tracks.get(token)
+            if tctx_c and not _owns_ctx(tctx_c):
+                await query.answer("No tienes permiso para cerrar esta tarjeta.", show_alert=True)
+                return
             pending_music_tracks.pop(token, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
@@ -445,6 +462,9 @@ def register_music_handlers(
             ctx = pending_music_searches.get(token)
             if not ctx:
                 await query.answer("Búsqueda expirada. Usa /musica de nuevo.", show_alert=True)
+                return
+            if not _owns_ctx(ctx):
+                await query.answer("No tienes permiso para usar esta búsqueda.", show_alert=True)
                 return
             page = int(parts[3])
             ctx["page"] = page
@@ -462,6 +482,9 @@ def register_music_handlers(
             ctx = pending_music_searches.get(token)
             if not ctx:
                 await query.answer("Búsqueda expirada. Usa /musica de nuevo.", show_alert=True)
+                return
+            if not _owns_ctx(ctx):
+                await query.answer("No tienes permiso para usar esta búsqueda.", show_alert=True)
                 return
             idx = int(parts[3])
             tracks: list[MusicTrack] = ctx["tracks"]
@@ -492,6 +515,9 @@ def register_music_handlers(
         tctx = pending_music_tracks.get(token)
         if not tctx:
             await query.answer("Sesión de canción expirada. Vuelve a buscar con /musica.", show_alert=True)
+            return
+        if not _owns_ctx(tctx):
+            await query.answer("No tienes permiso para usar esta canción.", show_alert=True)
             return
         track: MusicTrack = tctx["track"]
 
@@ -574,6 +600,12 @@ def register_music_handlers(
             return
         action, lid = parts[1], parts[2]
         if action == "close":
+            lctx_c = pending_lyrics_cache.get(lid)
+            q_uid = getattr(query.from_user, "id", None)
+            if lctx_c and lctx_c.get("uid") is not None and q_uid is not None:
+                if int(lctx_c["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
+                    await query.answer("No tienes permiso para cerrar esta letra.", show_alert=True)
+                    return
             pending_lyrics_cache.pop(lid, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
@@ -584,6 +616,11 @@ def register_music_handlers(
             if not lctx:
                 await query.answer("Letra expirada. Usa /letra de nuevo.", show_alert=True)
                 return
+            q_uid = getattr(query.from_user, "id", None)
+            if lctx.get("uid") is not None and q_uid is not None:
+                if int(lctx["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
+                    await query.answer("No tienes permiso para descargar esta letra.", show_alert=True)
+                    return
             lyr: LyricsResult = lctx["lyrics"]
             if not lyr.synced_lyrics:
                 await query.answer("No hay versión sincronizada .lrc para esta canción.", show_alert=True)

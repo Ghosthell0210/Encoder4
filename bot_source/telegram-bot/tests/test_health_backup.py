@@ -472,7 +472,7 @@ class TestHealthBackup(unittest.TestCase):
                     owner_salud = _FakeMessage(42, "/salud")
                     await cmd_salud(client, owner_salud)  # type: ignore[operator]
                     self.assertTrue(hasattr(owner_salud, "_last_child"))
-                    self.assertIn("Salud del Bot y Dominios", owner_salud._last_child.edits[-1])
+                    self.assertIn("HYDROCOMPRESS · ESTADO DE SALUD", owner_salud._last_child.edits[-1])
 
                     # Dueño: /backup envía JSON sin secretos y borra archivo temporal
                     owner_backup = _FakeMessage(42, "/backup")
@@ -573,14 +573,14 @@ class TestHealthBackup(unittest.TestCase):
                     owner_msg = _FakeMessage(42, "/historial")
                     await cmd_hist(client, owner_msg)  # type: ignore[operator]
                     rendered = owner_msg.replies[-1]
-                    self.assertIn("Historial de Procesados", rendered)
+                    self.assertIn("HYDROCOMPRESS · HISTORIAL DE PROCESADOS", rendered)
                     self.assertIn("Real Madrid Highlights.mp4", rendered)
                     self.assertNotIn("leak_999", rendered)
 
                     # Filtro Leech por callback
                     q_leech = _FakeQuery(42, "adm:hist_f:leech")
                     await cb_admin(client, q_leech)  # type: ignore[operator]
-                    self.assertIn("Total:** `1`", q_leech.message.edits[-1])
+                    self.assertIn("Total: `1 elementos`", q_leech.message.edits[-1])
 
                     # Limpiar >30 días pide confirmación y luego poda solo k_old
                     q_prune = _FakeQuery(42, "adm:hist_prune")

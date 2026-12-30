@@ -4243,10 +4243,10 @@ async def download_from_url(
                     if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
                         arc_path.unlink(missing_ok=True)
                         if cleanup_dir is not None:
-                            shutil.rmtree(cleanup_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, cleanup_dir, True)
                         raise HtmlInsteadOfFileError("el servidor devolvió una página HTML en lugar del archivo comprimido")
                 ext_dir = dest_dir / "arc_ext"
-                shutil.rmtree(ext_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                 ext_dir.mkdir(parents=True, exist_ok=True)
 
                 def _cleanup_all() -> None:
@@ -4288,7 +4288,7 @@ async def download_from_url(
                     raise
                 except Exception as exc_no_pw:
                     last_arc_err = str(exc_no_pw)[:140]
-                    shutil.rmtree(ext_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                     ext_dir.mkdir(parents=True, exist_ok=True)
 
                 # Paso 2: Diagnosticar rápidamente si exige contraseña, está dañado o le falta una parte
@@ -4368,7 +4368,7 @@ async def download_from_url(
                         raise
                     except Exception as exc_pw:
                         last_arc_err = str(exc_pw)[:140]
-                        shutil.rmtree(ext_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                         ext_dir.mkdir(parents=True, exist_ok=True)
                         if any(
                             tok in last_arc_err.lower()
@@ -4401,7 +4401,7 @@ async def download_from_url(
                                 raise
                             except Exception as exc_pw2:
                                 last_arc_err = str(exc_pw2)[:140]
-                                shutil.rmtree(ext_dir, ignore_errors=True)
+                                await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                                 ext_dir.mkdir(parents=True, exist_ok=True)
 
                 # Paso 5: Pedir contraseña en vivo al usuario por Telegram mientras el trabajo espera
@@ -4439,7 +4439,7 @@ async def download_from_url(
                             raise
                         except Exception as exc_upw:
                             last_arc_err = str(exc_upw)[:140]
-                            shutil.rmtree(ext_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                             ext_dir.mkdir(parents=True, exist_ok=True)
 
                 if last_arc_err:
@@ -5436,7 +5436,7 @@ async def download_from_url(
             ) -> tuple[Path | None, str]:
                 await _emit_stage("Descomprimiendo juego PC...")
                 ext_dir = dest_dir / f"gz_ext_{secrets.token_hex(3)}"
-                shutil.rmtree(ext_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                 ext_dir.mkdir(parents=True, exist_ok=True)
                 extra_pws: list[str] = []
 
@@ -5553,7 +5553,7 @@ async def download_from_url(
                         raise
                     except Exception as exc_ext:
                         last_err = str(exc_ext)[:140]
-                        shutil.rmtree(ext_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                         ext_dir.mkdir(parents=True, exist_ok=True)
                         if pw_try is None:
                             st_arc = await probe_archive_status(arc_path, bin_dir, password=None)
@@ -5593,10 +5593,10 @@ async def download_from_url(
                             raise
                         except Exception as exc_upw:
                             last_err = str(exc_upw)[:140]
-                            shutil.rmtree(ext_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                             ext_dir.mkdir(parents=True, exist_ok=True)
 
-                shutil.rmtree(ext_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, ext_dir, True)
                 return None, last_err or "no se pudo extraer el archivo del juego"
 
             async def _download_gz_multipart(
@@ -5606,7 +5606,7 @@ async def download_from_url(
                 name_overrides: dict[str, str] | None = None,
             ) -> Path:
                 parts_dir = dest_dir / f"gz_parts_{secrets.token_hex(3)}"
-                shutil.rmtree(parts_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, parts_dir, True)
                 parts_dir.mkdir(parents=True, exist_ok=True)
                 part_files: list[Path] = []
                 try:

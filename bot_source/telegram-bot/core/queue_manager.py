@@ -2887,7 +2887,7 @@ class QueueManager:
                                 if sp != input_path:
                                     sp.unlink(missing_ok=True)
                             seg_path.unlink(missing_ok=True)
-                            shutil.rmtree(subparts_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, subparts_dir, True)
 
                     if job.local_input_path is None:
                         with contextlib.suppress(OSError):
@@ -3587,7 +3587,7 @@ class QueueManager:
                 self._domain_last_job_end[url_domain_key] = time.monotonic()
             stop_job_capture(job.job_id, ctx_token)
             if not defer_cleanup:
-                shutil.rmtree(job_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, job_dir, True)
 
     @staticmethod
     def _is_batch_prep_complete(batch: BatchState) -> bool:
@@ -3762,7 +3762,7 @@ class QueueManager:
                         )
                     finally:
                         if item.job_dir is not None:
-                            shutil.rmtree(item.job_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, item.job_dir, True)
                         item.files_to_send.clear()
 
                 batch.next_upload_idx = idx + 1

@@ -521,7 +521,7 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
                 asyncio.run(cmd_leech(app, msg))
 
             panel = msg.replies[-1]
-            self.assertIn("Carpeta MEGA Detectada", panel.text)
+            self.assertIn("HYDROCOMPRESS · CARPETA MEGA", panel.text)
             flat_cbs = [btn.callback_data for row in panel.reply_markup.inline_keyboard for btn in row]
             tog0 = next(c for c in flat_cbs if c.startswith("fld:tog:") and ":0:" in c)
             job_id = tog0.split(":")[2]

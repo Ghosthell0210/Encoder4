@@ -543,7 +543,7 @@ class TestBooksSearchAndHandlers(unittest.TestCase):
             m1 = _FakeMsg("/libros")
             await cmd_libros_fn(fake_app, m1)
             self.assertIn(42, books_handlers.awaiting_books_search_users)
-            self.assertIn("Buscador de Libros Legales", m1.replies[0]["text"])
+            self.assertIn("HYDROCOMPRESS · BUSCADOR DE LIBROS", m1.replies[0]["text"])
 
             # 2) El usuario envía consulta en texto plano (grupo -1)
             with mock.patch.object(books_handlers, "search_books", side_effect=_fake_search):

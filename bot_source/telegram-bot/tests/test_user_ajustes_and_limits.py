@@ -231,9 +231,9 @@ class TestUserAjustesAndLimits(unittest.TestCase):
         )
         self.assertIn("1 / 3", card)
         self.assertIn("estricto en orden", card)
-        self.assertIn("1 activo(s) · 4 en cola", card)
+        self.assertIn("1 activos · 4 en cola", card)
         self.assertIn("Documento", card)
-        self.assertIn("Captura `/ls`", card)
+        self.assertIn("Captura (/ls):", card)
         self.assertIn("(propio)", card)
         self.assertNotIn("global · global", card)
 

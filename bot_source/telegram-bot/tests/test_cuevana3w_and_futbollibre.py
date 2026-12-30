@@ -1767,7 +1767,7 @@ https://cdn.example.net/live/480p.m3u8
                         u_url, u_key = await db.get_user_futbol_rtmp(99)
                         self.assertEqual(u_url, "rtmps://dc4-1.rtmp.t.me/s")
                         self.assertEqual(u_key, "9999:USERSECRETKEY9")
-                        self.assertTrue(any("Destino RTMP personal" in r and "guardado" in r for r in replies))
+                        self.assertTrue(any("DESTINO RTMP PERSONAL" in r and "GUARDADO" in r for r in replies))
                         self.assertEqual(await db.get_setting("futbol_rtmp_key", ""), "")
 
                         await cmd_fn(None, _Msg("/futbol rtmp off"))

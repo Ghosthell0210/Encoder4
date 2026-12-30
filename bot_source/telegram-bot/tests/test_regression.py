@@ -439,7 +439,7 @@ class TestRegression(unittest.TestCase):
         self.assertIn("5.00 MB/s", card_user)
         self.assertIn("1080p", card_user)
         self.assertNotIn("Sistema:", card_user)
-        self.assertIn("CPU `42.0%`", card_owner)
+        self.assertIn("CPU: `42.0%`", card_owner)
         self.assertIn("Hilos:", card_owner)
 
     def test_git_updater_nested_repo_sync_preserves_env(self) -> None:
@@ -697,9 +697,9 @@ class TestHydroCompress40UX(unittest.TestCase):
             canal_label="Mi Canal",
             session_label="Conectada",
         )
-        self.assertIn("HydroCompress 4.0", home_user)
-        self.assertIn("Libre (0 en curso)", home_user)
-        self.assertIn("HydroCompress 4.0", home_owner)
+        self.assertIn("HYDROCOMPRESS 4.0", home_user)
+        self.assertIn("Libre · 0 en curso", home_user)
+        self.assertIn("HYDROCOMPRESS 4.0", home_owner)
         self.assertNotIn("CPU Host:", home_owner)
 
         kb_user = ui_helpers.build_main_menu_keyboard(is_owner=False)
@@ -726,7 +726,7 @@ class TestHydroCompress40UX(unittest.TestCase):
         settings_txt = ui_helpers.format_user_settings_card(
             auto_mode=True, canal_label="-100123", has_thumb=True, watermark_text="@Test", watermark_pos="br", watched_count=2
         )
-        self.assertIn("Mis Ajustes", settings_txt)
+        self.assertIn("HYDROCOMPRESS · AJUSTES PERSONALES", settings_txt)
         settings_cbs = [getattr(b, "callback_data", "") for r in ui_helpers.build_user_settings_keyboard(auto_mode=True, has_thumb=True, has_watermark=True).inline_keyboard for b in r]
         for expected in ("menu:toggle_auto_cfg", "menu:del_thumb", "menu:del_wm", "menu:home"):
             self.assertIn(expected, settings_cbs)

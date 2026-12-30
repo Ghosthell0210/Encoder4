@@ -53,16 +53,23 @@ pending_pcgames_searches: dict[str, dict[str, Any]] = {}
 pending_pcgames_details: dict[str, dict[str, Any]] = {}
 awaiting_pcgames_search_users: set[int] = set()
 _PCGAMES_CACHE_TTL = 900.0
+_MAX_PCGAMES_SEARCHES = 60
+_MAX_PCGAMES_DETAILS = 120
 
 
 def _cleanup_pcgames_caches() -> None:
     now = time.time()
-    for k, d in list(pending_pcgames_searches.items()):
-        if now - d.get("ts", 0) > _PCGAMES_CACHE_TTL:
-            pending_pcgames_searches.pop(k, None)
-    for k, d in list(pending_pcgames_details.items()):
-        if now - d.get("ts", 0) > _PCGAMES_CACHE_TTL:
-            pending_pcgames_details.pop(k, None)
+    for store, limit in (
+        (pending_pcgames_searches, _MAX_PCGAMES_SEARCHES),
+        (pending_pcgames_details, _MAX_PCGAMES_DETAILS),
+    ):
+        for k, d in list(store.items()):
+            if now - d.get("ts", 0) > _PCGAMES_CACHE_TTL:
+                store.pop(k, None)
+        if len(store) > limit:
+            oldest = sorted(store.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+            for k, _ in oldest[: len(store) - limit]:
+                store.pop(k, None)
 
 
 def _item_source(item: Any) -> str:

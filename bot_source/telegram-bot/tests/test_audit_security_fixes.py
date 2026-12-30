@@ -136,6 +136,33 @@ class TestAuditSecurityFixes(unittest.TestCase):
         self.assertIn('await query.answer("No autorizado.", show_alert=True)', cb_job_chunk)
         self.assertIn("queue_mgr.get_job_owner_id(job_id)", cb_job_chunk)
 
+    def test_music_and_social_callbacks_enforce_ownership(self) -> None:
+        mus_src = (BOT_ROOT / "handlers" / "music_handlers.py").read_text(encoding="utf-8")
+        self.assertIn("def _owns_ctx(", mus_src)
+        lyr_start = mus_src.index("async def cb_lyrics(")
+        lyr_chunk = mus_src[lyr_start:]
+        self.assertGreaterEqual(lyr_chunk.count("config.owner_id"), 2)
+
+        soc_src = (BOT_ROOT / "handlers" / "social_handlers.py").read_text(encoding="utf-8")
+        soc_start = soc_src.index("async def cb_social(")
+        soc_chunk = soc_src[soc_start : soc_start + 1500]
+        self.assertGreaterEqual(soc_chunk.count("config.owner_id"), 2)
+
+    def test_pcgames_cache_cap_and_git_updater_precompiled_regexes(self) -> None:
+        pc_src = (BOT_ROOT / "handlers" / "pcgames_handlers.py").read_text(encoding="utf-8")
+        self.assertIn("_MAX_PCGAMES_SEARCHES", pc_src)
+        self.assertIn("_MAX_PCGAMES_DETAILS", pc_src)
+        self.assertIn("len(store) > limit", pc_src)
+
+        gu_src = (BOT_ROOT / "core" / "git_updater.py").read_text(encoding="utf-8")
+        for const in ("_TAG_NOVELTY_RE", "_TAG_REMOVAL_RE", "_TAG_FIX_RE", "_TAG_IMPROVEMENT_RE"):
+            self.assertIn(f"{const} = re.compile(", gu_src)
+
+        qm_src = (BOT_ROOT / "core" / "queue_manager.py").read_text(encoding="utf-8")
+        self.assertIn("await asyncio.to_thread(shutil.rmtree, job_dir, True)", qm_src)
+        arc_src = (BOT_ROOT / "core" / "archive_tools.py").read_text(encoding="utf-8")
+        self.assertIn("await asyncio.to_thread(_dir_size_bytes, dest_dir)", arc_src)
+
 
 if __name__ == "__main__":
     unittest.main()

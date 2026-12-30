@@ -1440,7 +1440,7 @@ async def extract_archive(
 
         _cleanup_symlinks(dest_dir)
         if size_err:
-            shutil.rmtree(dest_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, dest_dir, True)
             raise RuntimeError(size_err)
 
         out_s = (out_b or b"").decode("utf-8", errors="replace")
@@ -1478,9 +1478,9 @@ async def extract_archive(
         detail = _mask_secret((err_s or out_s).strip(), password)[:240]
         raise RuntimeError(f"Error descomprimiendo {target_archive.name}: {detail}")
 
-    total_after = _dir_size_bytes(dest_dir)
+    total_after = await asyncio.to_thread(_dir_size_bytes, dest_dir)
     if total_after > max_bytes:
-        shutil.rmtree(dest_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, dest_dir, True)
         raise RuntimeError(
             f"El tamaño descomprimido supera el límite configurado (MAX_EXTRACT_GB={max_gb:.1f} GB)."
         )
@@ -1670,7 +1670,7 @@ async def create_workspace_archive_parts(
     usage = shutil.disk_usage(dest_dir)
     est_needed = int(total_src_bytes * (1.05 if norm_level == "store" else 1.0)) + min_free_reserve_bytes
     if total_src_bytes > 0 and usage.free < est_needed:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
         raise RuntimeError(
             f"Espacio insuficiente en disco para crear el paquete (libre: {usage.free // (1024**2)} MB, requerido aprox.: {est_needed // (1024**2)} MB)."
         )
@@ -1774,7 +1774,7 @@ async def create_workspace_archive_parts(
             raise
         return moved
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
 
 async def create_workspace_archive(

@@ -30,6 +30,16 @@ _SYNC_SKIP_DIRS = {
     "node_modules",
 }
 
+_CHANGELOG_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
+_CHANGELOG_FILES_RE = re.compile(r"(\d+)\s*archivo")
+_TAG_NOVELTY_RE = re.compile(r"^(?:✨\s*)?(?:\*\*)?(?:Añadido|Nuevo):?(?:\*\*)?\s*", re.IGNORECASE)
+_TAG_REMOVAL_RE = re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE)
+_TAG_FIX_RE = re.compile(r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido|Arreglado|Reparado|Solucionado):?(?:\*\*)?\s*", re.IGNORECASE)
+_TAG_IMPROVEMENT_RE = re.compile(
+    r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Actualizado|Nota):?(?:\*\*)?\s*",
+    re.IGNORECASE,
+)
+
 
 def _build_remote_url(repo_url: str, username: str, token: str) -> str:
     clean = repo_url.strip()
@@ -731,35 +741,33 @@ def format_update_channel_announcement(summary_text: str) -> str:
         low = clean.lower()
 
         if "versión" in low or "commit" in low or "`" in clean:
-            m_sha = re.search(r"`([0-9a-f]{7,40})`", clean)
+            m_sha = _CHANGELOG_SHA_RE.search(clean)
             if m_sha and not detected_sha:
                 detected_sha = m_sha.group(1)[:7]
         if "archivo" in low:
-            m_fc = re.search(r"(\d+)\s*archivo", low)
+            m_fc = _CHANGELOG_FILES_RE.search(low)
             if m_fc and detected_files_count == 0:
                 detected_files_count = int(m_fc.group(1))
-
         # No mostrar nunca la línea técnica de versión/archivos dentro de "Mejoras".
         if _is_metadata_version_line(clean):
             continue
-
         if clean.startswith("✨") or "añadido:" in low or "nuevo:" in low or "soporte" in low:
-            text = _strip_bullet_tag(clean, re.compile(r"^(?:✨\s*)?(?:\*\*)?(?:Añadido|Nuevo):?(?:\*\*)?\s*", re.IGNORECASE))
+            text = _strip_bullet_tag(clean, _TAG_NOVELTY_RE)
             text = _strip_filename_parens(text)
             if text and not _is_raw_english_commit(text) and text not in novelties:
                 novelties.append(text)
         elif clean.startswith("🗑️") or "quitado:" in low or "eliminado:" in low or "retirado:" in low:
-            text = _strip_bullet_tag(clean, re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE))
+            text = _strip_bullet_tag(clean, _TAG_REMOVAL_RE)
             text = _strip_filename_parens(text)
             if text and not _is_raw_english_commit(text) and text not in removals:
                 removals.append(text)
         elif clean.startswith("🔧") or "corregido:" in low or "arreglado:" in low or "reparado:" in low or "solucionado:" in low:
-            text = _strip_bullet_tag(clean, re.compile(r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido|Arreglado|Reparado|Solucionado):?(?:\*\*)?\s*", re.IGNORECASE))
+            text = _strip_bullet_tag(clean, _TAG_FIX_RE)
             text = _strip_filename_parens(text)
             if text and not _is_raw_english_commit(text) and text not in fixes:
                 fixes.append(text)
         elif clean.startswith(("♻️", "⚡", "📌", "📝", "💬")) or "mejorado:" in low or "optimizado:" in low or "actualizado:" in low:
-            text = _strip_bullet_tag(clean, re.compile(r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Actualizado|Nota):?(?:\*\*)?\s*", re.IGNORECASE))
+            text = _strip_bullet_tag(clean, _TAG_IMPROVEMENT_RE)
             text = _strip_filename_parens(text)
             if text and not _is_raw_english_commit(text) and text not in improvements:
                 improvements.append(text)

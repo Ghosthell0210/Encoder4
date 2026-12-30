@@ -157,9 +157,6 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("remux", "Limpiar pistas y cambiar contenedor sin recodificar"),
     BotCommand("unzip", "Descomprimir .zip/.rar/.7z en /ls"),
     BotCommand("canal", "Configurar canal o grupo de destino"),
-    BotCommand("canales", "Seguir canales en vivo o series"),
-    BotCommand("ajustes", "Tus ajustes y límite de subidas simultáneas"),
-    BotCommand("queue", "Ver cola de trabajos activos"),
     BotCommand("cancel", "Cancelar trabajos o búsquedas en curso"),
     BotCommand("help", "Guía interactiva de uso"),
 ]
@@ -167,18 +164,6 @@ USER_BOT_COMMANDS: list[BotCommand] = [
 OWNER_BOT_COMMANDS: list[BotCommand] = [
     *USER_BOT_COMMANDS,
     BotCommand("admin", "Centro de administración y servidor"),
-    BotCommand("limites", "Ajustar límites exactos (RAM, CPU, disco, cola)"),
-    BotCommand("live", "Monitor de CPU, RAM y trabajos en vivo"),
-    BotCommand("usage", "Consumo real de recursos por trabajo"),
-    BotCommand("logs", "Ver últimos registros o bot.log"),
-    BotCommand("audit", "Auditar salud de módulos y plugins"),
-    BotCommand("salud", "Estado de salud, disco, proxies y dominios"),
-    BotCommand("backup", "Exportar respaldo JSON seguro (sin secretos)"),
-    BotCommand("historial", "Consultar, filtrar y limpiar historial"),
-    BotCommand("restore", "Combinar respaldo JSON sin borrar datos"),
-    BotCommand("incidentes", "Historial de incidentes y diagnósticos"),
-    BotCommand("users", "Gestionar lista blanca de acceso"),
-    BotCommand("proxy", "Configurar o probar proxies web"),
     BotCommand("setytcookies", "Subir cookies seguras de YouTube (privado)"),
     BotCommand("ytcookies", "Estado, prueba o borrado de cookies YouTube"),
     BotCommand("setduckdns", "Configurar DuckDNS + HTTPS Mini App (30035)"),
@@ -187,10 +172,7 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("setdump", "Canal puente para archivos 2–4 GB"),
     BotCommand("login", "Vincular cuenta Telegram (4 GB / Auto-Live)"),
     BotCommand("logout", "Desconectar cuenta Telegram vinculada"),
-    BotCommand("purge", "Limpiar archivos y enlaces temporales"),
     BotCommand("cancelall", "Cancelar toda la cola activa"),
-    BotCommand("update", "Actualizar desde GitHub y reiniciar"),
-    BotCommand("restart", "Reiniciar el bot de forma segura"),
 ]
 
 

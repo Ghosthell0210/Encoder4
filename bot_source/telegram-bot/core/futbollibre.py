@@ -42,13 +42,11 @@ from core.web_sniffer import _validate_external_url, sniff_web_media
 
 logger = logging.getLogger("hydrocompress.futbollibre")
 
-DEFAULT_FUTBOL_BASE = "https://futbollibretvhd.org"
+DEFAULT_FUTBOL_BASE = "https://futbollibreaqui.org"
 FUTBOL_FALLBACK_BASES: tuple[str, ...] = (
-    "https://futbollibretvhd.org",
+    "https://futbollibreaqui.org",
     "https://futbollibrehoy.org",
     "https://futbol-libre.tv",
-    "https://librefutboltv.su",
-    "https://futbollibretv.pe",
 )
 DEFAULT_FUTBOL_TIMEZONE = "America/Caracas"
 

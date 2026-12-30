@@ -800,7 +800,7 @@ class TestCuevana3wAndFutbolLibre(unittest.TestCase):
         asyncio.run(_run())
 
     def test_futbol_diaries_json_venezuela_time_and_http_hops(self) -> None:
-        self.assertEqual(futbollibre.DEFAULT_FUTBOL_BASE, "https://futbollibretvhd.org")
+        self.assertEqual(futbollibre.DEFAULT_FUTBOL_BASE, "https://futbollibreaqui.org")
         cfg_url = futbollibre.parse_futbol_config_js('export const AGENDA_URL = "https://api.wqxag.com/diaries.json";')
         self.assertEqual(cfg_url, "https://api.wqxag.com/diaries.json")
 

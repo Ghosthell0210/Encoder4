@@ -408,13 +408,18 @@ def maybe_update_ytdlp(
     env = build_disk_safe_env(bin_dir)
     local_bin = bin_dir / "yt-dlp"
     try:
-        if local_bin.is_file() and existing == str(local_bin):
-            res = subprocess.run([str(local_bin), "-U"], env=env, capture_output=True, text=True, timeout=180)
+        # Cualquier ejecutable standalone de yt-dlp (local o del PATH) debe
+        # actualizarse con su propio updater. No usar pip en ese caso: podría
+        # actualizar otro paquete mientras el proceso sigue invocando el binario viejo.
+        existing_parts = shlex.split(existing)
+        standalone_path = Path(existing_parts[0]) if len(existing_parts) == 1 else None
+        if standalone_path is not None and standalone_path.is_file():
+            res = subprocess.run([str(standalone_path), "-U"], env=env, capture_output=True, text=True, timeout=180)
             out_msg = (res.stdout or res.stderr or "").strip()
             ok = res.returncode == 0
             detail = out_msg.splitlines()[-1][:180] if out_msg else ("actualizado" if ok else f"rc={res.returncode}")
             if not ok:
-                logger.warning("Falló auto-actualización binaria de yt-dlp: %s", detail)
+                logger.warning("Falló auto-actualización binaria de yt-dlp (%s): %s", standalone_path, detail)
             _save_marker(ok, detail)
             return ok, detail
 

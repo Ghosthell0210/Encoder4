@@ -3355,6 +3355,15 @@ async def _run_ytdlp_download(
     youtube_player_client: str | None = None,
 ) -> tuple[int, Path | None, str]:
     url = _validate_external_url(url)
+    if _is_youtube_url(url):
+        client_label = youtube_player_client or "default"
+        cookies_state = "present" if cookies_file and cookies_file.is_file() else "absent"
+        logger.info(
+            "YouTube yt-dlp intento: client=%s cookies=%s impersonate=%s",
+            client_label,
+            cookies_state,
+            bool(impersonate),
+        )
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", audio_lang or "")
     h_filt = f"[height<={max_height}]" if max_height else ""
     base_filt = f"[format_id!^=?timeline][format_note!=?Timeline]{h_filt}"
@@ -5988,10 +5997,14 @@ async def download_from_url(
                     yt_real_err = err_imp
 
         if yt_mode and _is_youtube_bot_check_error(yt_real_err or last_err):
-            # Si las cookies guardadas expiraron, intentar una pasada limpia sin cookies antes de los respaldos externos
+            # Comparación controlada: mismo vídeo/servidor, primero con cookies y luego sin ellas.
+            # No se altera ni se elimina el archivo guardado.
             cookies_dead = "cookies are no longer valid" in (yt_real_err or last_err or "").lower()
-            if cookies_file is not None and cookies_dead and not cancel_event.is_set():
-                logger.warning("Cookies de YouTube expiradas en descarga; reintentando una vez sin cookies.")
+            if cookies_file is not None and cookies_file.is_file() and not cancel_event.is_set():
+                logger.warning(
+                    "YouTube: comparando extracción sin cookies tras fallar con cookies (archivo conservado; cookies_expired=%s).",
+                    cookies_dead,
+                )
                 rc_nc, file_nc, err_nc = await _run_ytdlp_download(
                     ytdlp,
                     url,
@@ -6004,12 +6017,16 @@ async def download_from_url(
                     on_progress=on_progress,
                     audio_lang=audio_lang,
                     audio_only=audio_only,
-                    youtube_player_client="android_vr",
                 )
                 if rc_nc == 0 and file_nc is not None:
+                    logger.info("YouTube: la prueba sin cookies funcionó; revisar la sesión almacenada.")
                     return file_nc
-                if err_nc and not _is_login_redirect_error(err_nc):
-                    yt_real_err = err_nc
+                logger.warning(
+                    "YouTube: prueba sin cookies también falló (resultado=%s).",
+                    classify_youtube_error(err_nc) if classify_youtube_error else "unknown",
+                )
+                # Mantener como error principal el fallo autenticado para no confundir el diagnóstico.
+
 
             # Capa 2: auto-actualizar yt-dlp (cooldown 24 h) y reintentar una vez antes de respaldos externos
             upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)

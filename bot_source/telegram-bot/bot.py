@@ -87,6 +87,7 @@ from core.ffmpeg_bootstrap import (
     ensure_playwright_chromium,
     ensure_tgcrypto,
     ensure_ytdlp,
+    maybe_update_ytdlp,
     has_curl_cffi,
     verify_playwright_readiness,
 )
@@ -279,6 +280,22 @@ async def main() -> None:
 
     ensure_ffmpeg(config.bin_dir)
     ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
+    if ytdlp_cmd:
+        # Comprobar GitHub en cada arranque, sin cooldown: el bot empieza usando
+        # la versión más reciente disponible y registra si la actualización falla.
+        updated, update_detail = await asyncio.to_thread(
+            maybe_update_ytdlp,
+            config.bin_dir,
+            data_dir=config.data_dir,
+            force=True,
+        )
+        logger.info(
+            "yt-dlp actualización de arranque: %s | %s",
+            "correcta" if updated else "sin actualización/no disponible",
+            update_detail,
+        )
+        # Re-detectar el ejecutable tras actualizar para evitar conservar una ruta obsoleta.
+        ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
     if not ytdlp_cmd:
         logger.warning("yt-dlp no disponible al arranque; se reintentará al recibir enlaces.")
     curl_ok = await asyncio.to_thread(has_curl_cffi)

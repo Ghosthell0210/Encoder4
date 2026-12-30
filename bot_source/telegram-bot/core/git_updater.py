@@ -675,15 +675,17 @@ def load_bundled_release_notes(app_dir: Path | None = None) -> dict[str, Any] | 
 
 
 def format_bundled_release_announcement(note: dict[str, Any]) -> str:
-    """Formatea un anuncio de actualización claro en español a partir de release_notes.json."""
-    release_id = str(note.get("release_id") or "latest").strip()[:32]
+    """Formatea un anuncio a partir de notas de versión que describen cambios concretos."""
     novelties = [str(x).strip() for x in (note.get("novedades") or []) if str(x).strip()]
     improvements = [str(x).strip() for x in (note.get("mejoras") or []) if str(x).strip()]
     fixes = [str(x).strip() for x in (note.get("correcciones") or []) if str(x).strip()]
     removals = [str(x).strip() for x in (note.get("eliminaciones") or []) if str(x).strip()]
 
+    # No fabricar anuncios genéricos cuando release_notes.json no describe cambios.
     if not novelties and not improvements and not fixes and not removals:
-        improvements.append("Mantenimiento general y mejoras de estabilidad del bot.")
+        return ""
+
+    release_id = str(note.get("release_id") or note.get("version") or note.get("commit_sha") or "sin etiqueta").strip()[:32]
 
     blocks = ["🚀 Actualización del bot", "━━━━━━━━━━━━━━━━━━━━"]
     if novelties:

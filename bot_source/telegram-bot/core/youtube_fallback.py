@@ -59,13 +59,14 @@ def classify_youtube_error(err_text: str) -> str:
         return "po_token_required"
     if "cookies are no longer valid" in low:
         return "cookies_expired"
+    if any(tok in low for tok in ("no video formats found", "requested format is not available", "no formats found")):
+        return "no_formats"
     if any(
         tok in low
         for tok in (
             "nsig extraction failed",
             "unable to extract",
             "signature extraction failed",
-            "please report this issue on",
             "ejs",
         )
     ):
@@ -86,8 +87,10 @@ def format_youtube_blocked_message(err_text: str, *, used_fallback: bool = True)
         extra = "YouTube pidió un reto PO Token."
     elif kind == "cookies_expired":
         extra = "Las cookies opcionales guardadas expiraron; el dueño puede renovarlas con /setytcookies (cuenta secundaria)."
+    elif kind == "no_formats":
+        extra = "YouTube no entregó formatos al cliente probado; esto no demuestra que las cookies estén incorrectas."
     elif kind == "outdated_ytdlp":
-        extra = "YouTube cambió su reproductor y requiere una versión más nueva de yt-dlp."
+        extra = "Falló la extracción de firmas o del reproductor; puede requerir actualizar yt-dlp o sus componentes JavaScript."
     elif kind == "age_or_login":
         extra = "El vídeo exige verificación de edad o cuenta en YouTube (el dueño puede usar /setytcookies con una cuenta secundaria)."
     else:

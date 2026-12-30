@@ -3377,7 +3377,7 @@ def register_user_handlers(
                 logger.exception("Falló el análisis del enlace %s", url[:180])
                 await safe_edit_panel(
                     wait,
-                    f"⚠️ **No se pudo analizar el enlace**\\n`{DIVIDER}`\\n{safe_code(exc, 220)}",
+                    f"⚠️ **No se pudo analizar el enlace**\n`{DIVIDER}`\n{safe_code(exc, 220)}",
                 )
                 return
             video_id = str((parse_qs(urlparse(url).query).get("v") or [""])[0])

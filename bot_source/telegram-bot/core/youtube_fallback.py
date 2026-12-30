@@ -102,11 +102,11 @@ def format_youtube_blocked_message(err_text: str, *, used_fallback: bool = True)
     else:
         extra = "YouTube rechazó la extracción, pero la causa exacta no quedó identificada."
     tried = (
-        "Se probaron clientes alternativos, actualización de yt-dlp y respaldo sin cookies; prueba más tarde o usa un proxy."
+        "Se probaron clientes alternativos y mecanismos de respaldo; vuelve a intentarlo más tarde."
         if used_fallback
         else "Prueba más tarde o configura un proxy."
     )
-    return f"YouTube bloqueó la descarga desde esta IP ({raw_tail}). {extra} {tried}"
+    return f"YouTube no permitió completar la descarga ({raw_tail}). {extra} {tried}"
 
 
 def _parse_api_url_list(env_val: str) -> list[str]:

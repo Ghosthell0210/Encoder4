@@ -716,6 +716,25 @@ def format_bundled_release_announcement(note: dict[str, Any]) -> str:
     return "\n".join(blocks)[:3950]
 
 
+def choose_update_channel_summary(
+    pending_summary: str = "",
+    external_summary: str = "",
+    bundled_note: dict[str, Any] | None = None,
+    *,
+    use_bundled_note: bool = False,
+) -> str:
+    """Prioriza los cambios detectados en esta actualización sobre notas de versión antiguas."""
+    pending = str(pending_summary or "").strip()
+    if pending:
+        return pending
+    external = str(external_summary or "").strip()
+    if external:
+        return external
+    if use_bundled_note and bundled_note:
+        return format_bundled_release_announcement(bundled_note)
+    return "• ⚡ **Mejorado:** Mantenimiento y mejoras generales del bot."
+
+
 def format_update_channel_announcement(summary_text: str) -> str:
     """Genera un changelog profesional, claro y orientado al usuario siguiendo la plantilla requerida."""
     raw_full = (summary_text or "").strip()

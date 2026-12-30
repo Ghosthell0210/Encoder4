@@ -3369,6 +3369,34 @@ def register_user_handlers(
         except ValueError as exc:
             await safe_edit_panel(wait, f"⚠️ Enlace inválido: `{safe_code(exc, 200)}`")
             return
+        except Exception as exc:
+            # YouTube puede bloquear la extracción de formatos aunque el enlace sea válido.
+            # No dejes el mensaje de análisis colgado: conserva una ficha mínima y honesta.
+            host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+            if host not in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "youtube-nocookie.com"}:
+                logger.exception("Falló el análisis del enlace %s", url[:180])
+                await safe_edit_panel(
+                    wait,
+                    f"⚠️ **No se pudo analizar el enlace**\\n`{DIVIDER}`\\n{safe_code(exc, 220)}",
+                )
+                return
+            video_id = str((urlparse(url).query and __import__("urllib.parse", fromlist=["parse_qs"]).parse_qs(urlparse(url).query).get("v") or [""])[0])
+            if not video_id:
+                video_id = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+            video_id = video_id[:32]
+            logger.warning(
+                "YouTube metadata fallback: video_id=%s error=%s",
+                video_id or "desconocido",
+                safe_code(exc, 220),
+            )
+            probe = UrlProbeResult(
+                url=url,
+                title=f"YouTube · {video_id}" if video_id else "Vídeo de YouTube",
+                filename=f"YouTube_{video_id or 'video'}",
+                extractor_key="youtube",
+                media_id=video_id,
+                poster_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg" if video_id else "",
+            )
 
         if getattr(probe, "folder", None) is not None and probe.folder.items:
             await _present_host_folder(

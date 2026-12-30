@@ -3370,11 +3370,15 @@ async def _run_ytdlp_download(
     youtube_player_client: str | None = None,
 ) -> tuple[int, Path | None, str]:
     url = _validate_external_url(url)
-    if _is_youtube_url(url):
+    is_yt_url = _is_youtube_url(url)
+    js_rt_dl: tuple[str, str] | None = None
+    yt_pot_args: list[str] = []
+    if is_yt_url:
         client_label = youtube_player_client or "default"
         cookies_state = "present" if cookies_file and cookies_file.is_file() else "absent"
         yt_ver_dl = await asyncio.to_thread(get_ytdlp_version, ytdlp)
         js_rt_dl = await asyncio.to_thread(detect_js_runtime)
+        yt_pot_args = await asyncio.to_thread(detect_bgutil_pot_args)
         js_ver_dl = (
             (await asyncio.to_thread(get_js_runtime_version, js_rt_dl[0], js_rt_dl[1]))[0]
             if js_rt_dl
@@ -3423,7 +3427,7 @@ async def _run_ytdlp_download(
     active_proxy = net_guard.get_active_proxy(url)
     yt_remote_comp_args: list[str] = (
         await asyncio.to_thread(ytdlp_remote_components_args, ytdlp)
-        if _is_youtube_url(url)
+        if is_yt_url
         else []
     )
 
@@ -3452,12 +3456,11 @@ async def _run_ytdlp_download(
         ])
         if youtube_player_client:
             cmd.extend(["--extractor-args", f"youtube:player_client={youtube_player_client}"])
-        if _is_youtube_url(url):
-            js_rt = detect_js_runtime()
-            if js_rt:
-                cmd.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
+        if is_yt_url:
+            if js_rt_dl:
+                cmd.extend(["--js-runtimes", f"{js_rt_dl[0]}:{js_rt_dl[1]}"])
             cmd.extend(yt_remote_comp_args)
-            cmd.extend(detect_bgutil_pot_args())
+            cmd.extend(yt_pot_args)
         if impersonate:
             cmd.extend(["--impersonate", "chrome"])
         if cookies_file and cookies_file.is_file():
@@ -4642,7 +4645,7 @@ async def download_from_url(
                                         raise RuntimeError(arc_err or "archivo comprimido multiparte sin video válido")
                                     return vid
                                 except Exception:
-                                    shutil.rmtree(mp_dir, ignore_errors=True)
+                                    await asyncio.to_thread(shutil.rmtree, mp_dir, True)
                                     raise
                         matched_node = _match_ccv_folder_node(listing.nodes, ccv_post, filename_hint)
                         if matched_node is None:
@@ -4726,7 +4729,7 @@ async def download_from_url(
                                         raise RuntimeError(arc_err or "carpeta multiparte sin video válido")
                                     return vid
                                 except Exception:
-                                    shutil.rmtree(mp_dir, ignore_errors=True)
+                                    await asyncio.to_thread(shutil.rmtree, mp_dir, True)
                                     raise
                         matched_it = _match_ccv_folder_node(expanded.items, ccv_post, filename_hint)
                         if matched_it is None:
@@ -4756,7 +4759,7 @@ async def download_from_url(
 
                     if len(group_urls) > 1:
                         parts_dir = dest_dir / f"parts_{secrets.token_hex(3)}"
-                        shutil.rmtree(parts_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, parts_dir, True)
                         parts_dir.mkdir(parents=True, exist_ok=True)
                         part_files: list[Path] = []
                         try:
@@ -4787,7 +4790,7 @@ async def download_from_url(
                                 host_embed_errs.append(msg_arc)
                             return extracted_vid
                         except Exception:
-                            shutil.rmtree(parts_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, parts_dir, True)
                             raise
 
                     await _emit_stage(f"Probando servidor {_src_label(host_u)}...")

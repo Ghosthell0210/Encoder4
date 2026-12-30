@@ -1500,6 +1500,12 @@ async def _fetch_sitemap_xml(url: str, *, timeout_sec: float = 12.0) -> str:
     return ""
 
 
+_SUBMANHWA_SITEMAP_ENTRY_RE = re.compile(
+    r"<sitemap>\s*<loc>https://submanhwa\.com/([^<]+)/sitemap\.xml</loc>(?:\s*<lastmod>([^<]*)</lastmod>)?",
+    re.IGNORECASE,
+)
+
+
 async def _get_sitemap_catalog() -> list[tuple[str, str]]:
     """Obtiene y cachea el catálogo completo de mangas desde sitemap.xml (sin Cloudflare)."""
     global _SITEMAP_CATALOG_CACHE
@@ -1527,14 +1533,10 @@ async def _get_sitemap_catalog() -> list[tuple[str, str]]:
     pages_xml = await asyncio.gather(*(_fetch_sub(u) for u in sub_urls), return_exceptions=True)
     catalog: list[tuple[str, str]] = []
     seen_slugs: set[str] = set()
-    entry_re = re.compile(
-        r"<sitemap>\s*<loc>https://submanhwa\.com/([^<]+)/sitemap\.xml</loc>(?:\s*<lastmod>([^<]*)</lastmod>)?",
-        re.IGNORECASE,
-    )
     for page_res in pages_xml:
         if not isinstance(page_res, str) or not page_res:
             continue
-        for slug, lastmod in entry_re.findall(page_res):
+        for slug, lastmod in _SUBMANHWA_SITEMAP_ENTRY_RE.findall(page_res):
             clean_slug = slug.strip().strip("/")
             if not clean_slug or "/" in clean_slug or clean_slug in seen_slugs:
                 continue

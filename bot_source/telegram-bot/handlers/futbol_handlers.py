@@ -1053,7 +1053,7 @@ def register_futbol_handlers(
                                 supports_streaming=True,
                             )
                     finally:
-                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
                 return None
 
             if target_cid:

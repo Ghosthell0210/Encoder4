@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import html
 import logging
@@ -206,7 +207,7 @@ async def _send_lrc_document(client: Client, chat_id: int, lyr: LyricsResult, re
             reply_to_message_id=reply_to,
         )
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
 
 async def _present_music_query(
@@ -586,7 +587,7 @@ def register_music_handlers(
                     f"❌ **Error preparando audio:** `{safe_code(str(exc), 220)}`",
                 )
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             return
 
     @app.on_callback_query(filters.regex(r"^lyr:"))

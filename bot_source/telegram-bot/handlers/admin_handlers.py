@@ -81,6 +81,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger("hydrocompress.admin_handlers")
 
 
+_LIMITS_PAIR_RE = re.compile(
+    r"(?P<val_first>\d+(?:[.,]\d+)?)\s*"
+    r"(?:(?P<unit_first>gb|gib)\s*(?:de\s*)?(?P<key_after_unit>ram|mem(?:oria)?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract)\b"
+    r"|(?:de\s*|en\s*|por\s*)?(?P<key_after_num>cpus?|hilos?|threads?|cores?|n[uú]cleos?|en\s*cola|cola|trabajos?\s*simult[aá]neos?|trabajos?|jobs?|por\s*usuario|usuario|usr|ram|disco|disk)\b)"
+    r"|(?P<key_first>por[_\s-]*usuario|max[_\s-]*(?:user|usr)|usuario|usr|ram|mem(?:oria)?|cpus?|hilos?|threads?|cores?|n[uú]cleos?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract|cola|concurrencia|simult[aá]neos?|jobs?|trabajos?)"
+    r"\s*(?:[:=]|es|de)?\s*(?P<val_after>\d+(?:[.,]\d+)?)\s*(?:gb|gib|cpus?|hilos?|cores?)?",
+    flags=re.IGNORECASE,
+)
+
+
 def parse_exact_limits_text(raw_text: str, *, active_field: str = "") -> dict[str, Any]:
     """Interpreta entradas exactas del dueño como '10gb ram 6 cpu 50gb disco cola 3' o un número puntual."""
     txt = (raw_text or "").strip()
@@ -171,16 +181,7 @@ def parse_exact_limits_text(raw_text: str, *, active_field: str = "") -> dict[st
         elif target == "max_user_concurrent_jobs":
             out[target] = max(1, min(12, int(round(num))))
 
-    pair_re = re.compile(
-        r"(?P<val_first>\d+(?:[.,]\d+)?)\s*"
-        r"(?:(?P<unit_first>gb|gib)\s*(?:de\s*)?(?P<key_after_unit>ram|mem(?:oria)?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract)\b"
-        r"|(?:de\s*|en\s*|por\s*)?(?P<key_after_num>cpus?|hilos?|threads?|cores?|n[uú]cleos?|en\s*cola|cola|trabajos?\s*simult[aá]neos?|trabajos?|jobs?|por\s*usuario|usuario|usr|ram|disco|disk)\b)"
-        r"|(?P<key_first>por[_\s-]*usuario|max[_\s-]*(?:user|usr)|usuario|usr|ram|mem(?:oria)?|cpus?|hilos?|threads?|cores?|n[uú]cleos?|disco|disk|hdd|ssd|espacio|reserva|reserve|extracci[oó]n|extract|cola|concurrencia|simult[aá]neos?|jobs?|trabajos?)"
-        r"\s*(?:[:=]|es|de)?\s*(?P<val_after>\d+(?:[.,]\d+)?)\s*(?:gb|gib|cpus?|hilos?|cores?)?",
-        flags=re.IGNORECASE,
-    )
-
-    for m in pair_re.finditer(low):
+    for m in _LIMITS_PAIR_RE.finditer(low):
         if m.group("val_first") is not None:
             raw_k = (m.group("key_after_unit") or m.group("key_after_num") or "").strip()
             raw_v = m.group("val_first")

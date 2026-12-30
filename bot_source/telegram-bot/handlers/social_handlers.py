@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import html
 import logging
@@ -249,7 +250,7 @@ def register_social_handlers(
                 logger.warning("Error descargando video social (%s): %s", item.url, exc)
                 await safe_edit_text(status, f"❌ `{safe_code(str(exc), 220)}`")
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             return
 
         if action == "gal":
@@ -275,7 +276,7 @@ def register_social_handlers(
                 logger.warning("Error descargando galería social (%s): %s", item.url, exc)
                 await safe_edit_text(status, f"❌ `{safe_code(str(exc), 220)}`")
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             return
 
         if action in {"aud", "flac", "saud"}:
@@ -311,7 +312,7 @@ def register_social_handlers(
                 logger.warning("Error extrayendo audio social (%s): %s", item.url, exc)
                 await safe_edit_text(status, f"❌ `{safe_code(str(exc), 220)}`")
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             return
 
         if action == "id":
@@ -330,10 +331,9 @@ def register_social_handlers(
                     f"❌ No se pudo analizar la canción del video: <code>{html.escape(str(exc)[:220])}</code>",
                     parse_mode=ParseMode.HTML,
                 )
-                shutil.rmtree(tmp_dir, ignore_errors=True)
                 return
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
             if not found_song or not found_song.get("title"):
                 await safe_edit_text(
@@ -421,7 +421,7 @@ def register_social_handlers(
             )
             return
 
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
     async def handle_social_url_shortcut(message: Message, url: str) -> bool:
         if not is_social_url(url) or message.from_user is None:

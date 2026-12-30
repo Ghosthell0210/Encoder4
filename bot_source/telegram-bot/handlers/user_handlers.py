@@ -1226,7 +1226,7 @@ def register_user_handlers(
         except Exception as exc:
             await safe_edit_text(wait, f"❌ Error inspeccionando MediaInfo: `{safe_code(exc, 200)}`")
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
     async def _open_remux_panel(
         *,
@@ -1265,7 +1265,7 @@ def register_user_handlers(
                 target_path = Path(dl_res)
             except Exception as dl_exc:
                 logger.warning("Descarga para /remux falló (%s): %s", safe_fname, dl_exc)
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, temp_dir, True)
                 await safe_edit_text(
                     status_msg,
                     f"❌ No se pudo descargar el archivo para inspeccionar pistas: `{safe_code(dl_exc, 180)}`",
@@ -1279,7 +1279,7 @@ def register_user_handlers(
         except Exception as pr_exc:
             logger.warning("ffprobe para /remux falló (%s): %s", target_path.name, pr_exc)
             if owns_temp_dir and temp_dir is not None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, temp_dir, True)
             await safe_edit_text(
                 status_msg,
                 f"❌ No se pudieron inspeccionar las pistas del archivo: `{safe_code(pr_exc, 180)}`",
@@ -1292,7 +1292,7 @@ def register_user_handlers(
             old_k = next(iter(pending_remux))
             old_ctx = pending_remux.pop(old_k, None)
             if old_ctx and old_ctx.get("owns_temp_dir") and old_ctx.get("temp_dir"):
-                shutil.rmtree(old_ctx["temp_dir"], ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, old_ctx["temp_dir"], True)
 
         pending_remux[job_id] = {
             "user_id": user_id,
@@ -1372,7 +1372,7 @@ def register_user_handlers(
         except Exception as exc:
             await safe_edit_text(wait, f"❌ Error generando capturas: `{safe_code(exc, 200)}`")
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
     async def _get_ls_capture_mode(user_id: int) -> bool:
         if user_id in ls_capture_cache:
@@ -2101,7 +2101,7 @@ def register_user_handlers(
         except Exception as exc:
             await safe_edit_text(wait, f"❌ Error extrayendo archivo: `{safe_code(exc, 240)}`")
         finally:
-            shutil.rmtree(tmp_dl, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, tmp_dl, True)
 
     @app.on_message(filters.command("leech"))
     async def cmd_leech(_client: Client, message: Message) -> None:
@@ -5695,7 +5695,7 @@ def register_user_handlers(
         if action == "cancel":
             pending_remux.pop(job_id, None)
             if ctx.get("owns_temp_dir") and ctx.get("temp_dir"):
-                shutil.rmtree(ctx["temp_dir"], ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, ctx["temp_dir"], True)
             await safe_edit_text(query.message, "❌ Remux cancelado.")
             await query.answer()
             return
@@ -7468,7 +7468,7 @@ def register_user_handlers(
                         if o_tgt.resolve() in pack_targets_res:
                             continue
                         if o_tgt.is_dir():
-                            shutil.rmtree(o_tgt, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, o_tgt, True)
                             deleted_cnt += 1
                         elif o_tgt.exists():
                             o_tgt.unlink(missing_ok=True)
@@ -7696,7 +7696,7 @@ def register_user_handlers(
                 return
             freed = target.stat().st_size if target.is_file() else 0
             if target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, target, True)
             else:
                 target.unlink(missing_ok=True)
             remove_workspace_ttl(config.data_dir, rel)
@@ -7923,12 +7923,12 @@ def register_user_handlers(
             except Exception as exc:
                 await safe_edit_text(wait_ss, f"❌ Error generando capturas: `{safe_code(exc, 180)}`")
             finally:
-                shutil.rmtree(tmp_ss, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_ss, True)
             return
 
         if act == "del":
             if target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, target, True)
             else:
                 target.unlink(missing_ok=True)
             remove_workspace_ttl(config.data_dir, entry.rel_path)

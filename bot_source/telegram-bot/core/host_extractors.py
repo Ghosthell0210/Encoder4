@@ -1247,6 +1247,9 @@ async def _extract_krakenfiles(url: str) -> ExtractedHostLink:
     return ExtractedHostLink(host="krakenfiles", direct_url=direct, filename=fname, headers={"Referer": final_url})
 
 
+_ONEFICHIER_DIRECT_RE = re.compile(r'href="(https?://[a-z0-9-]+\.1fichier\.com/[^"]+)"', re.IGNORECASE)
+
+
 async def _extract_1fichier(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     low = (html or "").lower()
@@ -1261,8 +1264,7 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
     if "password" in low and 'name="pass"' in low:
         raise HostLinkError("El enlace de 1Fichier está protegido con contraseña.")
 
-    direct_re = re.compile(r'href="(https?://[a-z0-9-]+\.1fichier\.com/[^"]+)"', re.IGNORECASE)
-    m_direct = direct_re.search(html)
+    m_direct = _ONEFICHIER_DIRECT_RE.search(html)
     fname = ""
     m_name = re.search(r'<td[^>]*class="normal"[^>]*>([^<]{2,180})</td>', html)
     if m_name:
@@ -1294,7 +1296,7 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
         direct = urljoin(final_url, loc)
         fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
         return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
-    m_post = direct_re.search(post_html) or re.search(
+    m_post = _ONEFICHIER_DIRECT_RE.search(post_html) or re.search(
         r'class="ok\s+btn-general[^"]*"[^>]+href="([^"]+)"', post_html, re.IGNORECASE
     )
     if m_post:

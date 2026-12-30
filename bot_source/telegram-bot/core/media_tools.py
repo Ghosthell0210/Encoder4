@@ -173,7 +173,7 @@ async def generate_screenshot_grid(
         os.replace(tmp_out, output_image)
         return output_image
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
 
 async def generate_hd_frames(

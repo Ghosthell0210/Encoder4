@@ -712,10 +712,10 @@ async def download_and_tag_audio(
         if downloaded_cover is not None and downloaded_cover.is_file():
             thumb_out = dest_dir / f"{final_path.stem}_thumb.jpg"
             try:
-                shutil.copy2(downloaded_cover, thumb_out)
+                await asyncio.to_thread(shutil.copy2, downloaded_cover, thumb_out)
             except Exception:
                 thumb_out = None
 
         return final_path, thumb_out, int(track.duration_sec or 0)
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)

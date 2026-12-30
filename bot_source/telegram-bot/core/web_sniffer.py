@@ -1127,7 +1127,7 @@ async def sniff_web_media(
             finally:
                 await context.close()
     finally:
-        shutil.rmtree(user_data_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, user_data_dir, True)
 
     captured_media.sort(key=_rank_media_url)
     cookie_pairs = [

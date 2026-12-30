@@ -458,7 +458,7 @@ async def download_social_video(result: SocialMediaResult, dest_dir: Path, bin_d
         shutil.move(str(src), str(final_path))
         return final_path
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)
 
 
 _GENERIC_AUDIO_LABELS = (
@@ -594,7 +594,7 @@ async def download_social_audio(
             raise RuntimeError(ff_err.decode("utf-8", errors="replace").strip()[:200] or "Error convirtiendo audio.")
         return final_path
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)
 
 
 async def download_social_audio_mp3(result: SocialMediaResult, dest_dir: Path, bin_dir: Path) -> Path:
@@ -671,7 +671,7 @@ async def identify_song_in_social_media(
                 raw_out = await shazam.recognize_song(str(target_sample))
         return parse_shazam_response(raw_out)
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, work_dir, True)
 
 
 async def download_social_gallery(result: SocialMediaResult, dest_dir: Path) -> list[Path]:

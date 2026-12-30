@@ -279,6 +279,7 @@ from core.ffmpeg_bootstrap import (
 )
 try:
     from core.youtube_fallback import (
+        classify_youtube_error,
         format_youtube_blocked_message,
         probe_youtube_fallback_info,
         resolve_youtube_cookies_path,
@@ -2625,75 +2626,135 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     if ytdlp:
         yt_probe_mode = _is_youtube_url(url)
         yt_probe_ck = _find_youtube_cookies_file(bin_dir) if yt_probe_mode else None
+        yt_attempts: list[dict[str, Any]] = []
+        video_id = ""
+        if yt_probe_mode:
+            video_id = str((parse_qs(urlparse(url).query).get("v") or [""])[0])[:16]
+            if not video_id:
+                video_id = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1][:16]
+            logger.info(
+                "YouTube probe iniciado: video_id=%s yt_dlp=%s cookies_file=%s cookie_bytes=%s",
+                video_id or "desconocido",
+                Path(str(ytdlp).split()[0]).name,
+                bool(yt_probe_ck),
+                yt_probe_ck.stat().st_size if yt_probe_ck and yt_probe_ck.is_file() else 0,
+            )
+
+        def _record_yt_attempt(label: str, rc_value: int, err_value: str, *, cookies_used: bool) -> None:
+            if not yt_probe_mode:
+                return
+            raw = (err_value or "").strip()
+            kind = classify_youtube_error(raw) if classify_youtube_error is not None and raw else ("ok" if rc_value == 0 else "unknown")
+            safe_detail = _redact_url_for_log(redact_secrets(raw)).replace("\\n", " ")[:260]
+            yt_attempts.append({
+                "stage": label,
+                "rc": int(rc_value),
+                "kind": str(kind),
+                "cookies": bool(cookies_used),
+                "detail": safe_detail or ("OK" if rc_value == 0 else "sin stderr"),
+            })
+            logger.info(
+                "YouTube probe intento=%s rc=%s tipo=%s cookies=%s detalle=%s",
+                label, rc_value, kind, bool(cookies_used), safe_detail or ("OK" if rc_value == 0 else "sin stderr"),
+            )
+
         probe_kw: dict[str, Any] = {"impersonate": False}
         if yt_probe_ck is not None:
             probe_kw["cookies_file"] = yt_probe_ck
         rc, data, err_txt = await _run_ytdlp_json_probe(ytdlp, url, **probe_kw)
+        _record_yt_attempt("predeterminado", rc, err_txt, cookies_used=yt_probe_ck is not None)
         if rc == 0 and data is not None:
+            if yt_probe_mode:
+                logger.info("YouTube probe OK: etapa=predeterminado video_id=%s formatos=%s", video_id or "?", len(data.get("formats") or []))
             return _probe_from_ytdlp_json(url, data)
 
         last_yt_probe_err = err_txt if yt_probe_mode else ""
-        if err_txt:
-            logger.warning("yt-dlp probe avisos (cookies=%s): %s", bool(yt_probe_ck), err_txt[:220])
+        if err_txt and not yt_probe_mode:
+            logger.warning("yt-dlp probe aviso: %s", err_txt[:220])
 
-        # En YouTube, rotar clientes sin cookies también durante el sondeo inicial
+        # En YouTube, registrar individualmente el resultado de cada player_client.
         if yt_probe_mode:
             for yt_client in _YOUTUBE_FALLBACK_CLIENTS:
                 yt_kw: dict[str, Any] = {"impersonate": False, "youtube_player_client": yt_client}
                 if yt_probe_ck is not None:
                     yt_kw["cookies_file"] = yt_probe_ck
                 rc_yt, data_yt, err_yt = await _run_ytdlp_json_probe(ytdlp, url, **yt_kw)
+                _record_yt_attempt(f"player_client:{yt_client}", rc_yt, err_yt, cookies_used=yt_probe_ck is not None)
                 if rc_yt == 0 and data_yt is not None:
-                    logger.info("Enlace de YouTube analizado mediante player_client=%s.", yt_client)
+                    logger.info("YouTube probe OK: video_id=%s player_client=%s formatos=%s", video_id or "?", yt_client, len(data_yt.get("formats") or []))
                     return _probe_from_ytdlp_json(url, data_yt)
                 if err_yt and "no such option" not in err_yt.lower() and not _is_login_redirect_error(err_yt):
                     last_yt_probe_err = err_yt
 
-        # Reintento con impersonación TLS de Chrome vía curl-cffi ante HTTP 403 / Cloudflare
-        if await asyncio.to_thread(ensure_curl_cffi, bin_dir):
+        # Reintento con impersonación TLS de Chrome vía curl-cffi.
+        curl_available = await asyncio.to_thread(ensure_curl_cffi, bin_dir)
+        if yt_probe_mode:
+            logger.info("YouTube probe: curl_cffi_disponible=%s", bool(curl_available))
+        if curl_available:
             imp_kw: dict[str, Any] = {"impersonate": True}
             if yt_probe_ck is not None:
                 imp_kw["cookies_file"] = yt_probe_ck
             rc_imp, data_imp, err_imp = await _run_ytdlp_json_probe(ytdlp, url, **imp_kw)
+            _record_yt_attempt("impersonate:chrome", rc_imp, err_imp, cookies_used=yt_probe_ck is not None)
             if rc_imp == 0 and data_imp is not None:
-                logger.info("Enlace resuelto mediante yt-dlp --impersonate chrome.")
+                logger.info("YouTube probe OK: video_id=%s impersonate=chrome formatos=%s", video_id or "?", len(data_imp.get("formats") or []))
                 return _probe_from_ytdlp_json(url, data_imp)
             if err_imp and "no such option" not in err_imp.lower():
-                logger.debug("yt-dlp --impersonate avisos: %s", err_imp[:180])
                 if yt_probe_mode and not last_yt_probe_err:
                     last_yt_probe_err = err_imp
 
-        # Si YouTube sigue bloqueado: si las cookies expiraron probar una vez sin cookies; luego auto-actualizar yt-dlp e Invidious
+        # Si el error coincide con la cadena de recuperación, registrar cada respaldo y su resultado.
         if yt_probe_mode and _is_youtube_bot_check_error(last_yt_probe_err):
             probe_cookies_dead = "cookies are no longer valid" in (last_yt_probe_err or "").lower()
             if yt_probe_ck is not None and probe_cookies_dead:
-                logger.warning("Cookies de YouTube expiradas en sondeo; reintentando una vez sin cookies.")
+                logger.warning("YouTube probe: cookies marcadas como expiradas; reintento único sin cookies.")
                 rc_nc, data_nc, err_nc = await _run_ytdlp_json_probe(
-                    ytdlp,
-                    url,
-                    impersonate=False,
-                    youtube_player_client="android_vr",
+                    ytdlp, url, impersonate=False, youtube_player_client="android_vr"
                 )
+                _record_yt_attempt("sin_cookies:android_vr", rc_nc, err_nc, cookies_used=False)
                 if rc_nc == 0 and data_nc is not None:
                     return _probe_from_ytdlp_json(url, data_nc)
                 if err_nc and not _is_login_redirect_error(err_nc):
                     last_yt_probe_err = err_nc
             upd_ok, upd_detail = await asyncio.to_thread(maybe_update_ytdlp, bin_dir)
+            logger.info("YouTube probe: auto_update_ok=%s detalle=%s", bool(upd_ok), str(upd_detail)[:180])
             if upd_ok:
-                logger.info("yt-dlp auto-actualizado (%s); reintentando sondeo YouTube...", upd_detail)
                 retry_kw: dict[str, Any] = {"impersonate": False, "youtube_player_client": "android_vr"}
                 if yt_probe_ck is not None and not probe_cookies_dead:
                     retry_kw["cookies_file"] = yt_probe_ck
+                retry_ck = retry_kw.get("cookies_file") is not None
                 rc_up, data_up, err_up = await _run_ytdlp_json_probe(ytdlp, url, **retry_kw)
+                _record_yt_attempt("post_update:android_vr", rc_up, err_up, cookies_used=retry_ck)
                 if rc_up == 0 and data_up is not None:
                     return _probe_from_ytdlp_json(url, data_up)
                 if err_up and not _is_login_redirect_error(err_up):
                     last_yt_probe_err = err_up
             if probe_youtube_fallback_info is not None:
-                fb_info = await probe_youtube_fallback_info(url, validate_url_fn=_validate_external_url)
+                try:
+                    fb_info = await probe_youtube_fallback_info(url, validate_url_fn=_validate_external_url)
+                except Exception as fb_exc:
+                    logger.warning("YouTube fallback Invidious lanzó %s: %s", type(fb_exc).__name__, _redact_url_for_log(redact_secrets(str(fb_exc)))[:220])
+                    fb_info = None
+                logger.info(
+                    "YouTube probe respaldo Invidious: resultado=%s formatos=%s",
+                    "ok" if fb_info else "sin_metadatos",
+                    len((fb_info or {}).get("formats") or []),
+                )
                 if fb_info is not None:
-                    logger.info("Metadatos de YouTube obtenidos vía respaldo sin cookies (Invidious).")
+                    logger.info("YouTube probe OK vía Invidious: video_id=%s", video_id or "?")
                     return _probe_from_ytdlp_json(url, fb_info)
+            if yt_attempts:
+                report_lines = [
+                    f"{item['stage']} | rc={item['rc']} | tipo={item['kind']} | cookies={item['cookies']} | {item['detail']}"
+                    for item in yt_attempts
+                ]
+                logger.error(
+                    "INFORME YOUTUBE PROBE FALLIDO | video_id=%s | intentos=%s | cookie_file=%s\\n%s",
+                    video_id or "desconocido",
+                    len(yt_attempts),
+                    bool(yt_probe_ck),
+                    "\\n".join(report_lines),
+                )
             if format_youtube_blocked_message is not None:
                 raise RuntimeError(format_youtube_blocked_message(last_yt_probe_err, used_fallback=True))
 

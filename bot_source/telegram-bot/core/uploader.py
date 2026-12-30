@@ -281,11 +281,13 @@ try:
     from core.youtube_fallback import (
         format_youtube_blocked_message,
         probe_youtube_fallback_info,
+        resolve_youtube_cookies_path,
         resolve_youtube_fallback_stream,
     )
 except ImportError:
     format_youtube_blocked_message = None  # type: ignore
     probe_youtube_fallback_info = None  # type: ignore
+    resolve_youtube_cookies_path = None  # type: ignore
     resolve_youtube_fallback_stream = None  # type: ignore
 from core.ffmpeg_engine import JobCancelledError
 from core.incident_reporter import (
@@ -3233,23 +3235,39 @@ def _is_youtube_bot_check_error(err_text: str) -> bool:
 
 
 def _find_youtube_cookies_file(bin_dir: Path | None = None) -> Path | None:
-    """Busca un archivo opcional de cookies de YouTube fuera de carpetas públicas."""
-    candidates: list[Path] = []
-    env_ck = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
-    if env_ck:
-        candidates.append(Path(env_ck))
-    if bin_dir is not None:
-        root_guess = bin_dir.resolve().parent
-        candidates.append(root_guess / "data" / "youtube_cookies.txt")
+    """Busca las cookies usando la misma resolución que /setytcookies y /ytcookies."""
     base_dir = Path(__file__).resolve().parent.parent
+    data_dir_env = os.getenv("DATA_DIR", "").strip()
+    data_dir = Path(data_dir_env).expanduser() if data_dir_env else base_dir / "data"
+
+    candidates: list[Path] = []
+    if resolve_youtube_cookies_path is not None:
+        # Comparte exactamente la resolución de almacenamiento del panel admin.
+        candidates.append(Path(resolve_youtube_cookies_path(data_dir)))
+    else:
+        env_ck = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+        if env_ck:
+            candidates.append(Path(env_ck))
+        candidates.append(data_dir / "youtube_cookies.txt")
+
+    # Compatibilidad con instalaciones antiguas que guardaban en la ruta estándar.
+    if bin_dir is not None:
+        candidates.append(bin_dir.resolve().parent / "data" / "youtube_cookies.txt")
     candidates.append(base_dir / "data" / "youtube_cookies.txt")
+
+    seen: set[str] = set()
     for cand in candidates:
         try:
-            low_parts = {p.lower() for p in cand.parts}
+            resolved = cand.expanduser().resolve()
+            key = str(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            low_parts = {p.lower() for p in resolved.parts}
             if "public" in low_parts or "assets" in low_parts:
                 continue
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
+            if resolved.is_file() and resolved.stat().st_size > 0:
+                return resolved
         except OSError:
             continue
     return None

@@ -71,8 +71,10 @@ def classify_youtube_error(err_text: str) -> str:
         )
     ):
         return "outdated_ytdlp"
-    if any(tok in low for tok in ("sign in to confirm you", "not a bot", "bot detection", "429", "too many requests")):
-        return "ip_blocked"
+    if any(tok in low for tok in ("sign in to confirm you", "please sign in to confirm", "login to confirm")):
+        return "sign_in_challenge"
+    if any(tok in low for tok in ("not a bot", "bot detection", "429", "too many requests")):
+        return "ip_or_rate_limited"
     if any(tok in low for tok in ("confirm your age", "login required", "accounts.google.com")):
         return "age_or_login"
     return "unknown"
@@ -92,9 +94,13 @@ def format_youtube_blocked_message(err_text: str, *, used_fallback: bool = True)
     elif kind == "outdated_ytdlp":
         extra = "Falló la extracción de firmas o del reproductor; puede requerir actualizar yt-dlp o sus componentes JavaScript."
     elif kind == "age_or_login":
-        extra = "El vídeo exige verificación de edad o cuenta en YouTube (el dueño puede usar /setytcookies con una cuenta secundaria)."
+        extra = "El vídeo exige verificación de edad o cuenta en YouTube; no es una prueba de que la IP esté bloqueada."
+    elif kind == "sign_in_challenge":
+        extra = "YouTube pidió iniciar sesión para confirmar que la solicitud no es automatizada; esto no demuestra por sí solo que la IP esté bloqueada ni que las cookies hayan expirado."
+    elif kind == "ip_or_rate_limited":
+        extra = "YouTube devolvió una señal compatible con limitación de IP o exceso de solicitudes."
     else:
-        extra = "YouTube exigió inicio de sesión o bloqueó temporalmente la IP del servidor (el dueño puede probar /setytcookies con una cuenta secundaria)."
+        extra = "YouTube rechazó la extracción, pero la causa exacta no quedó identificada."
     tried = (
         "Se probaron clientes alternativos, actualización de yt-dlp y respaldo sin cookies; prueba más tarde o usa un proxy."
         if used_fallback

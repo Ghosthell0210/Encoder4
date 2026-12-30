@@ -258,7 +258,10 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
         self.assertIn("res,fps,vcodec:vp9", captured)
 
     def test_error_dossier_and_message_classification_without_secrets(self) -> None:
-        self.assertEqual(youtube_fallback.classify_youtube_error("Sign in to confirm you're not a bot"), "ip_blocked")
+        self.assertEqual(youtube_fallback.classify_youtube_error("Sign in to confirm you're not a bot"), "sign_in_challenge")
+        self.assertEqual(youtube_fallback.classify_youtube_error("HTTP Error 429: Too Many Requests"), "ip_or_rate_limited")
+        challenge_msg = youtube_fallback.format_youtube_blocked_message("Sign in to confirm you're not a bot")
+        self.assertIn("no demuestra por sí solo que la IP esté bloqueada", challenge_msg)
         self.assertEqual(youtube_fallback.classify_youtube_error("Missing a PO Token for client"), "po_token_required")
         self.assertEqual(youtube_fallback.classify_youtube_error("nsig extraction failed"), "outdated_ytdlp")
         no_formats_error = "No video formats found!; please report this issue on https://github.com/yt-dlp/yt-dlp/issues"

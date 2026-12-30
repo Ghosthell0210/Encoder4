@@ -1946,22 +1946,36 @@ def register_admin_handlers(
                 if not ytdlp:
                     await safe_reply_text(wait_msg or message, "❌ No se encontró `yt-dlp` disponible en el servidor.")
                     return
-                from core.uploader import _run_ytdlp_json_probe
+                from core.uploader import _YOUTUBE_FALLBACK_CLIENTS, _run_ytdlp_json_probe
 
-                rc, data, err_txt = await _run_ytdlp_json_probe(
-                    ytdlp,
-                    test_url,
-                    impersonate=False,
-                    cookies_file=target_path,
-                )
-                if rc == 0 and data is not None:
+                # La prueba debe reflejar la cadena real del descargador, no solo el cliente predeterminado.
+                err_txt = ""
+                data = None
+                tried_clients: list[str] = []
+                for player_client in (None, *_YOUTUBE_FALLBACK_CLIENTS):
+                    rc, probe_data, probe_err = await _run_ytdlp_json_probe(
+                        ytdlp,
+                        test_url,
+                        impersonate=False,
+                        cookies_file=target_path,
+                        youtube_player_client=player_client,
+                    )
+                    tried_clients.append(player_client or "predeterminado")
+                    if rc == 0 and probe_data is not None:
+                        data = probe_data
+                        break
+                    if probe_err:
+                        err_txt = probe_err
+
+                if data is not None:
                     title = str(data.get("title") or "Video")[:60]
                     await safe_reply_text(
                         wait_msg or message,
                         f"✅ **Prueba de cookies YouTube OK**\n"
                         f"`{DIVIDER}`\n"
                         f"• **Video leído:** `{safe_code(title, 60)}`\n"
-                        "• yt-dlp usará estas cookies primero y mantendrá la cadena de respaldo si fallan.",
+                        f"• **Cliente que respondió:** `{safe_code(tried_clients[-1], 30)}`\n"
+                        "• Se verificó la sesión con las cookies guardadas.",
                     )
                     return
                 kind = classify_youtube_error(err_txt)
@@ -1977,7 +1991,8 @@ def register_admin_handlers(
                     "ip_blocked": "YouTube sigue limitando esta IP o pidió verificación adicional.",
                     "po_token_required": "YouTube exigió PO Token para este video.",
                     "age_or_login": "YouTube sigue pidiendo verificación de cuenta o edad.",
-                    "outdated_ytdlp": "Parece requerir actualización de `yt-dlp`.",
+                    "outdated_ytdlp": "Falló la extracción del reproductor o sus firmas; puede requerir actualizar `yt-dlp` y sus componentes.",
+                    "no_formats": "YouTube no entregó formatos a los clientes probados. Esto no confirma que las cookies estén mal; puede ser un cambio de YouTube o una restricción del video.",
                 }
                 hint = hint_map.get(kind, "Revisa si la cuenta secundaria sigue activa en el navegador.")
                 await safe_reply_text(

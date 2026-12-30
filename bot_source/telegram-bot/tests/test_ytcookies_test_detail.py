@@ -130,12 +130,15 @@ class TestYtCookiesTestErrorDetail(unittest.TestCase):
                     "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?q=abc"
                 )
                 msg = _DummyMsg(100, "/ytcookies test")
+                probe_mock = AsyncMock(return_value=(1, None, raw_err))
                 with (
                     patch.object(admin_handlers, "ensure_ytdlp", return_value="yt-dlp"),
-                    patch("core.uploader._run_ytdlp_json_probe", new=AsyncMock(return_value=(1, None, raw_err))),
+                    patch("core.uploader._run_ytdlp_json_probe", new=probe_mock),
                 ):
                     await cmd_fn(app, msg)
 
+                # Un intento predeterminado más todos los clientes alternativos del descargador.
+                self.assertEqual(probe_mock.await_count, 1 + len(__import__("core.uploader", fromlist=["_YOUTUBE_FALLBACK_CLIENTS"])._YOUTUBE_FALLBACK_CLIENTS))
                 joined = "\n".join(msg.replies)
                 self.assertNotIn("[url-invalida]", joined)
                 self.assertIn("nsig extraction failed", joined)

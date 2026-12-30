@@ -566,8 +566,9 @@ def summarize_update_changes(
         count_part = f" {len(files_clean)} archivo(s)" if files_clean else ""
         _add_bullet(f"📌 Versión{sha_part}{count_part}".strip())
 
+    # Sin evidencia de cambios concretos, no fabricar un anuncio de mantenimiento.
     if not lines:
-        _add_bullet("🔧 **Corregido:** Ajustes generales y sincronización de mantenimiento")
+        return ""
 
     return "\n".join(lines[:7])
 

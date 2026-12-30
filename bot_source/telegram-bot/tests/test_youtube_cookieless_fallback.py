@@ -269,7 +269,7 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
         msg = youtube_fallback.format_youtube_blocked_message(
             "ERROR: https://example.com/v?token=SUPERSECRET123 not a bot"
         )
-        self.assertIn("YouTube bloqueó la descarga", msg)
+        self.assertIn("YouTube no permitió completar la descarga", msg)
         self.assertNotIn("SUPERSECRET123", msg)
         self.assertNotIn("data/youtube_cookies.txt", msg)
 

@@ -175,18 +175,21 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
         self.assertIn("android_vr", uploader._YOUTUBE_FALLBACK_CLIENTS)
         self.assertIn("tv", uploader._YOUTUBE_FALLBACK_CLIENTS)
 
-    async def test_download_from_url_youtube_bot_check_updates_and_uses_fallback_stream(self) -> None:
-        seen_clients: list[str | None] = []
+    async def test_download_from_url_youtube_bot_check_compares_cookie_modes(self) -> None:
+        seen_cookie_modes: list[bool] = []
 
         async def _fake_dl(*_a, **kw):
-            seen_clients.append(kw.get("youtube_player_client"))
+            has_cookies = kw.get("cookies_file") is not None
+            seen_cookie_modes.append(has_cookies)
+            if not has_cookies:
+                out = Path(td) / "without_cookies.webm"
+                out.write_bytes(b"video-bytes")
+                return 0, out, "ok"
             return 1, None, "ERROR: Sign in to confirm you're not a bot"
 
-        async def _fake_stream(url, out_path, *_a, **_kw):
-            out_path.write_bytes(b"video-bytes")
-            return out_path
-
         with tempfile.TemporaryDirectory() as td:
+            cookie_path = Path(td) / "youtube_cookies.txt"
+            cookie_path.write_text("# mocked cookie file\\n", encoding="utf-8")
             with (
                 patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
                 patch.object(uploader, "ensure_curl_cffi", return_value=False),
@@ -197,9 +200,8 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
                 patch.object(
                     uploader,
                     "resolve_youtube_fallback_stream",
-                    AsyncMock(return_value=("https://cdn.example/video.webm", "invidious:inv.example.org", {})),
-                ),
-                patch.object(uploader, "_stream_direct_http_or_curl", side_effect=_fake_stream),
+                    AsyncMock(return_value=None),
+                ) as fallback_mock,
                 patch.object(uploader, "sniff_web_media", AsyncMock()) as sniff_mock,
             ):
                 out_file = await uploader.download_from_url(
@@ -210,8 +212,10 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertTrue(out_file.is_file())
             self.assertEqual(out_file.suffix, ".webm")
-            upd_mock.assert_called_once()
-            self.assertEqual(seen_clients[-1], "android_vr")
+            self.assertTrue(seen_cookie_modes[0])
+            self.assertIn(False, seen_cookie_modes)
+            upd_mock.assert_not_called()
+            fallback_mock.assert_not_awaited()
             sniff_mock.assert_not_awaited()
 
     async def test_run_ytdlp_download_attaches_js_runtime_and_preserves_vp9(self) -> None:

@@ -99,6 +99,19 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
             with patch.object(ffmpeg_bootstrap, "_has_bgutil_pot_plugin", return_value=False):
                 self.assertEqual(ffmpeg_bootstrap.detect_bgutil_pot_args(), [])
 
+    def test_youtube_cookie_lookup_honors_configured_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            custom_data = Path(td) / "private_data"
+            custom_data.mkdir()
+            cookie_file = custom_data / "youtube_cookies.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\\n", encoding="utf-8")
+
+            # /setytcookies guarda bajo DATA_DIR; el uploader debe leer esa misma ruta.
+            with patch.dict(os.environ, {"DATA_DIR": str(custom_data)}, clear=True):
+                found = uploader._find_youtube_cookies_file(Path(td) / "bin")
+
+            self.assertEqual(found, cookie_file.resolve())
+
     def test_maybe_update_ytdlp_cooldown_and_public_path_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

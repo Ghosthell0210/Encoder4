@@ -286,6 +286,7 @@ try:
         resolve_youtube_fallback_stream,
     )
 except ImportError:
+    classify_youtube_error = None  # type: ignore
     format_youtube_blocked_message = None  # type: ignore
     probe_youtube_fallback_info = None  # type: ignore
     resolve_youtube_cookies_path = None  # type: ignore
@@ -2749,11 +2750,11 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     for item in yt_attempts
                 ]
                 logger.error(
-                    "INFORME YOUTUBE PROBE FALLIDO | video_id=%s | intentos=%s | cookie_file=%s\\n%s",
+                    "INFORME YOUTUBE PROBE FALLIDO | video_id=%s | intentos=%s | cookie_file=%s\n%s",
                     video_id or "desconocido",
                     len(yt_attempts),
                     bool(yt_probe_ck),
-                    "\\n".join(report_lines),
+                    "\n".join(report_lines),
                 )
             if format_youtube_blocked_message is not None:
                 raise RuntimeError(format_youtube_blocked_message(last_yt_probe_err, used_fallback=True))

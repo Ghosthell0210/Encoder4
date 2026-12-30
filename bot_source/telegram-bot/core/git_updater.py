@@ -732,7 +732,7 @@ def choose_update_channel_summary(
         return external
     if use_bundled_note and bundled_note:
         return format_bundled_release_announcement(bundled_note)
-    return "• ⚡ **Mejorado:** Mantenimiento y mejoras generales del bot."
+    return ""
 
 
 def format_update_channel_announcement(summary_text: str) -> str:
@@ -743,7 +743,7 @@ def format_update_channel_announcement(summary_text: str) -> str:
 
     raw_lines = [ln.strip() for ln in raw_full.splitlines() if ln.strip()]
     if not raw_lines:
-        raw_lines = ["• 🔧 **Corregido:** Ajustes generales y mejoras de estabilidad del bot"]
+        return ""
 
     novelties: list[str] = []
     improvements: list[str] = []
@@ -797,7 +797,7 @@ def format_update_channel_announcement(summary_text: str) -> str:
                     improvements.append(text)
 
     if not novelties and not improvements and not fixes and not removals:
-        improvements.append("Mejoras de estabilidad, rendimiento y funcionamiento general del bot.")
+        return ""
 
     blocks = ["🚀 Actualización del bot", "━━━━━━━━━━━━━━━━━━━━"]
 

@@ -12,6 +12,7 @@ if str(BOT_ROOT) not in sys.path:
 
 from core.git_updater import (
     choose_update_channel_summary,
+    format_bundled_release_announcement,
     format_update_channel_announcement,
     summarize_update_changes,
 )
@@ -95,6 +96,23 @@ class TestChangelogGenerator(unittest.TestCase):
         selected = choose_update_channel_summary(bundled_note=release)
         self.assertNotIn("Función antigua", selected)
         self.assertEqual(selected, "")
+
+    def test_empty_bundled_release_notes_do_not_create_generic_announcement(self):
+        self.assertEqual(format_bundled_release_announcement({"release_id": "latest"}), "")
+        self.assertEqual(
+            choose_update_channel_summary(
+                bundled_note={"release_id": "latest"},
+                use_bundled_note=True,
+            ),
+            "",
+        )
+
+    def test_bundled_release_without_version_does_not_show_latest(self):
+        msg = format_bundled_release_announcement(
+            {"novedades": ["Se añadió el buscador de libros."]}
+        )
+        self.assertIn('📦 Versión: "sin etiqueta"', msg)
+        self.assertNotIn('"latest"', msg)
 
     def test_missing_summary_never_creates_generic_announcement(self):
         self.assertEqual(choose_update_channel_summary(), "")

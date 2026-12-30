@@ -553,7 +553,7 @@ class SelfHealingSupervisor:
         has_new_bundled_release = bool(cur_rel_id and cur_rel_id != last_rel_id)
         external_git_update = bool(pending_update != "1" and not pending_chan_note and prev_sha and cur_sha and prev_sha != cur_sha)
         needs_git_summary = bool(not pending_chan_note and cur_sha and (
-            external_git_update or (pending_update == "1" and (not prev_sha or prev_sha != cur_sha))
+            external_git_update or pending_update == "1"
         ))
 
         external_summary = ""

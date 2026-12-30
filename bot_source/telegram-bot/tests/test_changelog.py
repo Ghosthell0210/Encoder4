@@ -46,11 +46,8 @@ class TestChangelogGenerator(unittest.TestCase):
         self.assertNotIn("🗑 Eliminaciones", msg)
         self.assertIn('📦 Versión: "99ff88a"', msg)
 
-    def test_changelog_empty_summary_fallback(self):
-        msg = format_update_channel_announcement("")
-        self.assertIn("🚀 Actualización del bot", msg)
-        self.assertTrue("🛠 Correcciones" in msg or "⚡ Mejoras" in msg)
-        self.assertIn("🟢 Bot actualizado y operativo", msg)
+    def test_changelog_empty_summary_is_not_published(self):
+        self.assertEqual(format_update_channel_announcement(""), "")
 
     def test_current_update_summary_overrides_old_bundled_notes(self):
         old_release = {
@@ -96,4 +93,7 @@ class TestChangelogGenerator(unittest.TestCase):
         }
         selected = choose_update_channel_summary(bundled_note=release)
         self.assertNotIn("Función antigua", selected)
-        self.assertIn("Mantenimiento", selected)
+        self.assertEqual(selected, "")
+
+    def test_missing_summary_never_creates_generic_announcement(self):
+        self.assertEqual(choose_update_channel_summary(), "")

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from hydrogram import Client, filters
 from hydrogram.enums import ChatType, ParseMode
@@ -3380,7 +3380,7 @@ def register_user_handlers(
                     f"⚠️ **No se pudo analizar el enlace**\\n`{DIVIDER}`\\n{safe_code(exc, 220)}",
                 )
                 return
-            video_id = str((urlparse(url).query and __import__("urllib.parse", fromlist=["parse_qs"]).parse_qs(urlparse(url).query).get("v") or [""])[0])
+            video_id = str((parse_qs(urlparse(url).query).get("v") or [""])[0])
             if not video_id:
                 video_id = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
             video_id = video_id[:32]

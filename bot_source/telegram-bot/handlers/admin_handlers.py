@@ -912,10 +912,13 @@ def register_admin_handlers(
             return
 
         await db.set_setting("pending_post_update_audit", "1")
-        if custom_note:
-            await db.set_setting("pending_update_channel_notice", custom_note)
-        else:
-            await db.set_setting("pending_update_channel_notice", "")
+        # Persistir el resumen generado a partir de los cambios reales descargados.
+        # custom_note ya está incluido por summarize_update_changes; nunca guardar una nota vacía
+        # que permita al arranque reutilizar accidentalmente notas de una versión anterior.
+        await db.set_setting(
+            "pending_update_channel_notice",
+            summary.strip() or "• 🔧 **Corregido:** Ajustes de mantenimiento y estabilidad.",
+        )
         await safe_edit_text(wait, "🟢 **HYDROCOMPRESS · ACTUALIZACIÓN**\n`" + DIVIDER + "`\n" + f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación correcta. Reiniciando el bot...**")
         if on_restart_requested is not None:
             if hasattr(db, "checkpoint"):

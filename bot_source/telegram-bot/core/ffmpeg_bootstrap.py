@@ -5,6 +5,7 @@ TEMP, TMP, PIP_CACHE_DIR, XDG_CACHE_HOME y PLAYWRIGHT_BROWSERS_PATH al disco del
 contenedor para evitar errores 'No space left on device' en /tmp tmpfs):
   - ffmpeg y ffprobe estáticos Linux (BtbN / johnvansickle)
   - yt-dlp (CLI o módulo Python)
+  - deno (runtime JS >=2.3.0 para retos EJS de YouTube)
   - 7zz (7-Zip estático Linux)
   - curl-cffi, libtorrent y playwright + chromium-headless-shell bajo demanda
 """
@@ -275,21 +276,174 @@ def ensure_ytdlp(bin_dir: Path) -> str | None:
 
 
 _YTDLP_FLAG_CACHE: dict[tuple[str, float, str], bool] = {}
+_JS_RUNTIME_VERSION_CACHE: dict[tuple[str, float], tuple[str, tuple[int, int, int] | None]] = {}
+_DENO_MIN_VERSION = (2, 3, 0)
+_NODE_MIN_VERSION = (20, 0, 0)
+_SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
 
-def detect_js_runtime() -> tuple[str, str] | None:
-    """Detecta un runtime JavaScript (deno o node) para retos EJS de yt-dlp."""
+def _parse_semver(text: str) -> tuple[int, int, int] | None:
+    m = _SEMVER_RE.search(text or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def get_js_runtime_version(name: str, exe_path: str) -> tuple[str, tuple[int, int, int] | None]:
+    """Obtiene la versión de un runtime JS (deno/node), cacheada por ruta y mtime."""
+    raw = (exe_path or "").strip()
+    if not raw:
+        return "", None
+    p = Path(raw)
+    mtime = 0.0
+    if p.is_file():
+        try:
+            mtime = p.stat().st_mtime
+        except OSError as exc:
+            logger.debug("No se pudo leer mtime de runtime JS %s: %s", p, exc)
+    cache_key = (raw, mtime)
+    cached = _JS_RUNTIME_VERSION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ver_str = ""
+    ver_tuple: tuple[int, int, int] | None = None
+    try:
+        res = subprocess.run([raw, "--version"], capture_output=True, text=True, timeout=8)
+        out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        if res.returncode == 0 and out:
+            first = out.splitlines()[0].strip()
+            ver_tuple = _parse_semver(first)
+            if ver_tuple is not None:
+                ver_str = f"{ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]}"
+            else:
+                ver_str = first[:32]
+    except Exception as exc:
+        logger.debug("No se pudo consultar versión de %s (%s): %s", name, raw, exc)
+    result = (ver_str, ver_tuple)
+    _JS_RUNTIME_VERSION_CACHE[cache_key] = result
+    return result
+
+
+def is_js_runtime_supported(name: str, version_tuple: tuple[int, int, int] | None) -> bool:
+    """Valida si el runtime JS cumple el mínimo requerido por yt-dlp EJS."""
+    if version_tuple is None:
+        return False
+    low = (name or "").lower()
+    if low == "deno":
+        return version_tuple >= _DENO_MIN_VERSION
+    if low == "node":
+        return version_tuple >= _NODE_MIN_VERSION
+    return False
+
+
+def _iter_js_runtime_candidates(bin_dir: Path | None = None) -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, path_str: str | None) -> None:
+        if not path_str:
+            return
+        norm = str(Path(path_str))
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append((name, norm))
+
+    if bin_dir is not None:
+        _prepend_bin_to_path(bin_dir)
+        local_deno = bin_dir / "deno"
+        if local_deno.is_file() and os.access(local_deno, os.X_OK):
+            _add("deno", str(local_deno))
     for name in ("deno", "node"):
-        found = shutil.which(name)
-        if found:
-            return name, found
+        _add(name, shutil.which(name))
     try:
         user_deno = Path.home() / ".deno" / "bin" / "deno"
         if user_deno.is_file() and os.access(user_deno, os.X_OK):
-            return "deno", str(user_deno)
+            _add("deno", str(user_deno))
     except (OSError, RuntimeError) as exc:
         logger.debug("No se pudo comprobar ~/.deno/bin/deno: %s", exc)
-    return None
+    return candidates
+
+
+def detect_js_runtime(bin_dir: Path | None = None) -> tuple[str, str] | None:
+    """Detecta un runtime JavaScript (deno o node) para retos EJS de yt-dlp.
+
+    Prioriza un runtime compatible con EJS (deno >= 2.3.0, node >= 20.0.0)
+    sobre versiones antiguas (p. ej. Node 18 de Debian Bookworm).
+    """
+    candidates = _iter_js_runtime_candidates(bin_dir)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    for name, path_str in candidates:
+        _, ver_tuple = get_js_runtime_version(name, path_str)
+        if is_js_runtime_supported(name, ver_tuple):
+            return name, path_str
+    return candidates[0]
+
+
+def ensure_deno(bin_dir: Path) -> tuple[str, str] | None:
+    """Garantiza un binario Deno compatible (>=2.3.0) en ./bin/ (rootless, fuera de /tmp)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    _prepend_bin_to_path(bin_dir)
+
+    for name, path_str in _iter_js_runtime_candidates(bin_dir):
+        if name == "deno":
+            ver_str, ver_tuple = get_js_runtime_version(name, path_str)
+            if is_js_runtime_supported(name, ver_tuple):
+                logger.info("Deno verificado para yt-dlp EJS: %s (v%s)", path_str, ver_str)
+                return name, path_str
+            if ver_str:
+                logger.warning("Deno en %s es antiguo (v%s < 2.3.0); se descargará versión reciente en %s.", path_str, ver_str, bin_dir)
+
+    if sys.platform != "linux":
+        logger.warning("Auto-descarga de Deno solo disponible en Linux; instala Deno >=2.3.0 manualmente.")
+        return detect_js_runtime(bin_dir)
+
+    arch = platform.machine().lower()
+    if arch in {"x86_64", "amd64"}:
+        asset = "deno-x86_64-unknown-linux-gnu.zip"
+    elif arch in {"aarch64", "arm64"}:
+        asset = "deno-aarch64-unknown-linux-gnu.zip"
+    else:
+        logger.warning("Arquitectura no soportada para descarga automática de Deno: %s", arch)
+        return detect_js_runtime(bin_dir)
+
+    url = f"https://github.com/denoland/deno/releases/latest/download/{asset}"
+    disk_tmp = Path(build_disk_safe_env(bin_dir)["TMPDIR"]) / "deno_dl"
+    disk_tmp.mkdir(parents=True, exist_ok=True)
+    zip_path = disk_tmp / asset
+    tmp_bin = bin_dir / "deno.new"
+    dest = bin_dir / "deno"
+
+    try:
+        logger.info("Descargando Deno oficial en disco (%s)...", url)
+        _download_file(url, zip_path, timeout=180)
+        with zipfile.ZipFile(zip_path) as zf:
+            if "deno" not in zf.namelist():
+                raise RuntimeError("El archivo descargado de Deno no contiene el binario 'deno'.")
+            with zf.open("deno") as src, tmp_bin.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=256 * 1024)
+        _make_executable(tmp_bin)
+        ver_str, ver_tuple = get_js_runtime_version("deno", str(tmp_bin))
+        if not is_js_runtime_supported("deno", ver_tuple):
+            raise RuntimeError(f"Deno descargado no superó verificación de versión (obtenido={ver_str or 'desconocido'}).")
+        tmp_bin.replace(dest)
+        _JS_RUNTIME_VERSION_CACHE.clear()
+        final_ver, _ = get_js_runtime_version("deno", str(dest))
+        logger.info("Deno instalado y verificado correctamente: %s (v%s)", dest, final_ver)
+        return "deno", str(dest)
+    except Exception as exc:
+        logger.warning("No se pudo instalar/verificar Deno rootless en %s: %s", bin_dir, exc)
+        if tmp_bin.exists():
+            try:
+                tmp_bin.unlink()
+            except OSError as unlink_exc:
+                logger.debug("No se pudo limpiar %s: %s", tmp_bin, unlink_exc)
+    finally:
+        shutil.rmtree(disk_tmp, ignore_errors=True)
+
+    return detect_js_runtime(bin_dir)
 
 
 def ytdlp_remote_components_args(ytdlp: str) -> list[str]:
@@ -401,16 +555,92 @@ def get_ytdlp_version(ytdlp: str) -> str:
     return version
 
 
-def build_ytdlp_youtube_args(ytdlp: str, *, include_remote_components: bool = True) -> list[str]:
+def build_ytdlp_youtube_args(
+    ytdlp: str,
+    *,
+    include_remote_components: bool = True,
+    bin_dir: Path | None = None,
+) -> list[str]:
     """Construye los argumentos modernos compartidos de yt-dlp para YouTube/EJS."""
     args: list[str] = []
-    js_rt = detect_js_runtime()
+    js_rt = detect_js_runtime(bin_dir)
     if js_rt:
         args.extend(["--js-runtimes", f"{js_rt[0]}:{js_rt[1]}"])
     if include_remote_components:
         args.extend(ytdlp_remote_components_args(ytdlp))
     args.extend(detect_bgutil_pot_args())
     return args
+
+
+def _is_pip_ytdlp_wrapper(path: Path) -> bool:
+    """Detecta si un script yt-dlp en PATH/.local/bin es un wrapper de pip (no binario standalone)."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(160)
+        return head.startswith(b"#!") and b"python" in head.lower()
+    except OSError as exc:
+        logger.debug("No se pudo inspeccionar cabecera de %s: %s", path, exc)
+        return False
+
+
+def _invalidate_ytdlp_caches() -> None:
+    _YTDLP_FLAG_CACHE.clear()
+    _YTDLP_VERSION_CACHE.clear()
+
+
+def verify_ytdlp_runtime(bin_dir: Path) -> dict[str, object]:
+    """Verifica el ejecutable exacto de yt-dlp, su versión, runtime JS y posibles copias sombreadas."""
+    cmd = _detect_ytdlp(bin_dir)
+    resolved_path = ""
+    if cmd:
+        parts = shlex.split(cmd)
+        if len(parts) == 1:
+            resolved_path = str(Path(parts[0]).resolve()) if Path(parts[0]).exists() else parts[0]
+        elif "-m" in parts and "yt_dlp" in parts:
+            spec = importlib.util.find_spec("yt_dlp")
+            origin = getattr(spec, "origin", None) if spec is not None else None
+            resolved_path = f"{parts[0]} -m yt_dlp ({origin or 'site-packages'})"
+        else:
+            resolved_path = cmd
+
+    # Detectar otras copias de yt-dlp en PATH / ./bin / .local/bin para alertar si hay sombreado
+    discovered: list[str] = []
+    seen_norm: set[str] = set()
+    base = _disk_base_dir(bin_dir)
+    candidates = [
+        bin_dir / "yt-dlp",
+        base / ".local" / "bin" / "yt-dlp",
+    ]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            candidates.append(Path(d) / "yt-dlp")
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            rp = str(cand.resolve())
+            if rp not in seen_norm:
+                seen_norm.add(rp)
+                discovered.append(rp)
+    shadowed = [p for p in discovered if p != resolved_path]
+
+    yt_ver = get_ytdlp_version(cmd) if cmd else ""
+    ejs_ok = bool(ytdlp_remote_components_args(cmd)) if cmd else False
+    js_rt = detect_js_runtime(bin_dir)
+    js_name, js_path = js_rt if js_rt else ("", "")
+    js_ver, js_tuple = get_js_runtime_version(js_name, js_path) if js_rt else ("", None)
+    js_ok = is_js_runtime_supported(js_name, js_tuple) if js_rt else False
+
+    return {
+        "cmd": cmd or "",
+        "resolved_path": resolved_path,
+        "version": yt_ver,
+        "ejs_ok": ejs_ok,
+        "pot_ok": has_bgutil_pot_support(),
+        "js_name": js_name,
+        "js_path": js_path,
+        "js_version": js_ver,
+        "js_supported": js_ok,
+        "shadowed_paths": shadowed,
+    }
 
 
 def _ytdlp_update_marker_path(bin_dir: Path, data_dir: Path | None = None) -> Path | None:
@@ -463,20 +693,27 @@ def maybe_update_ytdlp(
     env = build_disk_safe_env(bin_dir)
     local_bin = bin_dir / "yt-dlp"
     try:
-        # Cualquier ejecutable standalone de yt-dlp (local o del PATH) debe
-        # actualizarse con su propio updater. No usar pip en ese caso: podría
-        # actualizar otro paquete mientras el proceso sigue invocando el binario viejo.
+        # Los binarios standalone reales se actualizan con '-U'; los wrappers
+        # generados por pip deben actualizarse con 'pip install -U' para no
+        # fallar ni dejar desalineado el paquete que realmente ejecuta el bot.
         existing_parts = shlex.split(existing)
         standalone_path = Path(existing_parts[0]) if len(existing_parts) == 1 else None
-        if standalone_path is not None and standalone_path.is_file():
+        is_pip_script = standalone_path is not None and standalone_path.is_file() and _is_pip_ytdlp_wrapper(standalone_path)
+        if standalone_path is not None and standalone_path.is_file() and not is_pip_script:
             res = subprocess.run([str(standalone_path), "-U"], env=env, capture_output=True, text=True, timeout=180)
             out_msg = (res.stdout or res.stderr or "").strip()
-            ok = res.returncode == 0
-            detail = out_msg.splitlines()[-1][:180] if out_msg else ("actualizado" if ok else f"rc={res.returncode}")
-            if not ok:
-                logger.warning("Falló auto-actualización binaria de yt-dlp (%s): %s", standalone_path, detail)
-            _save_marker(ok, detail)
-            return ok, detail
+            low_out = out_msg.lower()
+            if res.returncode != 0 and ("installed yt-dlp with pip" in low_out or "wheel from pypi" in low_out):
+                logger.info("yt-dlp en %s proviene de pip; se actualizará vía pip.", standalone_path)
+            else:
+                ok = res.returncode == 0
+                detail = out_msg.splitlines()[-1][:180] if out_msg else ("actualizado" if ok else f"rc={res.returncode}")
+                if ok:
+                    _invalidate_ytdlp_caches()
+                else:
+                    logger.warning("Falló auto-actualización binaria de yt-dlp (%s): %s", standalone_path, detail)
+                _save_marker(ok, detail)
+                return ok, detail
 
         base = _disk_base_dir(bin_dir)
         for extra in (["--prefix", str(base / ".local")], ["--user"], []):
@@ -484,8 +721,13 @@ def maybe_update_ytdlp(
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             if res.returncode == 0:
                 _register_local_site_packages(base)
-                _save_marker(True, "yt-dlp actualizado vía pip")
-                return True, "yt-dlp actualizado vía pip"
+                local_bin_dir = base / ".local" / "bin"
+                if local_bin_dir.is_dir():
+                    _prepend_bin_to_path(local_bin_dir)
+                _invalidate_ytdlp_caches()
+                detail = "yt-dlp actualizado vía pip"
+                _save_marker(True, detail)
+                return True, detail
             last_err = (res.stderr or res.stdout or "").strip()[:180]
             logger.warning("Intento pip -U yt-dlp falló (%s): %s", " ".join(extra) or "default", last_err)
         _save_marker(False, "no se pudo actualizar vía pip")

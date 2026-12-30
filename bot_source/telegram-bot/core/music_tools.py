@@ -365,7 +365,7 @@ async def _run_ytdlp_cmd(args: list[str], bin_dir: Path, timeout: float = 45.0) 
         for tok in ("youtube.com", "youtu.be", "music.youtube.com", "ytsearch", "ytmsearch")
     )
     if is_yt_call:
-        extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin))
+        extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin, bin_dir=bin_dir))
         if resolve_youtube_cookies_path is not None and "--cookies" not in args:
             ck_path = resolve_youtube_cookies_path(data_dir=bin_dir.resolve().parent / "data")
             if ck_path is not None and Path(ck_path).is_file():

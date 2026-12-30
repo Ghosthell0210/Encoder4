@@ -245,7 +245,7 @@ async def _run_ytdlp_social(args: list[str], bin_dir: Path, timeout: float = 60.
     extra_flags: list[str] = []
     target_url = next((str(a) for a in args if str(a).startswith(("http://", "https://"))), "")
     if target_url:
-        extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin))
+        extra_flags.extend(await asyncio.to_thread(build_ytdlp_youtube_args, ytdlp_bin, bin_dir=bin_dir))
         if "--proxy" not in args:
             active_proxy = net_guard.get_active_proxy(target_url)
             if active_proxy:

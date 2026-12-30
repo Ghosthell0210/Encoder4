@@ -25,15 +25,12 @@ from core.ffmpeg_bootstrap import (
     _detect_7zz,
     _detect_ytdlp,
     build_disk_safe_env,
-    detect_js_runtime,
     find_missing_shared_libs,
-    get_ytdlp_version,
-    has_bgutil_pot_support,
     has_curl_cffi,
     has_mega_crypto,
     has_tgcrypto,
     verify_playwright_readiness,
-    ytdlp_remote_components_args,
+    verify_ytdlp_runtime,
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import get_host_health_snapshot, identify_file_host
@@ -507,18 +504,24 @@ class ModuleAuditor:
             curl_ok = await asyncio.to_thread(has_curl_cffi)
             if not yt:
                 return "fail", "yt-dlp no disponible"
-            yt_ver = await asyncio.to_thread(get_ytdlp_version, yt)
-            js_rt = await asyncio.to_thread(detect_js_runtime)
-            ejs_ok = bool(await asyncio.to_thread(ytdlp_remote_components_args, yt))
-            pot_ok = await asyncio.to_thread(has_bgutil_pot_support)
+            rt = await asyncio.to_thread(verify_ytdlp_runtime, self.config.bin_dir)
+            shadowed = rt.get("shadowed_paths") or []
+            js_name = str(rt.get("js_name") or "no")
+            js_ver = str(rt.get("js_version") or "?")
+            js_ok = bool(rt.get("js_supported"))
             extras = [
-                f"ver={yt_ver or '?'}",
-                f"js={js_rt[0] if js_rt else 'no'}",
-                f"ejs={'OK' if ejs_ok else 'no'}",
-                f"pot={'OK' if pot_ok else 'no'}",
+                f"ver={rt.get('version') or '?'}",
+                f"exe={Path(str(rt.get('cmd') or yt).split()[0]).name}",
+                f"js={js_name}:{js_ver}{'' if js_ok else '!'}",
+                f"ejs={'OK' if rt.get('ejs_ok') else 'no'}",
+                f"pot={'OK' if rt.get('pot_ok') else 'no'}",
                 f"curl-cffi={'OK' if curl_ok else 'no'}",
                 "torrents=desactivados",
             ]
+            if shadowed:
+                return "warn", f"yt-dlp sombreado ({', '.join(extras)}; extra={len(shadowed)})"  # type: ignore[arg-type]
+            if not js_ok:
+                return "warn", f"yt-dlp sin JS EJS>=mínimo ({', '.join(extras)})"
             return "ok", f"yt-dlp activo ({', '.join(extras)})"
 
         async def chk_archives() -> tuple[CheckStatus, str]:

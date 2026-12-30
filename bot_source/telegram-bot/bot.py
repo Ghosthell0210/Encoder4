@@ -81,6 +81,7 @@ from core.database import Database
 from core.ffmpeg_bootstrap import (
     ensure_7zz,
     ensure_curl_cffi,
+    ensure_deno,
     ensure_ffmpeg,
     ensure_mega_crypto,
     ensure_patchright_full_chromium,
@@ -90,6 +91,7 @@ from core.ffmpeg_bootstrap import (
     maybe_update_ytdlp,
     has_curl_cffi,
     verify_playwright_readiness,
+    verify_ytdlp_runtime,
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.books_search import close_shared_books_sessions
@@ -279,6 +281,9 @@ async def main() -> None:
     logger.debug("Registro rotativo y Auto-Log por trabajo activos en: %s", log_file)
 
     ensure_ffmpeg(config.bin_dir)
+    deno_rt = await asyncio.to_thread(ensure_deno, config.bin_dir)
+    if not deno_rt:
+        logger.warning("Sin runtime JavaScript (Deno/Node) disponible al arranque; YouTube EJS podría fallar.")
     ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
     if ytdlp_cmd:
         # Comprobar GitHub en cada arranque, sin cooldown: el bot empieza usando
@@ -294,8 +299,31 @@ async def main() -> None:
             "correcta" if updated else "sin actualización/no disponible",
             update_detail,
         )
-        # Re-detectar el ejecutable tras actualizar para evitar conservar una ruta obsoleta.
+        # Re-detectar y verificar el ejecutable exacto tras actualizar.
         ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
+        rt_info = await asyncio.to_thread(verify_ytdlp_runtime, config.bin_dir)
+        logger.info(
+            "yt-dlp verificado: cmd=%s | real=%s | ver=%s | js=%s(%s, ok=%s) | ejs=%s | pot=%s",
+            rt_info["cmd"] or "no",
+            rt_info["resolved_path"] or "no",
+            rt_info["version"] or "?",
+            rt_info["js_name"] or "no",
+            rt_info["js_version"] or "?",
+            rt_info["js_supported"],
+            rt_info["ejs_ok"],
+            rt_info["pot_ok"],
+        )
+        if rt_info["shadowed_paths"]:
+            logger.warning(
+                "Copias adicionales de yt-dlp detectadas (posible sombreado): %s",
+                ", ".join(str(p) for p in rt_info["shadowed_paths"]),  # type: ignore[attr-defined]
+            )
+        if not rt_info["js_supported"]:
+            logger.warning(
+                "Runtime JS actual (%s %s) no cumple mínimo EJS (deno>=2.3.0 / node>=20.0.0).",
+                rt_info["js_name"] or "ninguno",
+                rt_info["js_version"] or "?",
+            )
     if not ytdlp_cmd:
         logger.warning("yt-dlp no disponible al arranque; se reintentará al recibir enlaces.")
     curl_ok = await asyncio.to_thread(has_curl_cffi)
@@ -304,8 +332,9 @@ async def main() -> None:
         logger.debug("7zz no disponible al arranque.")
     av1_ok = await is_encoder_available("libsvtav1")
     logger.debug(
-        "Binarios listos: yt-dlp=%s | curl-cffi=%s | 7zz=%s | AV1=%s",
+        "Binarios listos: yt-dlp=%s | js=%s | curl-cffi=%s | 7zz=%s | AV1=%s",
         bool(ytdlp_cmd),
+        deno_rt[0] if deno_rt else "no",
         curl_ok,
         bool(sevenzip_exe),
         av1_ok,

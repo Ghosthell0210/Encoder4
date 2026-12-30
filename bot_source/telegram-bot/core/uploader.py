@@ -273,6 +273,8 @@ from core.ffmpeg_bootstrap import (
     ensure_curl_cffi,
     ensure_ytdlp,
     find_playwright_chromium_executable,
+    get_js_runtime_version,
+    get_ytdlp_version,
     has_curl_cffi,
     maybe_update_ytdlp,
     ytdlp_remote_components_args,
@@ -2636,10 +2638,20 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             video_id = str((parse_qs(urlparse(url).query).get("v") or [""])[0])[:16]
             if not video_id:
                 video_id = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1][:16]
+            yt_ver_log = await asyncio.to_thread(get_ytdlp_version, str(ytdlp))
+            js_rt_log = await asyncio.to_thread(detect_js_runtime, bin_dir)
+            js_ver_log = (
+                (await asyncio.to_thread(get_js_runtime_version, js_rt_log[0], js_rt_log[1]))[0]
+                if js_rt_log
+                else ""
+            )
             logger.info(
-                "YouTube probe iniciado: video_id=%s yt_dlp=%s cookies_file=%s cookie_bytes=%s",
+                "YouTube probe iniciado: video_id=%s yt_dlp=%s ver=%s js=%s:%s cookies_file=%s cookie_bytes=%s",
                 video_id or "desconocido",
-                Path(str(ytdlp).split()[0]).name,
+                ytdlp,
+                yt_ver_log or "?",
+                js_rt_log[0] if js_rt_log else "no",
+                js_ver_log or "?",
                 bool(yt_probe_ck),
                 yt_probe_ck.stat().st_size if yt_probe_ck and yt_probe_ck.is_file() else 0,
             )
@@ -3361,8 +3373,19 @@ async def _run_ytdlp_download(
     if _is_youtube_url(url):
         client_label = youtube_player_client or "default"
         cookies_state = "present" if cookies_file and cookies_file.is_file() else "absent"
+        yt_ver_dl = await asyncio.to_thread(get_ytdlp_version, ytdlp)
+        js_rt_dl = await asyncio.to_thread(detect_js_runtime)
+        js_ver_dl = (
+            (await asyncio.to_thread(get_js_runtime_version, js_rt_dl[0], js_rt_dl[1]))[0]
+            if js_rt_dl
+            else ""
+        )
         logger.info(
-            "YouTube yt-dlp intento: client=%s cookies=%s impersonate=%s",
+            "YouTube yt-dlp intento: exe=%s ver=%s js=%s:%s client=%s cookies=%s impersonate=%s",
+            ytdlp,
+            yt_ver_dl or "?",
+            js_rt_dl[0] if js_rt_dl else "no",
+            js_ver_dl or "?",
             client_label,
             cookies_state,
             bool(impersonate),

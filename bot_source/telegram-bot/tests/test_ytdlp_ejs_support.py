@@ -150,6 +150,126 @@ class TestYtdlpEjsSupport(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--remote-components", dl_cmd)
         self.assertIn("ejs:github", dl_cmd)
 
+    def test_ensure_deno_downloads_verifies_and_installs_atomically(self) -> None:
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("deno", "#!/bin/sh\necho 'deno 2.3.5 (release)'\n")
+        fake_zip = buf.getvalue()
+
+        ffmpeg_bootstrap._JS_RUNTIME_VERSION_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            def _fake_dl(_url: str, dest: Path, timeout: int = 180) -> None:
+                dest.write_bytes(fake_zip)
+
+            with (
+                patch.object(ffmpeg_bootstrap.sys, "platform", "linux"),
+                patch.object(ffmpeg_bootstrap.platform, "machine", return_value="x86_64"),
+                patch.object(ffmpeg_bootstrap.shutil, "which", return_value=None),
+                patch.object(ffmpeg_bootstrap.Path, "home", return_value=root / "nohome"),
+                patch.object(ffmpeg_bootstrap, "_download_file", side_effect=_fake_dl),
+            ):
+                res = ffmpeg_bootstrap.ensure_deno(bin_dir)
+
+            expected = bin_dir / "deno"
+            self.assertEqual(res, ("deno", str(expected)))
+            self.assertTrue(expected.is_file())
+            self.assertFalse((bin_dir / "deno.new").exists())
+            ver_str, ver_tuple = ffmpeg_bootstrap.get_js_runtime_version("deno", str(expected))
+            self.assertEqual(ver_str, "2.3.5")
+            self.assertEqual(ver_tuple, (2, 3, 5))
+
+    def test_detect_js_runtime_prefers_supported_deno_over_old_node(self) -> None:
+        ffmpeg_bootstrap._JS_RUNTIME_VERSION_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            old_node = root / "node"
+            old_node.write_text("#!/bin/sh\necho 'v18.20.4'\n", encoding="utf-8")
+            old_node.chmod(0o755)
+            new_deno = bin_dir / "deno"
+            new_deno.write_text("#!/bin/sh\necho 'deno 2.3.5'\n", encoding="utf-8")
+            new_deno.chmod(0o755)
+
+            def _fake_which(name: str) -> str | None:
+                return str(old_node) if name == "node" else None
+
+            with patch.object(ffmpeg_bootstrap.shutil, "which", side_effect=_fake_which):
+                self.assertEqual(ffmpeg_bootstrap.detect_js_runtime(bin_dir), ("deno", str(new_deno)))
+
+    def test_maybe_update_ytdlp_uses_pip_for_wrapper_and_invalidates_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            data_dir = root / "data"
+            bin_dir.mkdir()
+            wrapper = bin_dir / "yt-dlp"
+            wrapper.write_text("#!/usr/bin/env python3\nimport yt_dlp\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+
+            ffmpeg_bootstrap._YTDLP_VERSION_CACHE[(str(wrapper), wrapper.stat().st_mtime)] = "2024.12.01"
+            ffmpeg_bootstrap._YTDLP_FLAG_CACHE[(str(wrapper), wrapper.stat().st_mtime, "--remote-components")] = False
+
+            with patch.object(ffmpeg_bootstrap.subprocess, "run", return_value=MagicMock(returncode=0, stdout="ok", stderr="")) as run_mock:
+                ok, detail = ffmpeg_bootstrap.maybe_update_ytdlp(bin_dir, data_dir=data_dir, cooldown_sec=0)
+
+            self.assertTrue(ok)
+            self.assertIn("pip", detail)
+            first_cmd = run_mock.call_args_list[0][0][0]
+            self.assertIn("pip", first_cmd)
+            self.assertIn("yt-dlp[default]", first_cmd)
+            self.assertNotIn("-U", first_cmd[:2])
+            self.assertEqual(ffmpeg_bootstrap._YTDLP_FLAG_CACHE, {})
+            self.assertEqual(ffmpeg_bootstrap._YTDLP_VERSION_CACHE, {})
+
+    def test_verify_ytdlp_runtime_detects_shadowed_executable(self) -> None:
+        ffmpeg_bootstrap._YTDLP_VERSION_CACHE.clear()
+        ffmpeg_bootstrap._YTDLP_FLAG_CACHE.clear()
+        ffmpeg_bootstrap._JS_RUNTIME_VERSION_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            other_dir = root / "sysbin"
+            bin_dir.mkdir()
+            other_dir.mkdir()
+            local_yt = bin_dir / "yt-dlp"
+            other_yt = other_dir / "yt-dlp"
+            local_yt.write_text("#!/bin/sh\necho '2026.12.12'\n", encoding="utf-8")
+            other_yt.write_text("#!/bin/sh\necho '2024.12.01'\n", encoding="utf-8")
+            local_yt.chmod(0o755)
+            other_yt.chmod(0o755)
+            deno_bin = bin_dir / "deno"
+            deno_bin.write_text("#!/bin/sh\necho 'deno 2.3.5'\n", encoding="utf-8")
+            deno_bin.chmod(0o755)
+
+            def _fake_run(cmd, **_kw):
+                if "--version" in cmd:
+                    return MagicMock(returncode=0, stdout="2026.12.12\n" if str(local_yt) in cmd[0] else "deno 2.3.5\n", stderr="")
+                if "--help" in cmd:
+                    return MagicMock(returncode=0, stdout="  --remote-components  ...", stderr="")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.dict(ffmpeg_bootstrap.os.environ, {"PATH": f"{bin_dir}:{other_dir}"}),
+                patch.object(ffmpeg_bootstrap.subprocess, "run", side_effect=_fake_run),
+            ):
+                info = ffmpeg_bootstrap.verify_ytdlp_runtime(bin_dir)
+
+            self.assertEqual(info["resolved_path"], str(local_yt.resolve()))
+            self.assertEqual(info["version"], "2026.12.12")
+            self.assertEqual(info["js_name"], "deno")
+            self.assertEqual(info["js_version"], "2.3.5")
+            self.assertTrue(info["js_supported"])
+            self.assertTrue(info["ejs_ok"])
+            self.assertIn(str(other_yt.resolve()), info["shadowed_paths"])
+
 
 if __name__ == "__main__":
     unittest.main()

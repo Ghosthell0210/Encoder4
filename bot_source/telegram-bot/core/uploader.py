@@ -3226,6 +3226,8 @@ def _is_youtube_bot_check_error(err_text: str) -> bool:
             "cookies are no longer valid",
             "po token",
             "bot detection",
+            "no video formats found",
+            "requested format is not available",
         )
     )
 

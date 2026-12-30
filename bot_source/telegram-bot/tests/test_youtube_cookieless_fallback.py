@@ -244,7 +244,9 @@ class TestYouTubeCookielessFallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(youtube_fallback.classify_youtube_error("Sign in to confirm you're not a bot"), "ip_blocked")
         self.assertEqual(youtube_fallback.classify_youtube_error("Missing a PO Token for client"), "po_token_required")
         self.assertEqual(youtube_fallback.classify_youtube_error("nsig extraction failed"), "outdated_ytdlp")
-        self.assertEqual(youtube_fallback.classify_youtube_error("No video formats found!; please report this issue on https://github.com/yt-dlp/yt-dlp/issues"), "no_formats")
+        no_formats_error = "No video formats found!; please report this issue on https://github.com/yt-dlp/yt-dlp/issues"
+        self.assertEqual(youtube_fallback.classify_youtube_error(no_formats_error), "no_formats")
+        self.assertTrue(uploader._is_youtube_bot_check_error(no_formats_error))
         self.assertEqual(youtube_fallback.classify_youtube_error("Provided cookies are no longer valid"), "cookies_expired")
 
         msg = youtube_fallback.format_youtube_blocked_message(

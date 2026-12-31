@@ -869,3 +869,60 @@ VALIDACIÓN CHATGPT
 • Prueba de apertura real en Telegram: NO VERIFICADA.
 • dist/index.html y despliegue actualizado: NO VERIFICADOS en esta revisión.
 ============================================================================================
+
+============================================================================================
+13. IMPLEMENTACIÓN DE CORRECCIÓN — BOTÓN DE MENÚ MINI APP Y COMPILACIÓN DIST/
+Fecha: 2026-12-31
+Estado del hallazgo (Sección 11 / 12): CORREGIDO PENDIENTE DE VERIFICACIÓN POR CHATGPT Y PRUEBA REAL.
+Entorno de registro: Workspace local sin directorio .git (sin commit SHA local todavía).
+
+CAMBIOS IMPLEMENTADOS
+1) bot_source/telegram-bot/core/webapp_telegram.py
+   • Línea 5: import asyncio.
+   • Líneas 47-89 (_try_hydrogram_menu_button):
+     - Acepta bot_token: str = "" (compatibilidad hacia atrás).
+     - Envuelve la construcción del botón y `await setter(menu_button=button)` en:
+       * `except asyncio.CancelledError: raise` (no oculta cancelaciones de tareas).
+       * `except Exception as exc:` registra `logger.warning(...)` con el motivo sanitizado mediante
+         `_sanitize_error_text(..., bot_token)` y retorna `False` para permitir continuar al fallback
+         `_call_bot_api_set_menu_button()`.
+   • Líneas 140-146 y 177-183 (sync_telegram_menu_button): pasa `bot_token=bot_token` al invocar
+     `_try_hydrogram_menu_button(...)` tanto al activar (`web_app`) como al desactivar (`commands`).
+
+2) bot_source/telegram-bot/tests/test_webapp_deploy.py
+   • Líneas 476-567 (test_telegram_menu_button_operational_error_fallback_both_fail_and_cancel):
+     - Verifica que cuando `app.set_chat_menu_button` existe y lanza una excepción operativa
+       (`RuntimeError`) que incluye `BOT_TOKEN`:
+       * se registra warning redactado (sin `TEST_TOKEN`), y
+       * `sync_telegram_menu_button` ejecuta `_call_bot_api_set_menu_button` y completa con éxito
+         tanto en activación (`enabled_bot_api`) como en restauración (`reset_bot_api`).
+     - Verifica que si ambos métodos fallan, retorna `(False, msg)` sin `TEST_TOKEN` en el mensaje ni
+       en los logs.
+     - Verifica que `asyncio.CancelledError` se propaga sin ser capturado.
+
+3) Compilación del frontend Mini App (dist/)
+   • Ejecutado `npm run lint` (`tsc --noEmit`) y `npm run build` (`vite build`, 1672 módulos).
+   • Copiado a `bot_source/telegram-bot/dist/` dejando únicamente:
+     `index.html`, `assets/index-BgV7_I4g.css` y `assets/index-CMWc1luT.js` (sin `.map` ni
+     `assets/aistudio`).
+
+VERIFICACIÓN EJECUTADA (ENTORNO ACTUAL)
+• Compilación Python 3.11.2:
+  `python3 -W error::DeprecationWarning -m compileall -q bot_source/telegram-bot/core/webapp_telegram.py bot_source/telegram-bot/tests/test_webapp_deploy.py` -> OK (exit 0).
+• Análisis de nombres no definidos (symtable):
+  `core/webapp_telegram.py` -> UNDEF=[]; `tests/test_webapp_deploy.py` -> sin no definidos reales.
+• Suites ejecutadas en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`):
+  - tests.test_webapp_deploy:  5/5 OK (usa stubs en memoria de test para aiohttp/aiosqlite/dotenv/psutil/hydrogram).
+  - tests.test_webapp_api:     3/3 OK (usa stubs en memoria de test; nota: si se importa en el mismo proceso después de test_webapp_deploy, el stub ligero de aiosqlite de deploy choca con test_webapp_api; en procesos separados cada suite pasa completa).
+  - tests.test_webapp_actions: 7/7 OK (con ffmpeg/ffprobe reales + stubs de paquetes ausentes).
+  - tests.test_webapp_tls:     6/6 OK (handshake TLS real + stubs de paquetes ausentes).
+  - tests.test_webapp_tunnel:  4/4 OK (subproceso real + stubs de paquetes ausentes).
+• Frontend TypeScript/Vite: `tsc --noEmit` OK y `vite build` OK.
+
+PRUEBAS NO VERIFICADAS / LIMITACIONES
+• En este contenedor no están instalados `aiohttp`, `aiosqlite`, `hydrogram` ni `python-dotenv`, por
+  lo que la llamada real a Hydrogram (`set_chat_menu_button`) y Telegram Bot API requiere ejecución
+  en el servidor real.
+• Apertura real de HydroCompress Studio desde el botón de menú en Telegram Android/Desktop:
+  PENDIENTE DE PRUEBA EN PRODUCCIÓN tras desplegar los archivos y `bot_source/telegram-bot/dist/`.
+============================================================================================

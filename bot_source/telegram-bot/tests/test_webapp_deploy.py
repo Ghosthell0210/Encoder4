@@ -473,6 +473,98 @@ class TestWebAppDeployPhase5(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_telegram_menu_button_operational_error_fallback_both_fail_and_cancel(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                data_dir.mkdir(parents=True)
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url="https://bot.example.com/webapp",
+                    webapp_menu_button_text="HydroCompress",
+                )
+                cfg_off = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=False,
+                )
+
+                class _MenuBtn:
+                    def __init__(self, text: str, web_app: object) -> None:
+                        self.text = text
+                        self.web_app = web_app
+
+                class _WebInfo:
+                    def __init__(self, url: str) -> None:
+                        self.url = url
+
+                class _CmdBtn:
+                    pass
+
+                htypes = sys.modules["hydrogram.types"]
+                htypes.MenuButtonWebApp = _MenuBtn  # type: ignore[attr-defined]
+                htypes.WebAppInfo = _WebInfo  # type: ignore[attr-defined]
+                htypes.MenuButtonCommands = _CmdBtn  # type: ignore[attr-defined]
+                try:
+                    # Caso 1: Setter nativo presente lanza excepción operativa -> fallback Bot API exitoso (enable y disable)
+                    app_op_err = types.SimpleNamespace(
+                        set_chat_menu_button=AsyncMock(side_effect=RuntimeError(f"RPCError 400 {TEST_TOKEN}"))
+                    )
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(True, "ok")),
+                        ) as mock_api,
+                        self.assertLogs("core.webapp_telegram", level="WARNING") as cm_fb,
+                    ):
+                        ok_fb, reason_fb = await sync_telegram_menu_button(app_op_err, cfg)
+                        self.assertTrue(ok_fb)
+                        self.assertEqual(reason_fb, "enabled_bot_api")
+                        self.assertTrue((data_dir / ".webapp_menu_active").is_file())
+                        mock_api.assert_awaited_once()
+                        self.assertNotIn(TEST_TOKEN, "\n".join(cm_fb.output))
+
+                        ok_rst, reason_rst = await sync_telegram_menu_button(app_op_err, cfg_off)
+                        self.assertTrue(ok_rst)
+                        self.assertEqual(reason_rst, "reset_bot_api")
+                        self.assertFalse((data_dir / ".webapp_menu_active").is_file())
+
+                    # Caso 2: Ambos métodos fallan -> error sanitizado sin BOT_TOKEN ni en retorno ni en logs
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(False, "Bad Gateway [REDACTED]")),
+                        ) as mock_both_fail,
+                        self.assertLogs("core.webapp_telegram", level="WARNING") as cm_both,
+                    ):
+                        ok_both, msg_both = await sync_telegram_menu_button(app_op_err, cfg)
+                        self.assertFalse(ok_both)
+                        self.assertIn("Bad Gateway", msg_both)
+                        self.assertNotIn(TEST_TOKEN, msg_both)
+                        self.assertNotIn(TEST_TOKEN, "\n".join(cm_both.output))
+                        mock_both_fail.assert_awaited_once()
+
+                    # Caso 3: CancelledError no debe ocultarse
+                    app_cancel = types.SimpleNamespace(
+                        set_chat_menu_button=AsyncMock(side_effect=asyncio.CancelledError())
+                    )
+                    with self.assertRaises(asyncio.CancelledError):
+                        await sync_telegram_menu_button(app_cancel, cfg)
+                finally:
+                    delattr(htypes, "MenuButtonWebApp")
+                    delattr(htypes, "WebAppInfo")
+                    delattr(htypes, "MenuButtonCommands")
+
+        asyncio.run(_run())
+
     def test_bundled_bot_dist_and_updater_asset_pruning(self) -> None:
         from core.git_updater import _sync_source_tree_with_files
 

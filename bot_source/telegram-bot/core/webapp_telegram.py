@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 from pathlib import Path
@@ -50,6 +51,7 @@ async def _try_hydrogram_menu_button(
     enable: bool,
     menu_text: str,
     webapp_url: str,
+    bot_token: str = "",
 ) -> bool:
     """Usa métodos/clases nativas de Hydrogram solo si realmente existen en la versión instalada."""
     setter = getattr(app, "set_chat_menu_button", None)
@@ -61,22 +63,30 @@ async def _try_hydrogram_menu_button(
     except ImportError:
         return False
 
-    if enable:
-        menu_cls = getattr(htypes, "MenuButtonWebApp", None)
-        info_cls = getattr(htypes, "WebAppInfo", None)
-        if menu_cls is None or info_cls is None:
-            return False
-        button = menu_cls(text=menu_text, web_app=info_cls(url=webapp_url))
-    else:
-        cmd_cls = getattr(htypes, "MenuButtonCommands", None) or getattr(htypes, "MenuButtonDefault", None)
-        if cmd_cls is None:
-            return False
-        button = cmd_cls()
-
     try:
+        if enable:
+            menu_cls = getattr(htypes, "MenuButtonWebApp", None)
+            info_cls = getattr(htypes, "WebAppInfo", None)
+            if menu_cls is None or info_cls is None:
+                return False
+            button = menu_cls(text=menu_text, web_app=info_cls(url=webapp_url))
+        else:
+            cmd_cls = getattr(htypes, "MenuButtonCommands", None) or getattr(htypes, "MenuButtonDefault", None)
+            if cmd_cls is None:
+                return False
+            button = cmd_cls()
+
         await setter(menu_button=button)
         return True
-    except (AttributeError, TypeError):
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        safe = _sanitize_error_text(f"{type(exc).__name__}: {exc}", bot_token)
+        logger.warning(
+            "Setter nativo Hydrogram de botón de menú falló (%s); usando fallback Bot API: %s",
+            "web_app" if enable else "commands",
+            safe,
+        )
         return False
 
 
@@ -132,6 +142,7 @@ async def sync_telegram_menu_button(app: Any, config: Any) -> tuple[bool, str]:
                 enable=False,
                 menu_text=menu_text,
                 webapp_url="",
+                bot_token=bot_token,
             )
             if native_ok:
                 marker_path.unlink(missing_ok=True)
@@ -168,6 +179,7 @@ async def sync_telegram_menu_button(app: Any, config: Any) -> tuple[bool, str]:
             enable=True,
             menu_text=menu_text,
             webapp_url=webapp_url,
+            bot_token=bot_token,
         )
         if native_ok:
             data_dir.mkdir(parents=True, exist_ok=True)

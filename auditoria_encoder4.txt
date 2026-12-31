@@ -1519,3 +1519,24 @@ bundle cargue correctamente en navegador, que el servidor lo sirva por HTTP, ni 
 Mini App funcione dentro de Telegram. Tampoco se ha ejecutado /update ni una prueba real
 con el bot. Esas verificaciones siguen pendientes.
 ============================================================================================
+
+
+============================================================================================
+27. CIERRE LOCAL DE STAGING Y ESTADO LISTO PARA `/update` EN SERVIDOR REAL
+Fecha: 2026-12-31
+Estado: `webapp_dist/` VERIFICADO EN GITHUB Y LOCAL; `webapp_staging/` RETIRADO DEL WORKSPACE.
+
+1) LIMPIEZA Y COMPROBACIÓN EN WORKSPACE
+• Retirados los directorios vacíos residuales `bot_source/telegram-bot/webapp_staging/assets` y
+  `bot_source/telegram-bot/webapp_staging` tras la promoción confirmada en la Sección 26.
+• Confirmada presencia local intacta de `bot_source/telegram-bot/webapp_dist/` (`index.html`,
+  `assets/index-D8gUIVGP.js` y `assets/index-Bff2pYtv.css`).
+• `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_webapp_deploy -v`: 5/5 OK
+  (`0.025s`, con stubs del test para `aiohttp`/`aiosqlite`/`dotenv`/`psutil`/`hydrogram`).
+
+2) PENDIENTE FUERA DE ESTE SANDBOX (PRODUCCIÓN)
+• Ejecutar `/update` en el servidor real del bot para sincronizar `webapp_dist/`.
+• Verificar carga real de `index.html`, JS/CSS por HTTP/HTTPS, `/webapp/api/*` autenticado y
+  apertura desde el botón de menú en Telegram Android/Desktop.
+============================================================================================
+

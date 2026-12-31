@@ -613,3 +613,94 @@ TC-210 | Estabilidad | Full symtable undefined-name scan | 104 prod files | exp=
 CONCLUSIÓN: NO se modificó ningún archivo fuente de Encoder4 en esta fase.
 Queda a la espera de autorización para corregir primero los hallazgos CRÍTICOS y ALTOS.
 ============================================================================================
+
+============================================================================================
+10. PROTOCOLO PERMANENTE DE COOPERACIÓN — GEMINI + CHATGPT
+Fecha de actualización: 2026-12-31
+Documento único de coordinación: este archivo (auditoria_encoder4.txt).
+No crear documentos paralelos para registrar auditorías, hallazgos o instrucciones de
+coordinación. Conservar el historial de auditoría anterior como fotografía de su fecha;
+no asumir que sus hallazgos siguen abiertos ni que están resueltos sin volver a verificarlos.
+
+OBJETIVO
+Combinar implementación y revisión independiente para reducir errores, regresiones y puntos
+ciegos sin duplicar trabajo ni convertir al usuario en intermediario técnico entre ambas IAs.
+
+RESPONSABILIDADES
+
+GEMINI — IMPLEMENTACIÓN Y PRUEBAS
+• Implementar los cambios acordados y corregir los hallazgos que se le asignen.
+• Antes de modificar, revisar el estado actual del repositorio y evitar sobrescribir cambios
+  posteriores o repetir soluciones ya integradas.
+• Añadir o actualizar pruebas relevantes; ejecutarlas cuando el entorno lo permita.
+• Informar archivos y funciones modificados, motivo, commit, pruebas ejecutadas y resultados.
+• Distinguir claramente entre pruebas automatizadas, comprobaciones manuales y pruebas que
+  no pudieron ejecutarse. No declarar una corrección validada sin evidencia.
+
+CHATGPT — AUDITORÍA INDEPENDIENTE E INTEGRACIÓN
+• Revisar el código y los cambios de Gemini de forma independiente, no limitarse a aceptar
+  su resumen.
+• Comprobar coherencia entre módulos, contratos, dependencias, rutas de ejecución, seguridad,
+  manejo de errores y compatibilidad con el entorno real de Encoder4.
+• Revisar las pruebas existentes y detectar cobertura insuficiente, mocks incompletos,
+  pruebas no deterministas y regresiones potenciales.
+• Verificar commits y contenido actualizado del repositorio antes de emitir conclusiones.
+• Comunicar a Gemini hallazgos reproducibles y concretos: archivo, función/línea, impacto,
+  evidencia y corrección recomendada.
+• Después de la corrección, volver a inspeccionar los cambios y comprobar que no se haya
+  introducido una regresión.
+• No modificar por iniciativa propia el mismo bloque que Gemini esté implementando. Si una
+  corrección directa resulta necesaria, dejar constancia del alcance y verificar el resultado.
+
+CICLO DE TRABAJO
+1. Definir el objetivo y el alcance del cambio.
+2. Gemini inspecciona el estado actual, implementa y ejecuta las pruebas pertinentes.
+3. Gemini registra el resultado en este documento o entrega un resumen verificable para
+   incorporarlo aquí; no crear otro informe paralelo.
+4. ChatGPT audita independientemente el commit y sus efectos.
+5. ChatGPT registra aquí los hallazgos y pendientes concretos para Gemini.
+6. Gemini corrige los hallazgos aceptados y documenta las pruebas.
+7. ChatGPT verifica la corrección y actualiza el estado: ABIERTO, CORREGIDO PENDIENTE
+   DE VERIFICACIÓN o VERIFICADO.
+8. El ciclo termina únicamente cuando los puntos críticos/altos del alcance estén
+   verificados o exista una limitación explícita y aceptada.
+
+REGLAS DE CALIDAD
+• Cambios pequeños y enfocados; no reescrituras amplias ni funcionalidades no solicitadas.
+• Preservar comportamiento funcional, callbacks, formatos, configuraciones y compatibilidad,
+  salvo que el objetivo requiera modificarlos expresamente.
+• No confundir “el código contiene el mecanismo” con “el mecanismo se ejecutó correctamente”.
+• No confundir compilación, tests unitarios, integración y pruebas reales del bot.
+• No exponer tokens, cookies, sesiones, credenciales ni datos privados en informes o logs.
+• Ante desacuerdo, contrastar código, logs y pruebas; registrar la evidencia y no decidir
+  por autoridad de una IA.
+• El usuario decide prioridades y alcance; no debe tener que retransmitir mensajes técnicos
+  entre Gemini y ChatGPT cuando el estado pueda documentarse aquí.
+
+REGISTRO DE RESULTADO COMPLEMENTARIO — YOUTUBE / YT-DLP / DENO
+Fecha: 2026-12-30
+Estado: FUNCIONAMIENTO REAL CONFIRMADO POR LOG COMPARTIDO POR EL USUARIO.
+
+Evidencia observada:
+• yt-dlp ejecutado desde /home/container/.local/bin/yt-dlp, versión 2026.12.12.
+• Runtime JS detectado: Deno 2.9.10.
+• Cookies disponibles en la sonda (solo se registró su presencia y tamaño; nunca su contenido).
+• Probe de YouTube completado correctamente con 51 formatos.
+• La descarga avanzó hasta la subida MTProto, que terminó correctamente para el archivo
+  de prueba de 24.5 MiB.
+
+Conclusión acotada:
+La combinación de la actualización e integración de yt-dlp/runtime realizada por Gemini y la
+revisión adicional de la disponibilidad de Deno y del ejecutable realmente utilizado permitió
+resolver el fallo observado. Esta evidencia confirma el funcionamiento de esa ejecución real;
+no demuestra por sí sola que toda descarga futura o toda actualización de runtime vaya a
+funcionar en cualquier condición de red o alojamiento.
+
+ESTADO DEL PROCESO
+• La cooperación Gemini + ChatGPT queda establecida como flujo de trabajo permanente.
+• El último HEAD consultado al actualizar este registro es
+  560e3b11ca10a836884bf2cdb305dcf310976878 (2026-12-30).
+• La auditoría integral de la sección inicial conserva sus resultados históricos del
+  2026-12-29; cada hallazgo debe revalidarse contra el HEAD actual antes de tratarlo
+  como pendiente vigente o como corregido.
+============================================================================================

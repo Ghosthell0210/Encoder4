@@ -237,6 +237,8 @@ export function MiniApp() {
       ? 'bg-sky-400'
       : liveState === 'connecting' || liveState === 'reconnecting'
       ? 'bg-amber-400 animate-pulse'
+      : liveState === 'error'
+      ? 'bg-rose-400'
       : 'bg-slate-500';
 
   const liveShortLabel =
@@ -250,6 +252,8 @@ export function MiniApp() {
       ? 'Reconectando'
       : liveState === 'paused'
       ? 'En pausa'
+      : liveState === 'error'
+      ? 'Sin conexión en vivo'
       : 'Desconectado';
 
   return (

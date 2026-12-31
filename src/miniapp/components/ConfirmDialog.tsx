@@ -1,5 +1,95 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+// Pila global de diálogos abiertos para evitar cierres dobles con Escape
+// y limitar la captura de foco al diálogo superior.
+const openDialogStack: symbol[] = [];
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.offsetParent !== null || el === document.activeElement
+  );
+}
+
+function useDialogAccessibility(
+  panelRef: RefObject<HTMLDivElement | null>,
+  onClose: () => void,
+  disableClose: boolean
+) {
+  const onCloseRef = useRef(onClose);
+  const disableCloseRef = useRef(disableClose);
+  onCloseRef.current = onClose;
+  disableCloseRef.current = disableClose;
+
+  useEffect(() => {
+    const dialogId = Symbol('hydrocompress-dialog');
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    openDialogStack.push(dialogId);
+
+    const panel = panelRef.current;
+    if (panel) {
+      const focusable = getFocusableElements(panel);
+      const target = focusable[0] ?? panel;
+      target.focus({ preventScroll: true });
+    }
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!disableCloseRef.current) {
+          onCloseRef.current();
+        }
+        return;
+      }
+
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusable = getFocusableElements(panelRef.current);
+        if (focusable.length === 0) {
+          e.preventDefault();
+          panelRef.current.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !panelRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else if (active === last || !panelRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx !== -1) {
+        openDialogStack.splice(idx, 1);
+      }
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    };
+  }, [panelRef]);
+}
 
 export function ModalSheet({
   title,
@@ -18,31 +108,28 @@ export function ModalSheet({
   disableClose?: boolean;
   children: ReactNode;
 }) {
-  useEffect(() => {
-    if (disableClose) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, disableClose]);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  useDialogAccessibility(panelRef, onClose, disableClose);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={title}
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (!disableClose && e.target === e.currentTarget) onClose();
       }}
       className="hc-backdrop fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div
-        className={`hc-sheet max-h-[88dvh] w-full ${maxWidth} overflow-y-auto rounded-3xl border border-[var(--tg-border-strong,var(--tg-border))] bg-[var(--tg-surface)] p-5 shadow-2xl shadow-black/50 space-y-4`}
+        ref={panelRef}
+        tabIndex={-1}
+        className={`hc-sheet max-h-[88dvh] w-full ${maxWidth} overflow-y-auto rounded-3xl border border-[var(--tg-border-strong,var(--tg-border))] bg-[var(--tg-surface)] p-5 shadow-2xl shadow-black/50 space-y-4 focus:outline-none`}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold leading-snug text-[var(--tg-text)] break-words">
+            <h2 id={titleId} className="text-sm font-semibold leading-snug text-[var(--tg-text)] break-words">
               {title}
             </h2>
             {subtitle && (
@@ -82,26 +169,25 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  useEffect(() => {
-    if (busy) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [busy, onCancel]);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  useDialogAccessibility(panelRef, onCancel, busy);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (!busy && e.target === e.currentTarget) onCancel();
       }}
-      className="hc-backdrop fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center sm:p-4"
+      className="hc-backdrop fixed inset-0 z-[60] flex items-end justify-center bg-slate-950/75 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center sm:p-4"
     >
-      <div className="hc-sheet max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-3xl border border-[var(--tg-border-strong,var(--tg-border))] bg-[var(--tg-surface)] p-5 shadow-2xl shadow-black/50">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className="hc-sheet max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-3xl border border-[var(--tg-border-strong,var(--tg-border))] bg-[var(--tg-surface)] p-5 shadow-2xl shadow-black/50 focus:outline-none"
+      >
         <div className="flex items-start gap-3">
           <div
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
@@ -111,7 +197,7 @@ export function ConfirmDialog({
             <AlertTriangle className="h-5 w-5" />
           </div>
           <div className="min-w-0 flex-1">
-            <h2 id="confirm-dialog-title" className="text-sm font-semibold text-[var(--tg-text)]">
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--tg-text)]">
               {title}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--tg-hint)]">{description}</p>

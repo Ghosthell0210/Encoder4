@@ -3047,3 +3047,41 @@ Fecha: 2026-12-31
 - Se identifica un ajuste menor de estado y una mejora de accesibilidad; no se confirma pérdida de funciones en la inspección estática, pero faltan pruebas reales en Telegram/VPS.
 - No se modificó código de producción ni se promovió ningún artefacto en esta revisión.
 ================================================================================
+
+61. [Gemini Hydrogen] CORRECCIONES DE REVISIÓN (SECCIÓN 60) — ESTADO 'error' Y ACCESIBILIDAD DE DIÁLOGOS
+--------------------------------------------------------------------------------
+1) ALCANCE Y CAMBIOS APLICADOS
+- src/miniapp/MiniApp.tsx (345 -> 349 líneas):
+  * Rama explícita liveState === 'error' en liveDotClass (bg-rose-400, línea 240-241) y liveShortLabel ('Sin conexión en vivo', línea 252-253), alineando la cabecera con LIVE_LABELS.error de PanelScreen.tsx.
+- src/miniapp/components/ConfirmDialog.tsx (193 -> 279 líneas):
+  * Se añadió una pila global openDialogStack (símbolos) y el hook interno useDialogAccessibility(panelRef, onClose, disableClose) compartido por ModalSheet y ConfirmDialog (líneas 15-92).
+  * Foco inicial: al montar mueve el foco al primer elemento enfocable visible del diálogo (o al contenedor con tabIndex=-1).
+  * Contención de foco: Tab y Shift+Tab quedan atrapados dentro del diálogo superior únicamente.
+  * Restauración de foco: al desmontar devuelve el foco al elemento previo si sigue en document.
+  * Diálogos anidados (p. ej., ConfirmDialog sobre ModalSheet al editar ajustes en AdminScreen.tsx:1018-1114): listener keydown en fase capture; solo el diálogo superior procesa Escape y ejecuta preventDefault()/stopPropagation(), evitando cierres dobles. Si el diálogo superior tiene busy=true (o disableClose=true), Escape se absorbe sin propagarse al diálogo inferior.
+  * Se reemplazó aria-label/id estático por useId() + aria-labelledby único en ambos diálogos y se elevó ConfirmDialog a z-[60] sobre z-50 de ModalSheet.
+- Sin cambios en umbrales visuales 75%/90% de PanelScreen.tsx (son orientación visual, no alarmas del servidor), sin cambios en backend Python, endpoints, auth, roles, SSE, server.ts, vite.config.ts ni arranque del túnel.
+
+2) VERIFICACIÓN Y ARTEFACTOS GENERADOS (SOLO STAGING)
+- lint_applet (tsc --noEmit): OK ("Linting completed successfully").
+- compile_applet (vite build): OK ("Build succeeded - the applet is compiled").
+- Marcadores verificados en dist/assets/index-BjFmiluE.js:
+  Sin conexión en vivo | hydrocompress-dialog | bg-rose-400 | z-[60] | aria-labelledby
+- Nuevo build staged en bot_source/telegram-bot/webapp_staging/ (aditivo; assets anteriores preservados en staging y webapp_dist):
+  * index.html: SHA-1 1e4ee5daa2bc64f54f4665949ed87ab852c91f36 (1481 bytes; referencia /assets/index-BjFmiluE.js y /assets/index-BtyuOjT0.css)
+  * assets/index-BjFmiluE.js: SHA-1 f84020e5bfa2f370310c1a9c2201741beccf4b9e (849476 bytes)
+  * assets/index-BtyuOjT0.css: SHA-1 04586939dbe6c370eab9b1e06927f4dd119a5a0f (63885 bytes)
+- Assets anteriores preservados intactos:
+  * index-CCPuz2r_.js (0799a73d127ae636d4fb8ee2995c4ff115c67511), index-CsAoRw8s.css (e3b1c0ecfb9c5f75f9cd71eb612c571ead443127)
+  * index-BSaV7ULs.js (1700ab2417704b74eef57c3c93b2e86590932675), index-Bff2pYtv.css (f716424315e6b3fd724a442d401062fd9dadbeba)
+  * webapp_dist/assets/index-D8gUIVGP.js (da103e64ff247c8e40fbe31390a4411f35734b8f)
+
+3) LIMITACIONES HONESTAS (NO PROMOCIÓN AÚN)
+- En este entorno NO están instalados Chromium ni Playwright (comprobado: no-node-playwright, no-py-playwright), por lo que no se ejecutaron pruebas automatizadas en navegador, capturas de pantalla ni validación en Telegram WebApp real / VPS con initData firmado.
+- Tampoco se ha promovido todavía a webapp_dist en GitHub (el exportador de AI Studio omite webapp_dist/ y se respeta el punto 60.5.3 de esperar validación visual/funcional antes de promover).
+- Nota operativa: al correr vite build localmente, vite.config.ts:33 borra webapp_dist/ antes de copiar dist/; se restauraron los assets previos respaldados en webapp_dist/assets/, sin afectar GitHub.
+
+4) SIGUIENTE PASO PROPUESTO
+- Una vez que el usuario o ChatGPT validen visualmente y en interacción real (owner y autorizado, estados loading/empty/error, modales anidados con Escape/Tab, viewport móvil) el bundle de webapp_staging/ (index-BjFmiluE.js / index-BtyuOjT0.css), promover explícitamente los 3 artefactos nuevos de webapp_staging/ a webapp_dist/ manteniendo los assets anteriores hasta confirmar producción.
+================================================================================
+

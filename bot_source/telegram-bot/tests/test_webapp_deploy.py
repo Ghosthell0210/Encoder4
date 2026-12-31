@@ -12,7 +12,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 BOT_ROOT = Path(__file__).resolve().parents[1]
 if str(BOT_ROOT) not in sys.path:
@@ -436,7 +436,15 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 htypes.MenuButtonCommands = _CmdBtn  # type: ignore[attr-defined]
 
                 app_native = types.SimpleNamespace(set_chat_menu_button=AsyncMock())
-                ok_nat, reason_nat = await sync_telegram_menu_button(app_native, cfg)
+                get_web_ok = AsyncMock(
+                    return_value=(
+                        True,
+                        {"type": "web_app", "text": "HydroCompress", "web_app": {"url": "https://bot.example.com/webapp"}},
+                    )
+                )
+                get_cmd_ok = AsyncMock(return_value=(True, {"type": "commands"}))
+                with patch("core.webapp_telegram._call_bot_api_get_menu_button", new=get_web_ok):
+                    ok_nat, reason_nat = await sync_telegram_menu_button(app_native, cfg)
                 self.assertTrue(ok_nat)
                 self.assertEqual(reason_nat, "enabled_hydrogram")
                 self.assertTrue((data_dir / ".webapp_menu_active").is_file())
@@ -444,17 +452,21 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 self.assertEqual(btn_arg.web_app.url, "https://bot.example.com/webapp")
 
                 # Caso 4: Al desactivar con marcador activo, restaura commands y borra marcador
-                ok_rst, reason_rst = await sync_telegram_menu_button(app_native, cfg_off)
+                with patch("core.webapp_telegram._call_bot_api_get_menu_button", new=get_cmd_ok):
+                    ok_rst, reason_rst = await sync_telegram_menu_button(app_native, cfg_off)
                 self.assertTrue(ok_rst)
                 self.assertEqual(reason_rst, "reset_hydrogram")
                 self.assertFalse((data_dir / ".webapp_menu_active").is_file())
 
                 # Caso 5: Fallback Bot API si Hydrogram no expone set_chat_menu_button y redacción de token en errores
                 app_no_native = types.SimpleNamespace()
-                with patch(
-                    "core.webapp_telegram._call_bot_api_set_menu_button",
-                    new=AsyncMock(return_value=(True, "ok")),
-                ) as mock_api:
+                with (
+                    patch(
+                        "core.webapp_telegram._call_bot_api_set_menu_button",
+                        new=AsyncMock(return_value=(True, "ok")),
+                    ) as mock_api,
+                    patch("core.webapp_telegram._call_bot_api_get_menu_button", new=get_web_ok),
+                ):
                     ok_fb, reason_fb = await sync_telegram_menu_button(app_no_native, cfg)
                     self.assertTrue(ok_fb)
                     self.assertEqual(reason_fb, "enabled_bot_api")
@@ -522,11 +534,19 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                     app_op_err = types.SimpleNamespace(
                         set_chat_menu_button=AsyncMock(side_effect=RuntimeError(f"RPCError 400 {TEST_TOKEN}"))
                     )
+                    get_web_ok = AsyncMock(
+                        return_value=(
+                            True,
+                            {"type": "web_app", "text": "HydroCompress", "web_app": {"url": "https://bot.example.com/webapp"}},
+                        )
+                    )
+                    get_cmd_ok = AsyncMock(return_value=(True, {"type": "commands"}))
                     with (
                         patch(
                             "core.webapp_telegram._call_bot_api_set_menu_button",
                             new=AsyncMock(return_value=(True, "ok")),
                         ) as mock_api,
+                        patch("core.webapp_telegram._call_bot_api_get_menu_button", new=get_web_ok),
                         self.assertLogs("core.webapp_telegram", level="WARNING") as cm_fb,
                     ):
                         ok_fb, reason_fb = await sync_telegram_menu_button(app_op_err, cfg)
@@ -536,6 +556,14 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                         mock_api.assert_awaited_once()
                         self.assertNotIn(TEST_TOKEN, "\n".join(cm_fb.output))
 
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(True, "ok")),
+                        ),
+                        patch("core.webapp_telegram._call_bot_api_get_menu_button", new=get_cmd_ok),
+                        self.assertLogs("core.webapp_telegram", level="WARNING"),
+                    ):
                         ok_rst, reason_rst = await sync_telegram_menu_button(app_op_err, cfg_off)
                         self.assertTrue(ok_rst)
                         self.assertEqual(reason_rst, "reset_bot_api")
@@ -684,7 +712,10 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 sent_payload = mock_set.call_args.args[1]
                 self.assertEqual(sent_payload["menu_button"]["type"], "web_app")
                 self.assertEqual(sent_payload["menu_button"]["web_app"]["url"], expected_url)
-                mock_get.assert_awaited_once_with(TEST_TOKEN)
+                self.assertEqual(
+                    mock_get.await_args_list,
+                    [call(TEST_TOKEN, chat_id=None), call(TEST_TOKEN, chat_id=1001)],
+                )
                 app_ok.send_message.assert_awaited_once()
                 sent_msg = app_ok.send_message.call_args.args[1]
                 self.assertIn(expected_url, sent_msg)
@@ -746,27 +777,21 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 htypes.WebAppInfo = _WebInfo  # type: ignore[attr-defined]
                 try:
                     app_native = types.SimpleNamespace(set_chat_menu_button=AsyncMock(return_value=True))
+                    bot_api_called = False
+
+                    async def _fake_set_fb(token: str, payload: dict[str, object], **_kw: object) -> tuple[bool, str]:
+                        nonlocal bot_api_called
+                        bot_api_called = True
+                        return True, "ok"
+
+                    async def _fake_get_fb(token: str, *, chat_id: int | None = None, **_kw: object) -> tuple[bool | None, dict[str, object] | str]:
+                        if not bot_api_called:
+                            return True, {"type": "commands"}
+                        return True, {"type": "web_app", "text": "HydroCompress", "web_app": {"url": expected_url}}
+
                     with (
-                        patch(
-                            "core.webapp_telegram._call_bot_api_get_menu_button",
-                            new=AsyncMock(
-                                side_effect=[
-                                    (True, {"type": "commands"}),
-                                    (
-                                        True,
-                                        {
-                                            "type": "web_app",
-                                            "text": "HydroCompress",
-                                            "web_app": {"url": expected_url},
-                                        },
-                                    ),
-                                ]
-                            ),
-                        ) as mock_get_fb,
-                        patch(
-                            "core.webapp_telegram._call_bot_api_set_menu_button",
-                            new=AsyncMock(return_value=(True, "ok")),
-                        ) as mock_set_fb,
+                        patch("core.webapp_telegram._call_bot_api_get_menu_button", side_effect=_fake_get_fb) as mock_get_fb,
+                        patch("core.webapp_telegram._call_bot_api_set_menu_button", side_effect=_fake_set_fb) as mock_set_fb,
                         self.assertLogs("core.webapp_telegram", level="WARNING"),
                     ):
                         ok_fb, reason_fb = await sync_telegram_menu_button(
@@ -776,7 +801,7 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                         )
                     self.assertTrue(ok_fb)
                     self.assertEqual(reason_fb, "enabled_bot_api")
-                    self.assertEqual(mock_get_fb.await_count, 2)
+                    self.assertGreaterEqual(mock_get_fb.await_count, 3)
                     mock_set_fb.assert_awaited_once()
 
                     # Ahora incluso Bot API deja type="commands" según getChatMenuButton -> debe fallar
@@ -818,6 +843,188 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 finally:
                     delattr(htypes, "MenuButtonWebApp")
                     delattr(htypes, "WebAppInfo")
+
+        asyncio.run(_run())
+
+    def test_tristate_verification_unverified_and_owner_chat_override(self) -> None:
+        import core.webapp_telegram as wt
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                url = "https://owner-check.trycloudflare.com/webapp"
+
+                # 1) aiohttp sin ClientSession -> devuelve unverified (False), sin anunciar actualización confirmada
+                d_no_http = Path(tmp) / "no_http"
+                d_no_http.mkdir(parents=True)
+                cfg_no_http = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=d_no_http,
+                    webapp_enabled=True,
+                    webapp_url=url,
+                )
+                with (
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", new=AsyncMock(return_value=(True, "ok"))),
+                    self.assertLogs("core.webapp_telegram", level="WARNING"),
+                ):
+                    ok_nh, reason_nh = await sync_telegram_menu_button(types.SimpleNamespace(), cfg_no_http)
+                self.assertFalse(ok_nh)
+                self.assertTrue(reason_nh.startswith("unverified:"), f"Motivo inesperado: {reason_nh}")
+                msg_nh = format_webapp_ready_message(url, menu_ok=ok_nh, menu_reason=reason_nh)
+                self.assertNotIn("Botón de menú actualizado automáticamente", msg_nh)
+                self.assertIn("configuración de botón enviada, pero no se pudo verificar", msg_nh)
+
+                # 2) Error de red real al consultar getChatMenuButton -> unverified y sin filtrar BOT_TOKEN
+                class _NetErrSession:
+                    def __init__(self, **_kw: object) -> None:
+                        pass
+
+                    async def __aenter__(self) -> "_NetErrSession":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    def post(self, *_a: object, **_kw: object) -> object:
+                        raise OSError(f"network reset https://api.telegram.org/bot{TEST_TOKEN}/getChatMenuButton")
+
+                fake_aio_net = types.SimpleNamespace(
+                    ClientSession=_NetErrSession,
+                    ClientTimeout=lambda total=10.0: total,
+                )
+                d_net = Path(tmp) / "net_err"
+                d_net.mkdir(parents=True)
+                cfg_net = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=d_net,
+                    webapp_enabled=True,
+                    webapp_url=url,
+                )
+                with (
+                    patch.object(wt, "aiohttp", fake_aio_net),
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", new=AsyncMock(return_value=(True, "ok"))),
+                    self.assertLogs("core.webapp_telegram", level="WARNING") as cm_net,
+                ):
+                    ok_net, reason_net = await sync_telegram_menu_button(types.SimpleNamespace(), cfg_net)
+                self.assertFalse(ok_net)
+                self.assertTrue(reason_net.startswith("unverified:"))
+                self.assertNotIn(TEST_TOKEN, reason_net)
+                self.assertNotIn(TEST_TOKEN, "\n".join(cm_net.output))
+
+                # 3) Bot API falla al leer getChatMenuButton (HTTP 502 / ok=false) -> unverified
+                class _Resp502:
+                    status = 502
+
+                    async def __aenter__(self) -> "_Resp502":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    async def json(self, **_kw: object) -> dict[str, object]:
+                        return {"ok": False, "description": f"Bad Gateway {TEST_TOKEN}"}
+
+                class _Http502Session:
+                    def __init__(self, **_kw: object) -> None:
+                        pass
+
+                    async def __aenter__(self) -> "_Http502Session":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    def post(self, *_a: object, **_kw: object) -> _Resp502:
+                        return _Resp502()
+
+                fake_aio_502 = types.SimpleNamespace(
+                    ClientSession=_Http502Session,
+                    ClientTimeout=lambda total=10.0: total,
+                )
+                with (
+                    patch.object(wt, "aiohttp", fake_aio_502),
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", new=AsyncMock(return_value=(True, "ok"))),
+                    self.assertLogs("core.webapp_telegram", level="WARNING") as cm_502,
+                ):
+                    ok_502, reason_502 = await sync_telegram_menu_button(types.SimpleNamespace(), cfg_net)
+                self.assertFalse(ok_502)
+                self.assertTrue(reason_502.startswith("unverified:"))
+                self.assertIn("Bad Gateway", reason_502)
+                self.assertNotIn(TEST_TOKEN, reason_502)
+                self.assertNotIn(TEST_TOKEN, "\n".join(cm_502.output))
+
+                # 4) Botón predeterminado web_app, pero chat del owner (1001) en commands -> repara con chat_id=1001
+                set_calls: list[dict[str, object]] = []
+                owner_state: dict[str, object] = {"type": "commands"}
+
+                async def _set_owner_override(token: str, payload: dict[str, object], **_kw: object) -> tuple[bool, str]:
+                    set_calls.append(payload)
+                    if payload.get("chat_id") == 1001:
+                        owner_state["type"] = "web_app"
+                        owner_state["text"] = payload["menu_button"]["text"]  # type: ignore[index]
+                        owner_state["web_app"] = payload["menu_button"]["web_app"]  # type: ignore[index]
+                    return True, "ok"
+
+                async def _get_owner_override(token: str, *, chat_id: int | None = None, **_kw: object) -> tuple[bool | None, dict[str, object] | str]:
+                    if chat_id == 1001:
+                        return True, dict(owner_state)
+                    return True, {"type": "web_app", "text": "HydroCompress", "web_app": {"url": url}}
+
+                d_ov = Path(tmp) / "owner_repaired"
+                d_ov.mkdir(parents=True)
+                cfg_ov = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=d_ov,
+                    webapp_enabled=True,
+                    webapp_url=url,
+                )
+                with (
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", side_effect=_set_owner_override),
+                    patch("core.webapp_telegram._call_bot_api_get_menu_button", side_effect=_get_owner_override),
+                    self.assertLogs("core.webapp_telegram", level="WARNING"),
+                ):
+                    ok_ov, reason_ov = await sync_telegram_menu_button(types.SimpleNamespace(), cfg_ov)
+                self.assertTrue(ok_ov)
+                self.assertEqual(reason_ov, "enabled_bot_api")
+                self.assertEqual(len(set_calls), 2)
+                self.assertEqual(set_calls[1].get("chat_id"), 1001)
+                self.assertEqual(set_calls[1]["menu_button"]["web_app"]["url"], url)  # type: ignore[index]
+
+                # 5) Si el override del chat del owner persiste en commands tras reparar -> falla con discrepancia
+                async def _get_owner_stuck(token: str, *, chat_id: int | None = None, **_kw: object) -> tuple[bool | None, dict[str, object] | str]:
+                    if chat_id == 1001:
+                        return True, {"type": "commands"}
+                    return True, {"type": "web_app", "text": "HydroCompress", "web_app": {"url": url}}
+
+                d_stuck = Path(tmp) / "owner_stuck"
+                d_stuck.mkdir(parents=True)
+                cfg_stuck = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=d_stuck,
+                    webapp_enabled=True,
+                    webapp_url=url,
+                )
+                with (
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", new=AsyncMock(return_value=(True, "ok"))),
+                    patch("core.webapp_telegram._call_bot_api_get_menu_button", side_effect=_get_owner_stuck),
+                    self.assertLogs("core.webapp_telegram", level="WARNING"),
+                ):
+                    ok_stuck, reason_stuck = await sync_telegram_menu_button(types.SimpleNamespace(), cfg_stuck)
+                self.assertFalse(ok_stuck)
+                self.assertTrue(reason_stuck.startswith("discrepancy:"))
+                self.assertIn("chat_id=1001", reason_stuck)
+                self.assertFalse((d_stuck / ".webapp_menu_active").exists())
 
         asyncio.run(_run())
 

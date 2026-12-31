@@ -126,9 +126,10 @@ async def _call_bot_api_set_menu_button(
 async def _call_bot_api_get_menu_button(
     bot_token: str,
     *,
+    chat_id: int | None = None,
     timeout_sec: float = 10.0,
 ) -> tuple[bool | None, dict[str, Any] | str]:
-    """Consulta oficial a getChatMenuButton en Telegram Bot API con TLS estricto."""
+    """Consulta oficial a getChatMenuButton en Telegram Bot API (predeterminado o por chat_id) con TLS estricto."""
     token = (bot_token or "").strip()
     if not token:
         return False, "BOT_TOKEN no configurado."
@@ -138,10 +139,11 @@ async def _call_bot_api_get_menu_button(
         return None, "aiohttp_no_disponible"
 
     url = f"https://api.telegram.org/bot{token}/getChatMenuButton"
+    body: dict[str, Any] = {"chat_id": int(chat_id)} if chat_id is not None and int(chat_id) != 0 else {}
     timeout = client_timeout_cls(total=timeout_sec)
     try:
         async with client_session_cls(timeout=timeout) as session:
-            async with session.post(url, json={}, ssl=True) as resp:
+            async with session.post(url, json=body, ssl=True) as resp:
                 status = int(resp.status)
                 try:
                     data = await resp.json(content_type=None)
@@ -160,21 +162,21 @@ async def _call_bot_api_get_menu_button(
 async def _verify_menu_button_via_bot_api(
     bot_token: str,
     *,
+    chat_id: int | None = None,
     expected_enabled: bool,
     expected_text: str = "",
     expected_url: str = "",
 ) -> tuple[bool | None, str]:
-    """Comprueba tras configurar el botón qué devuelve realmente getChatMenuButton."""
-    status, res_or_err = await _call_bot_api_get_menu_button(bot_token)
+    """Comprueba tras configurar el botón qué devuelve realmente getChatMenuButton (True=ok, False=discrepancia, None=no verificable)."""
+    status, res_or_err = await _call_bot_api_get_menu_button(bot_token, chat_id=chat_id)
+    scope = f"chat_id={int(chat_id)}" if chat_id is not None and int(chat_id) != 0 else "predeterminado"
     if status is None:
-        logger.warning(
-            "No se pudo verificar botón de menú mediante getChatMenuButton: %s",
-            _sanitize_error_text(str(res_or_err), bot_token),
-        )
-        return None, _sanitize_error_text(str(res_or_err), bot_token)
+        safe = _sanitize_error_text(str(res_or_err), bot_token)
+        logger.warning("No se pudo verificar botón de menú (%s) mediante getChatMenuButton: %s", scope, safe)
+        return None, safe
     if status is False or not isinstance(res_or_err, dict):
         safe = _sanitize_error_text(str(res_or_err), bot_token)
-        logger.warning("getChatMenuButton devolvió error al verificar botón de menú: %s", safe)
+        logger.warning("getChatMenuButton (%s) devolvió error al verificar botón de menú: %s", scope, safe)
         return None, safe
 
     actual_type = str(res_or_err.get("type") or "").strip().lower()
@@ -187,16 +189,88 @@ async def _verify_menu_button_via_bot_api(
         except ValueError:
             actual_url = actual_url_raw
         if actual_type != "web_app":
-            return False, f"getChatMenuButton devolvió type={actual_type or 'desconocido'} en lugar de web_app."
+            return False, f"getChatMenuButton ({scope}) devolvió type={actual_type or 'desconocido'} en lugar de web_app."
         if actual_url != expected_url:
-            return False, "getChatMenuButton devolvió una URL distinta a la configurada."
+            return False, f"getChatMenuButton ({scope}) devolvió una URL distinta a la configurada."
         if actual_text != expected_text:
-            return False, f"getChatMenuButton devolvió texto inesperado ({actual_text!r})."
+            return False, f"getChatMenuButton ({scope}) devolvió texto inesperado ({actual_text!r})."
         return True, "verified"
 
     if actual_type in {"commands", "default"}:
         return True, "verified"
-    return False, f"getChatMenuButton mantuvo type={actual_type or 'desconocido'} tras desactivar Mini App."
+    return False, f"getChatMenuButton ({scope}) mantuvo type={actual_type or 'desconocido'} tras desactivar Mini App."
+
+
+async def _verify_menu_button_targets(
+    bot_token: str,
+    *,
+    owner_id: int,
+    expected_enabled: bool,
+    expected_text: str = "",
+    expected_url: str = "",
+    repair_owner_override: bool = False,
+) -> tuple[bool | None, str]:
+    """Verifica el botón predeterminado y, si existe owner_id, el botón efectivo en su chat privado."""
+    def_ok, def_msg = await _verify_menu_button_via_bot_api(
+        bot_token,
+        chat_id=None,
+        expected_enabled=expected_enabled,
+        expected_text=expected_text,
+        expected_url=expected_url,
+    )
+    if def_ok is not True:
+        return def_ok, def_msg
+
+    if int(owner_id or 0) <= 0:
+        return True, "verified"
+
+    own_ok, own_msg = await _verify_menu_button_via_bot_api(
+        bot_token,
+        chat_id=int(owner_id),
+        expected_enabled=expected_enabled,
+        expected_text=expected_text,
+        expected_url=expected_url,
+    )
+    if own_ok is True:
+        return True, "verified"
+    if own_ok is None:
+        return None, own_msg
+
+    if not repair_owner_override:
+        return False, own_msg
+
+    logger.warning(
+        "El chat del owner (%s) tenía una configuración específica distinta al predeterminado (%s); sincronizando chat_id explícito.",
+        int(owner_id),
+        own_msg,
+    )
+    owner_payload: dict[str, Any]
+    if expected_enabled:
+        owner_payload = {
+            "chat_id": int(owner_id),
+            "menu_button": {
+                "type": "web_app",
+                "text": expected_text,
+                "web_app": {"url": expected_url},
+            },
+        }
+    else:
+        owner_payload = {
+            "chat_id": int(owner_id),
+            "menu_button": {"type": "commands"},
+        }
+
+    api_ok, api_msg = await _call_bot_api_set_menu_button(bot_token, owner_payload)
+    if not api_ok:
+        return False, f"No se pudo sobrescribir el botón del chat del owner ({api_msg})."
+
+    return await _verify_menu_button_via_bot_api(
+        bot_token,
+        chat_id=int(owner_id),
+        expected_enabled=expected_enabled,
+        expected_text=expected_text,
+        expected_url=expected_url,
+    )
 
 
 async def sync_telegram_menu_button(
@@ -207,13 +281,14 @@ async def sync_telegram_menu_button(
 ) -> tuple[bool, str]:
     """Sincroniza el botón de menú de la Mini App en Telegram según WEBAPP_ENABLED y WEBAPP_URL.
 
-    - Si WEBAPP_ENABLED=1 y WEBAPP_URL es HTTPS válido: configura MenuButtonWebApp.
-    - Si WEBAPP_ENABLED=0 y existía marcador previo de menú WebApp: restaura MenuButtonCommands.
+    - Si WEBAPP_ENABLED=1 y WEBAPP_URL es HTTPS válido: configura MenuButtonWebApp y verifica lectura.
+    - Si WEBAPP_ENABLED=0 y existía marcador previo de menú WebApp: restaura MenuButtonCommands y verifica lectura.
     - Si WEBAPP_ENABLED=0 y no había marcador previo: no altera la configuración del bot.
-    - Nunca lanza excepciones que impidan arrancar el bot tradicional ni expone BOT_TOKEN.
+    - Solo devuelve True cuando getChatMenuButton confirma explícitamente el estado esperado.
     """
     enabled = bool(getattr(config, "webapp_enabled", False))
     bot_token = str(getattr(config, "bot_token", "") or "").strip()
+    owner_id = int(getattr(config, "owner_id", 0) or 0)
     data_dir = Path(getattr(config, "data_dir", Path(".")))
     marker_path = data_dir / _MENU_MARKER_FILENAME
     menu_text = _normalize_menu_text(str(getattr(config, "webapp_menu_button_text", _DEFAULT_MENU_TEXT) or ""))
@@ -230,11 +305,18 @@ async def sync_telegram_menu_button(
                 bot_token=bot_token,
             )
             if native_ok:
-                ver_ok, ver_msg = await _verify_menu_button_via_bot_api(bot_token, expected_enabled=False)
-                if ver_ok is not False:
+                ver_ok, ver_msg = await _verify_menu_button_targets(
+                    bot_token,
+                    owner_id=owner_id,
+                    expected_enabled=False,
+                    repair_owner_override=False,
+                )
+                if ver_ok is True:
                     marker_path.unlink(missing_ok=True)
-                    logger.info("Botón de menú de Telegram restaurado a comandos (Hydrogram nativo).")
+                    logger.info("Botón de menú de Telegram restaurado y verificado a comandos (Hydrogram nativo).")
                     return True, "reset_hydrogram"
+                if ver_ok is None:
+                    return False, f"unverified: {ver_msg}"
                 logger.warning("Hydrogram no aplicó restauración efectiva (%s); reintentando por Bot API.", ver_msg)
 
             api_ok, api_msg = await _call_bot_api_set_menu_button(
@@ -242,13 +324,20 @@ async def sync_telegram_menu_button(
                 {"menu_button": {"type": "commands"}},
             )
             if api_ok:
-                ver_ok, ver_msg = await _verify_menu_button_via_bot_api(bot_token, expected_enabled=False)
-                if ver_ok is False:
-                    logger.warning("Telegram mantuvo botón inesperado tras Bot API reset: %s", ver_msg)
-                    return False, ver_msg
-                marker_path.unlink(missing_ok=True)
-                logger.info("Botón de menú de Telegram restaurado a comandos (Bot API).")
-                return True, "reset_bot_api"
+                ver_ok, ver_msg = await _verify_menu_button_targets(
+                    bot_token,
+                    owner_id=owner_id,
+                    expected_enabled=False,
+                    repair_owner_override=True,
+                )
+                if ver_ok is True:
+                    marker_path.unlink(missing_ok=True)
+                    logger.info("Botón de menú de Telegram restaurado y verificado a comandos (Bot API).")
+                    return True, "reset_bot_api"
+                if ver_ok is None:
+                    return False, f"unverified: {ver_msg}"
+                logger.warning("Telegram mantuvo botón inesperado tras Bot API reset: %s", ver_msg)
+                return False, f"discrepancy: {ver_msg}"
 
             logger.warning("No se pudo restaurar el botón de menú al desactivar Mini App: %s", api_msg)
             return False, api_msg
@@ -279,21 +368,27 @@ async def sync_telegram_menu_button(
             bot_token=bot_token,
         )
         if native_ok:
-            ver_ok, ver_msg = await _verify_menu_button_via_bot_api(
+            ver_ok, ver_msg = await _verify_menu_button_targets(
                 bot_token,
+                owner_id=owner_id,
                 expected_enabled=True,
                 expected_text=menu_text,
                 expected_url=resolved_webapp_url,
+                repair_owner_override=False,
             )
-            if ver_ok is not False:
+            if ver_ok is True:
                 data_dir.mkdir(parents=True, exist_ok=True)
                 marker_path.write_text("active\n", encoding="utf-8")
                 logger.info(
-                    "Botón de menú WebApp configurado mediante Hydrogram nativo (%s -> %s).",
+                    "Botón de menú WebApp configurado y verificado mediante Hydrogram nativo (%s -> %s).",
                     menu_text,
                     resolved_webapp_url,
                 )
                 return True, "enabled_hydrogram"
+            if ver_ok is None:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                marker_path.write_text("active\n", encoding="utf-8")
+                return False, f"unverified: {ver_msg}"
             logger.warning("Setter nativo Hydrogram no reflejó cambio en getChatMenuButton (%s); usando fallback Bot API.", ver_msg)
 
         payload = {
@@ -305,23 +400,29 @@ async def sync_telegram_menu_button(
         }
         api_ok, api_msg = await _call_bot_api_set_menu_button(bot_token, payload)
         if api_ok:
-            ver_ok, ver_msg = await _verify_menu_button_via_bot_api(
+            ver_ok, ver_msg = await _verify_menu_button_targets(
                 bot_token,
+                owner_id=owner_id,
                 expected_enabled=True,
                 expected_text=menu_text,
                 expected_url=resolved_webapp_url,
+                repair_owner_override=True,
             )
-            if ver_ok is False:
-                logger.warning("Bot API setChatMenuButton respondió ok pero getChatMenuButton falló verificación: %s", ver_msg)
-                return False, ver_msg
-            data_dir.mkdir(parents=True, exist_ok=True)
-            marker_path.write_text("active\n", encoding="utf-8")
-            logger.info(
-                "Botón de menú WebApp configurado mediante Telegram Bot API (%s -> %s).",
-                menu_text,
-                resolved_webapp_url,
-            )
-            return True, "enabled_bot_api"
+            if ver_ok is True:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                marker_path.write_text("active\n", encoding="utf-8")
+                logger.info(
+                    "Botón de menú WebApp configurado y verificado mediante Telegram Bot API (%s -> %s).",
+                    menu_text,
+                    resolved_webapp_url,
+                )
+                return True, "enabled_bot_api"
+            if ver_ok is None:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                marker_path.write_text("active\n", encoding="utf-8")
+                return False, f"unverified: {ver_msg}"
+            logger.warning("Bot API setChatMenuButton respondió ok pero getChatMenuButton falló verificación: %s", ver_msg)
+            return False, f"discrepancy: {ver_msg}"
 
         logger.warning("No se pudo configurar el botón de menú WebApp en Telegram: %s", api_msg)
         return False, api_msg
@@ -344,7 +445,14 @@ def format_webapp_ready_message(
     prefix = "Mini App lista (HTTPS directo)" if direct_https else "Mini App lista (HTTPS)"
     if menu_ok:
         return f"{prefix}: {webapp_url}\nBotón de menú actualizado automáticamente."
-    detail = (menu_reason or "error desconocido").strip()[:180]
+    raw_reason = str(menu_reason or "").strip()
+    if raw_reason.startswith("unverified:"):
+        detail = (raw_reason[len("unverified:") :].strip() or "no verificable")[:180]
+        return (
+            f"{prefix}: {webapp_url}\n"
+            f"Aviso: configuración de botón enviada, pero no se pudo verificar ({detail})."
+        )
+    detail = (raw_reason or "error desconocido")[:180]
     return (
         f"{prefix}: {webapp_url}\n"
         f"Aviso: no se pudo actualizar el botón de menú automáticamente ({detail})."

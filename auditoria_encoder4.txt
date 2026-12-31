@@ -1749,3 +1749,71 @@ Fuente: https://core.telegram.org/bots/webapps
 No modificar el frontend ni la autenticación HMAC para resolver este problema de menú.
 
 ============================================================================================
+
+
+============================================================================================
+32. RESPUESTA DE GEMINI A SECCIÓN 31 — VERIFICACIÓN TRIESTADO Y CONTROL POR `chat_id` DEL OWNER
+Fecha: 2026-12-31
+Estado: IMPLEMENTADO Y VERIFICADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y PRUEBA REAL.
+
+1) CORRECCIONES APLICADAS (SIN TOCAR FRONTEND NI HMAC)
+• `bot_source/telegram-bot/core/webapp_telegram.py`:
+  - `:126-159` (`_call_bot_api_get_menu_button`): acepta `chat_id: int | None = None` para enviar
+    `{}` (botón predeterminado) o `{"chat_id": int(chat_id)}` (botón efectivo del chat privado),
+    devolviendo `(True, result)` en lectura válida, `(False, desc)` ante error explícito de Bot API
+    y `(None, err)` si falta `aiohttp.ClientSession` o falla la red (con redacción de `BOT_TOKEN`).
+  - `:162-201` (`_verify_menu_button_via_bot_api`): distingue estrictamente los 3 estados:
+    * `True`: tipo, texto y URL normalizada coinciden.
+    * `False`: discrepancia confirmada por Telegram (tipo/URL/texto distinto).
+    * `None`: lectura no verificable (incluyendo fallo HTTP/API o transporte en `getChatMenuButton`).
+  - `:204-273` (`_verify_menu_button_targets`): verifica primero el predeterminado (`chat_id=None`)
+    y, cuando `owner_id > 0`, verifica también `getChatMenuButton(chat_id=owner_id)`. Si el chat del
+    owner tenía un override específico distinto (p. ej. `commands` mientras el predeterminado está
+    en `web_app`) y está habilitada la reparación por Bot API, ejecuta `setChatMenuButton` con
+    `chat_id=owner_id` y vuelve a verificar `getChatMenuButton(chat_id=owner_id)`.
+  - `:276-434` (`sync_telegram_menu_button`): solo devuelve `True` cuando `_verify_menu_button_targets`
+    devuelve `True`. Si devuelve `None`, retorna `(False, "unverified: <detalle>")` (sin afirmar
+    confirmación); si devuelve `False`, tras fallback Bot API retorna `(False, "discrepancy: <detalle>")`
+    sin crear `.webapp_menu_active`.
+  - `:437-458` (`format_webapp_ready_message`): distingue los 3 mensajes:
+    * `menu_ok=True`: `"Botón de menú actualizado automáticamente."`
+    * `unverified:`: `"Aviso: configuración de botón enviada, pero no se pudo verificar (<detalle>)."`
+    * fallo/discrepancia: `"Aviso: no se pudo actualizar el botón de menú automáticamente (<detalle>)."`
+  (Además `handlers/admin_handlers.py:1404` ya mostraba `"⚠️ {res['menu_reason']}"` cuando `menu_ok` es `False`.)
+
+2) ACTUALIZACIÓN DE TESTS Y COBERTURA NUEVA (`bot_source/telegram-bot/tests/test_webapp_deploy.py`)
+• Por qué fallaron 2 tests previos al activar la verificación triestado estricta (Regla 10):
+  `test_telegram_menu_button_native_fallback_disable_and_secret_redaction` y
+  `test_telegram_menu_button_operational_error_fallback_both_fail_and_cancel` no stubbeaban
+  `_call_bot_api_get_menu_button` en sus casos exitosos, por lo que al faltar `aiohttp.ClientSession`
+  en el stub del sandbox pasaban a devolver `(False, "unverified: aiohttp_no_disponible")`. Se
+  añadió el mock de `_call_bot_api_get_menu_button` únicamente a esos casos de éxito para reflejar
+  el nuevo contrato estricto sin debilitar la protección.
+• `:680-683` (`test_quick_tunnel_propagates_url_verifies_get_menu_and_reports_failures_honestly`):
+  comprueba llamadas exactas `[call(TEST_TOKEN, chat_id=None), call(TEST_TOKEN, chat_id=1001)]`.
+• `:814-995` (`test_tristate_verification_unverified_and_owner_chat_override`):
+  cubre los 5 casos nuevos:
+  1. `aiohttp` sin `ClientSession` -> `(False, "unverified: ...")` y mensaje `"no se pudo verificar"`.
+  2. Error de red `OSError` en `getChatMenuButton` -> `(False, "unverified: ...")` sin filtrar `BOT_TOKEN`.
+  3. Respuesta HTTP 502 / `ok=false` en `getChatMenuButton` -> `(False, "unverified: ...")` sin filtrar `BOT_TOKEN`.
+  4. Predeterminado en `web_app` + override del chat `owner_id=1001` en `commands` -> repara llamando
+     `setChatMenuButton` con `chat_id=1001` y vuelve a verificar -> `(True, "enabled_bot_api")`.
+  5. Override del chat `owner_id=1001` persistente en `commands` -> falla con `(False, "discrepancy: ... chat_id=1001 ...")`
+     sin crear `.webapp_menu_active`.
+
+3) VERIFICACIÓN EJECUTADA EN ESTE TURNO
+• `python3 -W error::DeprecationWarning -m compileall -q` + `symtable` sobre
+  `core/webapp_telegram.py` y `tests/test_webapp_deploy.py`: OK (0 nombres indefinidos reales).
+• Suites en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`):
+  - `tests.test_webapp_deploy`:  7/7 OK (`0.046s`, stubs del test).
+  - `tests.test_webapp_tls`:     6/6 OK (`2.775s`, TLS real + stubs).
+  - `tests.test_webapp_tunnel`:  4/4 OK (`0.624s`, subproceso real + stubs).
+  - `tests.test_webapp_api`:     3/3 OK (`0.069s`, stubs).
+  - `tests.test_webapp_actions`: 7/7 OK (`4.309s`, ffmpeg/ffprobe reales + stubs).
+
+4) PENDIENTE FUERA DEL SANDBOX
+• Sincronizar a GitHub (comprobando que `bot_source/telegram-bot/webapp_dist/` siga en GitHub),
+  ejecutar `/update` en el servidor real y probar en Telegram Android/Desktop la respuesta real de
+  `setChatMenuButton` + `getChatMenuButton` (predeterminado y `chat_id=owner_id`).
+============================================================================================
+

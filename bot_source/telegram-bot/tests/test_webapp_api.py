@@ -1029,6 +1029,82 @@ class TestWebAppApiAndSSE(unittest.TestCase):
                 self.assertEqual(d_second["bot_disk_limit_bytes"], 8 * 1024**3)
                 reset_bot_storage_cache()
 
+                # 8) cgroup híbrido: v2 existe pero sin memory.current/memory.max -> usar v1 memory funcional
+                cg_hybrid = root / "cg_hybrid"
+                (cg_hybrid / "hybrid.slice" / "bot.scope").mkdir(parents=True)
+                (cg_hybrid / "memory" / "bot").mkdir(parents=True)
+                (cg_hybrid / "memory" / "bot" / "memory.usage_in_bytes").write_text(
+                    str(640 * 1024**2),
+                    encoding="utf-8",
+                )
+                (cg_hybrid / "memory" / "bot" / "memory.limit_in_bytes").write_text(
+                    str(2 * 1024**3),
+                    encoding="utf-8",
+                )
+                proc_cg_hybrid = root / "proc_cgroup_hybrid"
+                proc_mi_hybrid = root / "proc_mountinfo_hybrid"
+                proc_cg_hybrid.write_text(
+                    "0::/hybrid.slice/bot.scope\n2:memory:/bot\n",
+                    encoding="utf-8",
+                )
+                proc_mi_hybrid.write_text(
+                    "31 23 0:25 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n"
+                    "32 23 0:26 / /sys/fs/cgroup/memory rw - cgroup none rw,memory\n",
+                    encoding="utf-8",
+                )
+                with self.assertLogs("core.resource_monitor", level="WARNING"):
+                    ram_hybrid = read_container_ram_metrics(
+                        config=cfg,
+                        cgroup_root=cg_hybrid,
+                        environ={},
+                        proc_cgroup_path=proc_cg_hybrid,
+                        mountinfo_path=proc_mi_hybrid,
+                    )
+                self.assertEqual(ram_hybrid["container_ram_bytes"], 640 * 1024**2)
+                self.assertEqual(ram_hybrid["container_ram_limit_bytes"], 2 * 1024**3)
+                self.assertEqual(ram_hybrid["container_ram_source"], "cgroup_v1")
+                self.assertEqual(ram_hybrid["container_ram_limit_source"], "cgroup_v1")
+
+                # Híbrido sin archivos de memoria ni en v2 ni en v1 -> unavailable explícito con warning
+                cg_hybrid_empty = root / "cg_hybrid_empty"
+                (cg_hybrid_empty / "hybrid.slice" / "bot.scope").mkdir(parents=True)
+                (cg_hybrid_empty / "memory" / "bot").mkdir(parents=True)
+                with self.assertLogs("core.resource_monitor", level="WARNING"):
+                    ram_hybrid_empty = read_container_ram_metrics(
+                        config=cfg,
+                        cgroup_root=cg_hybrid_empty,
+                        environ={},
+                        proc_cgroup_path=proc_cg_hybrid,
+                        mountinfo_path=proc_mi_hybrid,
+                    )
+                self.assertIsNone(ram_hybrid_empty["container_ram_bytes"])
+                self.assertIsNone(ram_hybrid_empty["container_ram_limit_bytes"])
+                self.assertEqual(ram_hybrid_empty["container_ram_source"], "unavailable")
+
+                # 9) Escapes octales en /proc/self/mountinfo (\040 espacio y \134 barra invertida)
+                escaped_mp = root / "cg space\\dir"
+                (escaped_mp / "sub").mkdir(parents=True)
+                (escaped_mp / "sub" / "memory.current").write_text(str(320 * 1024**2), encoding="utf-8")
+                (escaped_mp / "sub" / "memory.max").write_text(str(1536 * 1024**2), encoding="utf-8")
+                mp_encoded = str(escaped_mp).replace("\\", "\\134").replace(" ", "\\040")
+                proc_cg_esc = root / "proc_cgroup_esc"
+                proc_mi_esc = root / "proc_mountinfo_esc"
+                proc_cg_esc.write_text("0::/my root/sub\n", encoding="utf-8")
+                proc_mi_esc.write_text(
+                    f"40 23 0:30 /my\\040root {mp_encoded} rw - cgroup2 cgroup2 rw\n",
+                    encoding="utf-8",
+                )
+                ram_esc = read_container_ram_metrics(
+                    config=cfg,
+                    environ={},
+                    proc_cgroup_path=proc_cg_esc,
+                    mountinfo_path=proc_mi_esc,
+                )
+                self.assertEqual(ram_esc["container_ram_bytes"], 320 * 1024**2)
+                self.assertEqual(ram_esc["container_ram_limit_bytes"], 1536 * 1024**2)
+                self.assertEqual(ram_esc["container_ram_source"], "cgroup_v2")
+                self.assertEqual(ram_esc["container_ram_limit_source"], "cgroup_v2")
+
         self._run_with_env(_run())
 
 

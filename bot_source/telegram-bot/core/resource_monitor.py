@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import posixpath
+import re
 import shutil
 import threading
 import time
@@ -156,6 +157,21 @@ def _parse_proc_cgroup(proc_cgroup_path: Path) -> dict[str, str]:
     return result
 
 
+def _unescape_mountinfo_field(raw: str) -> str:
+    """Decodifica escapes octales de /proc/self/mountinfo (ej. \\040 -> espacio, \\134 -> \\)."""
+    if "\\" not in raw:
+        return raw
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), raw)
+
+
+def _cgroup_dir_has_memory_files(version: str, target: Path) -> bool:
+    if version == "v2":
+        return (target / "memory.current").is_file() or (target / "memory.max").is_file()
+    if version == "v1":
+        return (target / "memory.usage_in_bytes").is_file() or (target / "memory.limit_in_bytes").is_file()
+    return False
+
+
 def _parse_proc_mountinfo(mountinfo_path: Path) -> dict[str, tuple[str, str]]:
     mounts: dict[str, tuple[str, str]] = {}
     content = mountinfo_path.read_text(encoding="utf-8")
@@ -167,8 +183,8 @@ def _parse_proc_mountinfo(mountinfo_path: Path) -> dict[str, tuple[str, str]]:
         right = right_raw.split()
         if len(left) < 5 or len(right) < 3:
             continue
-        mount_root = left[3]
-        mount_point = left[4]
+        mount_root = _unescape_mountinfo_field(left[3])
+        mount_point = _unescape_mountinfo_field(left[4])
         fstype = right[0]
         super_opts = {opt.strip() for opt in right[2].split(",") if opt.strip()}
         if fstype == "cgroup2" and "v2" not in mounts:
@@ -207,11 +223,14 @@ def _resolve_effective_cgroup_dir(
         logger.warning("No se pudo leer %s para resolver montaje cgroup: %s", p_mi, exc)
         return None, None, "mountinfo_ilegible"
 
+    last_reason = "cgroup_no_detectado"
+    saw_candidate = False
     for version in ("v2", "v1"):
         cg_path = cg_entries.get(version)
         mount_info = mounts.get(version)
         if not cg_path or not mount_info:
             continue
+        saw_candidate = True
         mount_root, mount_point = mount_info
         sub = _resolve_relative_cgroup_subpath(mount_root, cg_path)
         if sub is None:
@@ -221,7 +240,8 @@ def _resolve_effective_cgroup_dir(
                 cg_path,
                 mount_root,
             )
-            return None, None, "cgroup_mount_mismatch"
+            last_reason = "cgroup_mount_mismatch"
+            continue
         if cgroup_root is not None:
             base = Path(cgroup_root) if version == "v2" else (Path(cgroup_root) / "memory")
         else:
@@ -231,20 +251,32 @@ def _resolve_effective_cgroup_dir(
             target = (base / sub).resolve() if sub else base_resolved
         except OSError as exc:
             logger.warning("No se pudo resolver directorio cgroup (%s/%s): %s", base, sub, exc)
-            return None, None, "cgroup_resolve_error"
+            last_reason = "cgroup_resolve_error"
+            continue
         if target != base_resolved and base_resolved not in target.parents:
             logger.warning("Ruta cgroup fuera del montaje esperado (%s -> %s); descartada.", base_resolved, target)
-            return None, None, "cgroup_path_escape"
-        if target.is_dir():
-            return version, target, ""
-        logger.warning(
-            "Directorio cgroup efectivo (%s) no existe o no es accesible; se evita leer la raíz del host.",
-            target,
-        )
-        return None, None, "cgroup_dir_inaccesible"
+            last_reason = "cgroup_path_escape"
+            continue
+        if not target.is_dir():
+            logger.warning(
+                "Directorio cgroup efectivo (%s) no existe o no es accesible; se evita leer la raíz del host.",
+                target,
+            )
+            last_reason = "cgroup_dir_inaccesible"
+            continue
+        if not _cgroup_dir_has_memory_files(version, target):
+            logger.warning(
+                "Directorio cgroup %s (%s) no expone archivos de memoria; se continúa comprobando alternativa.",
+                version,
+                target,
+            )
+            last_reason = f"cgroup_{version}_sin_metricas_memoria"
+            continue
+        return version, target, ""
 
-    logger.warning("No se detectó entrada cgroup de memoria válida en %s / %s.", p_cg, p_mi)
-    return None, None, "cgroup_no_detectado"
+    if not saw_candidate:
+        logger.warning("No se detectó entrada cgroup de memoria válida en %s / %s.", p_cg, p_mi)
+    return None, None, last_reason
 
 
 def read_container_ram_metrics(

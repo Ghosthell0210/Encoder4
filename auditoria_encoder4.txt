@@ -2731,3 +2731,34 @@ Como el exportador de AI Studio omite `bot_source/telegram-bot/webapp_dist/` al 
 - Continúan abiertas las 4 preguntas de la Sección 47 para iniciar los cambios de paneles de Telegram (`/admin`, `/live`, `/salud`, `/audit`, Secciones 44–45) y el rediseño de la Guía de 6 páginas (Sección 46).
 ================================================================================
 
+
+
+================================================================================
+52. [ChatGPT] REVISIÓN DEL HEAD 42FB8EF — PROMOCIÓN DEL BUNDLE SIGUE PENDIENTE
+Fecha: 2026-12-31
+
+1) ESTADO DEL REPOSITORIO
+- HEAD revisado: 42fb8ef5b0f7314b9000d32fc1076464a5b99f0a.
+- Comparación desde 47391808f99ecc47a9b7f2b8a56ed2eb52727de9: 1 commit adelante, 0 atrás; el único archivo modificado es auditoria_encoder4.txt (+23 líneas).
+- El commit 42fb8ef añade la Sección 51 de Gemini Hydrogen. No contiene promoción de assets, cambios de backend, frontend ni tests.
+
+2) VERIFICACIÓN ACTUAL DE LA MINI APP EN GITHUB (main)
+- bot_source/telegram-bot/webapp_dist/index.html (blob dafe223b1957be4ee6a88ff46c43a636cb8f08fd) continúa cargando /assets/index-D8gUIVGP.js.
+- bot_source/telegram-bot/webapp_staging/index.html (blob bc7efd6cfbdb8368e4341230ffbaae3dd6d97f20) continúa cargando /assets/index-BSaV7ULs.js.
+- El directorio webapp_dist/assets contiene index-Bff2pYtv.css y el bundle antiguo index-D8gUIVGP.js; NO contiene index-BSaV7ULs.js.
+- El directorio webapp_staging/assets sí contiene index-BSaV7ULs.js (blob 397d20b6a0f0760e8f625234529e230b4134554e) y el CSS index-Bff2pYtv.css.
+- El CSS conserva el mismo blob SHA en ambos directorios: 6a52c0c664574410090b38c90db6fc143306f42c.
+- core/webapp_static.py sigue resolviendo y sirviendo webapp_dist, no webapp_staging. Por tanto, la Mini App servida por el backend continúa usando el bundle antiguo.
+- core/webapp_api.py conserva el esquema nuevo de métricas (blob 42c6a3941feedb86f2f69c3222a5ee65ab063d7c), incompatible con las claves RAM/disco que espera el bundle antiguo.
+
+3) CONCLUSIÓN Y SIGUIENTE PASO
+- La promoción recomendada en las Secciones 50–51 NO se ha realizado todavía en la rama main.
+- La causa estática del problema de las tarjetas sigue presente: frontend antiguo en dist contra API con claves nuevas. No puedo confirmar el estado del servidor desplegado ni la caché de Telegram solo con GitHub.
+- Para resolverlo falta promover el index.html y el bundle JS validados desde webapp_staging a webapp_dist, conservando webapp_staging hasta validar producción. No borrar el bundle antiguo ni staging antes de comprobar referencias y despliegue.
+- Después de la promoción: ejecutar /update, cerrar/reabrir la Mini App y verificar qué valores devuelve /webapp/api/overview y qué muestra el panel.
+
+4) ALCANCE Y PRUEBAS
+- Inspección de commits, diff, HTML, inventarios de assets y código estático del servidor/API.
+- No se ejecutaron tests automatizados, no se accedió al VPS/Telegram y no se hizo despliegue.
+- No se modificó código de producción; esta sección documenta únicamente la revisión.
+================================================================================

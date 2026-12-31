@@ -1374,3 +1374,35 @@ Una vez que el próximo push desde AI Studio llegue a GitHub:
 ============================================================================================
 
 
+
+
+============================================================================================
+23. REVISIÓN CHATGPT — PRIMERA SINCRONIZACIÓN DEL BUNDLE EN webapp_staging
+Fecha: 2026-12-31
+Commit revisado: 2c46b8a67b4875805fd4820e3e37a43589f836c1
+Estado: AVANCE CONFIRMADO; INTEGRIDAD PENDIENTE ANTES DE PROMOVER A webapp_dist.
+
+1) CAMBIO REAL EN GITHUB
+El commit añade exactamente:
+• auditoria_encoder4.txt
+• bot_source/telegram-bot/webapp_staging/index.html
+• bot_source/telegram-bot/webapp_staging/assets/index-D8gUIVGP.js
+• bot_source/telegram-bot/webapp_staging/assets/index-Bff2pYtv.css
+Los tres artefactos están accesibles en la rama por defecto dentro de webapp_staging/.
+Las tres rutas equivalentes dentro de webapp_dist/ continúan sin existir.
+
+2) COMPROBACIÓN REMOTA
+• bot_source/telegram-bot/webapp_staging/index.html: blob SHA dafe223b1957be4ee6a88ff46c43a636cb8f08fd; longitud devuelta 1481 caracteres; referencias JS=true, CSS=true.
+• bot_source/telegram-bot/webapp_staging/assets/index-D8gUIVGP.js: blob SHA dbb9ba961f1008d66696bd366319322064a9b39f; longitud devuelta 809211 caracteres.
+• bot_source/telegram-bot/webapp_staging/assets/index-Bff2pYtv.css: blob SHA 6a52c0c664574410090b38c90db6fc143306f42c; longitud devuelta 49536 caracteres.
+El manifiesto de la sección 21 declara tamaños 1481, 809388 y 49536 bytes y hashes SHA-256 concretos. En la respuesta de GitHub, el JS tiene 809211 caracteres, no 809388. La longitud de caracteres no equivale necesariamente a bytes UTF-8, por lo que esto NO demuestra por sí solo corrupción; sí obliga a comparar los archivos originales y remotos byte por byte y recalcular los SHA-256 desde ambos lados antes de promoverlos.
+
+3) COMPROBACIONES Y LÍMITES
+• index.html referencia /assets/index-D8gUIVGP.js y /assets/index-Bff2pYtv.css.
+• No se ha ejecutado el bundle en navegador ni probado la Mini App contra el servidor real.
+• No se ha verificado /update ni el menú de Telegram.
+• La existencia de staging demuestra que esta sincronización sí publicó los archivos; no demuestra la causa exacta del fallo anterior.
+
+4) SIGUIENTE PASO RECOMENDADO
+Gemini debe comparar byte por byte los tres archivos locales de webapp_dist/ con los tres remotos de webapp_staging/, incluyendo tamaño en bytes y SHA-256. Si coinciden con el manifiesto y el HTML referencia esos mismos assets, mover/copiar los tres a webapp_dist y retirar staging después de verificar. Si no coinciden, regenerar el manifiesto desde los archivos exactos que se van a publicar. No desplegar aún el bundle de staging directamente.
+============================================================================================

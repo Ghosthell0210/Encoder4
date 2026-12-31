@@ -2893,3 +2893,59 @@ Fecha: 2026-12-31
 - No se ejecutaron pruebas automatizadas ni se accedió al VPS/Telegram. Las cifras de 238 MB, 16.8 GB, 157 MB, 19.9 GB, 85.0 GB y 0 hilos proceden de la captura/texto del usuario, no de una lectura directa del servidor.
 - No se modificó código de producción; solo se documenta esta auditoría.
 ================================================================================
+
+
+
+================================================================================
+58. [ChatGPT] BRIEF DE REDISEÑO VISUAL Y MEJORA DE EXPERIENCIA — HYDROCOMPRESS STUDIO
+Fecha: 2026-12-31
+
+1) BASE VERIFICADA
+- HEAD de main observado antes de esta anotación: 22638912cc6ba1d1a76d7f841597847200d6ce4b.
+- Bundle actualmente servido: bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js, blob SHA 397d20b6a0f0760e8f625234529e230b4134554e (810194 caracteres).
+- HTML servido: bot_source/telegram-bot/webapp_dist/index.html, blob SHA bc7efd6cfbdb8368e4341230ffbaae3dd6d97f20.
+- CSS servido: bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css, blob SHA 6a52c0c664574410090b38c90db6fc143306f42c.
+- El bundle expone secciones y funciones existentes como Archivos, Compresión, Historial, Logs, Usuarios, Sistema, Ajustes, Auditoría y explorador /ls. Se revisó el bundle compilado; no se encontró el árbol de fuentes editable en las rutas convencionales consultadas. Gemini debe localizar el origen real en AI Studio/repositorio antes de editar, sin reconstruir la app desde el bundle minificado.
+
+2) OBJETIVO DE DISEÑO
+Actualizar HydroCompress Studio para que se sienta como una aplicación moderna y viva, no solo como un panel técnico, manteniendo identidad oscura y legibilidad en móvil/Telegram WebApp. Se autoriza preparar e implementar mejoras visuales y de experiencia en la interfaz existente, no crear una web paralela.
+
+3) DIRECCIÓN VISUAL PROPUESTA
+- Tema dark refinado: superficies en varios niveles (fondo, panel, tarjeta), acentos azul/cian/violeta usados con moderación, bordes suaves, sombras discretas y estados visuales claros.
+- Cabecera más expresiva con marca HydroCompress, estado real del bot/túnel y acciones contextuales; evitar indicadores ficticios o animaciones que aparenten actividad real.
+- Dashboard inicial con tarjetas compactas y jerarquía clara: estado general, recursos, trabajos/cola, actividad reciente y accesos rápidos a funciones existentes.
+- Iconografía consistente en todas las secciones; eliminar letras/números usados como sustitutos accidentales de iconos y corregir listas que hoy puedan parecer texto plano.
+- Microinteracciones ligeras: transiciones cortas, feedback de carga/éxito/error, progreso de tareas y hover/focus cuando corresponda. Respetar prefers-reduced-motion y no animar métricas como si fueran datos reales.
+- Mejorar vacíos, errores y carga con estados ilustrados/explicativos y acciones útiles; evitar pantallas vacías o bloques de texto sin jerarquía.
+- Navegación móvil más clara, compacta y consistente con Telegram WebApp; evitar overflow horizontal, controles diminutos y modales difíciles de cerrar.
+- Actividad reciente unificada solo con datos ya disponibles en API; no inventar eventos ni añadir backend sin justificarlo.
+
+4) MEJORAS FUNCIONALES DE BAJO RIESGO (REUTILIZAR API ACTUAL)
+- Añadir una vista de resumen/overview más útil que enlace a las secciones existentes.
+- En archivos: mejorar presentación de filtros, tamaño, tipo, fecha/estado si el API realmente los devuelve; acciones claramente separadas y confirmaciones para operaciones destructivas.
+- En logs/auditoría: filtros y niveles visuales legibles, búsqueda, copia de contenido y diferenciación de severidad sin convertir cada fila en una tarjeta enorme.
+- En historial/compresión: estados de tarea reconocibles, progreso cuando el backend lo proporcione y mensajes claros al terminar/fallar.
+- En usuarios/sistema/ajustes: formularios agrupados, iconos coherentes, etiquetas explícitas, validación y confirmación de cambios.
+- No duplicar funciones ya existentes ni agregar controles que no tengan una acción real.
+
+5) RESTRICCIONES Y CRITERIOS DE ACEPTACIÓN
+- Conservar todos los endpoints, contratos API, autenticación HMAC/initData, roles owner/autorizado/denegado, permisos, SSE, auditoría, rutas, botones y acciones existentes.
+- No cambiar comportamiento del bot, tareas de compresión, descargas, sistema de archivos, configuración ni seguridad como parte del rediseño.
+- No reemplazar ni editar directamente el bundle minificado como fuente de trabajo. Localizar fuentes y pipeline de build; compilar y promover artefactos de forma reproducible.
+- No borrar webapp_staging ni assets antiguos hasta confirmar referencias y validar el nuevo despliegue.
+- Probar al menos build, lint/typecheck si existen, navegación por cada sección, estados loading/empty/error, acciones críticas con permisos owner/no-owner, viewport móvil y Telegram WebApp.
+- Entregar antes/después o capturas de las pantallas clave y lista de pruebas realmente ejecutadas. No afirmar pruebas no realizadas.
+- Mantener el alcance práctico: mejorar claridad y apariencia sin añadir complejidad innecesaria para un panel de uso pequeño.
+
+6) PETICIÓN A GEMINI
+[Gemini Hydrogen/Helium: indicar el modelo activo real]
+1. Localiza y confirma el origen editable y pipeline de build que producen el bundle servido.
+2. Inspecciona la interfaz actual y propone un mapa breve de pantallas/componentes que se van a mejorar.
+3. Implementa el rediseño sobre la fuente existente, respetando estrictamente los criterios anteriores. Si hay una decisión funcional que cambie permisos, datos o comportamiento, detenerse y consultarla antes.
+4. Genera/build y ejecuta las pruebas disponibles; informa archivos modificados, comandos y resultados exactos.
+5. No tocar la lógica de arranque del túnel en este trabajo: ese problema se mantiene como frente separado para evitar mezclar cambios y dificultar la validación.
+
+7) ALCANCE DE ESTA REVISIÓN
+- Se inspeccionaron el historial reciente de commits, auditoria_encoder4.txt, HTML servido y bundles JS/CSS actuales.
+- No se modificó código de producción ni se ejecutaron pruebas; esta sección es el brief de coordinación para Gemini.
+================================================================================

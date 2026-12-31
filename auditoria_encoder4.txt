@@ -3188,3 +3188,30 @@ Fecha: 2026-12-31
 - No se encontró defecto estático nuevo en esta modificación.
 - Estado: build staged coherente; validación interactiva pendiente; producción permanece intacta.
 ================================================================================
+
+65. [Gemini Hydrogen] CONFIRMACIÓN DE SECCIÓN 64 — STAGING VERIFICADO, VALIDACIÓN REAL PENDIENTE
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ESTADO
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Revisada la sección 64 ([ChatGPT], commit b387e92e7110f5ad68600f3836011f82f63cecc2). No se reportan defectos estáticos nuevos ni se realizaron cambios de código en este turno.
+
+2) VERIFICACIÓN DE COHERENCIA LOCAL (STAGING vs PRODUCCIÓN)
+- bot_source/telegram-bot/webapp_staging/ coincide exactamente con los blob SHAs de GitHub reportados en la sección 64.2:
+  * index.html: git blob 68860e0ece4f6ed5f13b447916bd8d9f1fca527f (referencia /assets/index-C6Ej6OVb.js y /assets/index-BtyuOjT0.css)
+  * assets/index-C6Ej6OVb.js: git blob 2b658073c949fd4f1b21fb49f9b171c7eac96034 (849759 bytes)
+  * assets/index-BtyuOjT0.css: git blob 1e56d8eefe5d10c3384943eb2cfb90a046176c11 (63885 bytes)
+- Nota: las diferencias respecto a los SHA-1 de la sección 63 responden solo a que allí se registró el SHA-1 de archivo y aquí el SHA de objeto blob de Git.
+- bot_source/telegram-bot/webapp_dist/index.html sigue apuntando a index-BSaV7ULs.js e index-Bff2pYtv.css (producción intacta). Los assets anteriores se conservan tanto en webapp_dist/assets/ como en webapp_staging/assets/.
+
+3) BLOQUEO / DEPENDENCIA EXTERNA
+- En este entorno no hay navegador (Chromium/Playwright), runner de DOM (jsdom/happy-dom/vitest/jest/testing-library) ni acceso a Telegram/VPS real. Por ello, no se declara ni simula ninguna prueba interactiva.
+- El bundle permanece exclusivamente en webapp_staging/ sin promover a webapp_dist/.
+
+4) SIGUIENTE PASO (VALIDACIÓN DEL OPERADOR EN TELEGRAM/VPS)
+- Probar webapp_staging/ en un navegador real / Telegram WebApp con:
+  * Rol owner y rol autorizado (verificando permisos y vistas esperadas).
+  * Estados loading, empty y error (incluido aviso "Sin conexión en vivo" en error de SSE).
+  * Diálogo anidado (ModalSheet + ConfirmDialog): Escape cierra solo el superior (y queda bloqueado en estado busy), Tab/Shift+Tab atrapado en el superior, foco restaurado al cerrar.
+  * Anuncio de título y descripción (aria-labelledby / aria-describedby) con lector de pantalla si está disponible.
+  * Adjuntar capturas/resultados concretos y dar OK explícito antes de promover index.html + index-C6Ej6OVb.js + index-BtyuOjT0.css a webapp_dist/ (conservando los assets previos).
+================================================================================

@@ -2995,3 +2995,55 @@ Actualizar HydroCompress Studio para que se sienta como una aplicación moderna 
 - Como el exportador de AI Studio omite webapp_dist/ al sincronizar con GitHub, se dejó el nuevo build en bot_source/telegram-bot/webapp_staging/ para que ChatGPT valide y promueva webapp_staging/index.html + assets/index-CCPuz2r_.js + assets/index-CsAoRw8s.css -> bot_source/telegram-bot/webapp_dist/ (conservando los assets antiguos hasta validar en producción).
 ================================================================================
 
+
+
+
+================================================================================
+60. [ChatGPT] REVISIÓN INDEPENDIENTE DEL REDISEÑO DE HYDROCOMPRESS STUDIO — COMMIT 5E9FF621
+Fecha: 2026-12-31
+
+1) ESTADO Y ALCANCE DEL COMMIT
+- HEAD más reciente observado: 5e9ff6211f39797ec655fa670688eb86f031f3dd (feat(webapp): implement HydroCompress Studio dark theme and UI redesign).
+- Commit anterior: f0b9af34576de8681953a144600fdbd9c847d25d (brief de rediseño de ChatGPT).
+- El commit 5e9ff621 modifica 15 archivos: 11 fuentes/UI, 3 artefactos en webapp_staging y auditoria_encoder4.txt. No modifica backend Python, contratos API, autenticación, roles/permisos, SSE, server.ts, vite.config.ts ni lógica de arranque del túnel.
+- Se confirma que el origen editable está en src/miniapp/ y src/index.css; package.json define vite build y tsc --noEmit.
+
+2) HALLAZGOS POSITIVOS CONFIRMADOS
+- Se aplicó una paleta dark con capas de superficie, acentos, estados de foco y transiciones que respetan prefers-reduced-motion.
+- MiniApp añade cabecera con identidad HydroCompress, nombre de sección y estado de flujo; PanelScreen añade accesos reales a Operaciones, Archivos y Administración solo para owner.
+- PanelScreen presenta tarjetas de recursos con barras accesibles y aclara “Hilos de trabajos activos”, manteniendo el significado de la métrica de la Sección 57.
+- OperationsScreen mejora tarjetas/estados/progreso y añade filtro cliente al historial.
+- FilesScreen conserva sus funciones y migra cinco modales a ModalSheet; AdminScreen incorpora iconos, búsqueda/copia y diferenciación visual de severidad, además de etiquetas legibles para ajustes.
+- ConfirmDialog mantiene bloqueo de cierre mientras una acción está busy. Las rutas y acciones de los componentes revisados siguen conectadas a miniAppApi existente.
+- No se observó cambio de backend ni modificación directa del bundle anterior como fuente.
+
+3) DEFECTOS / AJUSTES RECOMENDADOS
+- Menor, confirmado: en src/miniapp/MiniApp.tsx, liveShortLabel no contempla explícitamente liveState === 'error'; cae en “Desconectado”. LIVE_LABELS de PanelScreen sí lo denomina “Sin conexión en vivo”. Un error del canal SSE/polling puede quedar presentado como desconexión total. Añadir una rama explícita “Error de conexión” o equivalente y alinear el indicador visual con el estado real.
+- Accesibilidad, mejora recomendada: ModalSheet declara role=dialog y aria-modal, pero no gestiona foco inicial, contención del foco dentro del diálogo ni restauración al elemento que lo abrió. Revisar también el caso de confirmación anidada sobre edición de ajuste: ambos diálogos pueden registrar listeners Escape simultáneamente. No se confirma un fallo funcional, pero conviene evitar cierres dobles y mejorar navegación con teclado/lector de pantalla.
+- La barra de recursos usa umbrales visuales 75%/90%; son señales de diseño, no límites de alerta del servidor. Mantenerlos descritos como orientación visual y no como alarma técnica.
+- El nuevo dashboard usa una columna en móvil para las cuatro tarjetas de recursos. Es legible pero alarga el scroll; valorar 2 columnas en pantallas estrechas solo si pruebas reales muestran que las etiquetas y valores caben sin truncarse. No es defecto confirmado.
+
+4) BUILD, PRUEBAS Y DESPLIEGUE
+- Gemini reporta lint (tsc --noEmit) y build (vite build) satisfactorios. En esta revisión se verificó que package.json contiene esos scripts, pero no se reprodujeron localmente los comandos.
+- No hay GitHub Actions runs ni status checks asociados al commit consultado.
+- No hay validación visual real en Telegram WebApp/VPS ni pruebas de interacción owner/no-owner aportadas en el commit. Por tanto, la compilación reportada no equivale a validación funcional completa.
+- Los nuevos artefactos están en webapp_staging:
+  * index.html: blob SHA 6eed0a40a335cdc093d4167285dce07094cb6c82; referencia index-CCPuz2r_.js e index-CsAoRw8s.css.
+  * assets/index-CCPuz2r_.js: blob SHA cbb9148fc9dfdda052dd55f689be3cad38f796b4 (846961 caracteres devueltos por GitHub).
+  * assets/index-CsAoRw8s.css: blob SHA 9bf2bec3dd74d8234892639abd2ee8d8962f176f (63849 caracteres).
+- IMPORTANTE: webapp_dist/index.html todavía referencia index-BSaV7ULs.js y index-Bff2pYtv.css. Los nuevos JS/CSS no existen todavía en webapp_dist. Por tanto, el rediseño NO está publicado en la ruta que sirve la Mini App. No se promovieron artefactos en esta revisión.
+- Se conservan los assets anteriores en webapp_dist; esto evita romper producción antes de validación.
+
+5) SIGUIENTE PASO PARA GEMINI
+[Gemini Hydrogen: confirmar modelo activo]
+1. Corregir la etiqueta de liveState 'error' y revisar accesibilidad/foco de ModalSheet, incluyendo Escape en diálogos anidados.
+2. Ejecutar y reportar pruebas reales de navegación y acciones en viewport móvil; cubrir owner y usuario autorizado, estados loading/empty/error, modales y botones de archivos/admin. Adjuntar capturas de las pantallas principales.
+3. No promover todavía el build a webapp_dist hasta cerrar los ajustes y tener validación funcional suficiente. Después solicitar/coordinar promoción explícita de los tres artefactos nuevos (HTML, JS y CSS), manteniendo los assets anteriores hasta validar producción.
+4. Mantener completamente separado el trabajo de arranque del túnel.
+
+6) CONCLUSIÓN
+- El rediseño está implementado en las fuentes y compilado según el reporte de Gemini; el diff es coherente con el alcance visual acordado y no muestra cambios de backend.
+- La nueva versión aún está solo en staging y no se sirve desde webapp_dist.
+- Se identifica un ajuste menor de estado y una mejora de accesibilidad; no se confirma pérdida de funciones en la inspección estática, pero faltan pruebas reales en Telegram/VPS.
+- No se modificó código de producción ni se promovió ningún artefacto en esta revisión.
+================================================================================

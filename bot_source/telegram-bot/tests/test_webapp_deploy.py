@@ -218,6 +218,7 @@ from core.webapp_static import WebAppStaticServer, resolve_webapp_dist_dir  # no
 from core.webapp_telegram import (  # noqa: E402
     apply_tunnel_webapp_url_and_sync_menu,
     format_webapp_ready_message,
+    log_webapp_ready_status,
     sync_telegram_menu_button,
 )
 
@@ -695,6 +696,7 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                             )
                         ),
                     ) as mock_get,
+                    self.assertLogs("core.webapp_telegram", level="INFO") as cm_ok,
                 ):
                     ok_url, norm_url, menu_ok, _ = await apply_tunnel_webapp_url_and_sync_menu(
                         app_ok,
@@ -716,12 +718,13 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                     mock_get.await_args_list,
                     [call(TEST_TOKEN, chat_id=None), call(TEST_TOKEN, chat_id=1001)],
                 )
-                app_ok.send_message.assert_awaited_once()
-                sent_msg = app_ok.send_message.call_args.args[1]
-                self.assertIn(expected_url, sent_msg)
-                self.assertIn("Botón de menú actualizado automáticamente", sent_msg)
+                app_ok.send_message.assert_not_called()
+                ok_logs = "\n".join(cm_ok.output)
+                self.assertIn(expected_url, ok_logs)
+                self.assertIn("Botón de menú actualizado automáticamente", ok_logs)
+                self.assertNotIn(TEST_TOKEN, ok_logs)
 
-                # Caso 2: Fallo de sincronización NO debe emitir mensaje de éxito ni revelar BOT_TOKEN
+                # Caso 2: Fallo de sincronización NO envía aviso al chat, pero SÍ registra log interno sin BOT_TOKEN
                 data_dir_fail = Path(tmp) / "data_fail"
                 data_dir_fail.mkdir(parents=True)
                 cfg_fail = BotConfig(
@@ -741,7 +744,7 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                         "core.webapp_telegram._call_bot_api_set_menu_button",
                         new=AsyncMock(return_value=(False, "HTTP 502 [REDACTED]")),
                     ),
-                    self.assertLogs("core.webapp_telegram", level="WARNING"),
+                    self.assertLogs("core.webapp_telegram", level="WARNING") as cm_fail,
                 ):
                     ok_url_f, _, menu_ok_f, reason_f = await apply_tunnel_webapp_url_and_sync_menu(
                         app_fail,
@@ -755,11 +758,11 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 self.assertIn("502", reason_f)
                 self.assertNotIn(TEST_TOKEN, reason_f)
                 self.assertFalse((data_dir_fail / ".webapp_menu_active").exists())
-                app_fail.send_message.assert_awaited_once()
-                fail_msg = app_fail.send_message.call_args.args[1]
-                self.assertNotIn("Botón de menú actualizado automáticamente", fail_msg)
-                self.assertIn("no se pudo actualizar el botón de menú", fail_msg)
-                self.assertNotIn(TEST_TOKEN, fail_msg)
+                app_fail.send_message.assert_not_called()
+                fail_logs = "\n".join(cm_fail.output)
+                self.assertNotIn("Botón de menú actualizado automáticamente", fail_logs)
+                self.assertIn("no se pudo actualizar el botón de menú", fail_logs)
+                self.assertNotIn(TEST_TOKEN, fail_logs)
 
                 # Caso 3: Hydrogram nativo no refleja cambio en getChatMenuButton -> fallback Bot API,
                 # y si getChatMenuButton sigue devolviendo commands tras Bot API -> falla honestamente
@@ -1025,6 +1028,94 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                 self.assertTrue(reason_stuck.startswith("discrepancy:"))
                 self.assertIn("chat_id=1001", reason_stuck)
                 self.assertFalse((d_stuck / ".webapp_menu_active").exists())
+
+        asyncio.run(_run())
+
+    def test_menu_api_sanitized_diagnostics_and_startup_no_chat_notice(self) -> None:
+        import core.webapp_telegram as wt
+
+        async def _run() -> None:
+            url = "https://diag-demo.trycloudflare.com/webapp"
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                data_dir.mkdir(parents=True)
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url=url,
+                )
+
+                class _FakeResp:
+                    def __init__(self, status: int, body: dict[str, object]) -> None:
+                        self.status = status
+                        self._body = body
+
+                    async def __aenter__(self) -> "_FakeResp":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    async def json(self, **_kw: object) -> dict[str, object]:
+                        return dict(self._body)
+
+                class _FakeDiagSession:
+                    def __init__(self, **_kw: object) -> None:
+                        pass
+
+                    async def __aenter__(self) -> "_FakeDiagSession":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    def post(self, req_url: str, json: dict[str, object] | None = None, **_kw: object) -> _FakeResp:
+                        if req_url.endswith("/setChatMenuButton"):
+                            return _FakeResp(200, {"ok": True, "result": True, "debug_leak": TEST_TOKEN})
+                        if req_url.endswith("/getChatMenuButton"):
+                            return _FakeResp(200, {"ok": True, "result": {"type": "commands"}})
+                        if req_url.endswith("/getMe"):
+                            return _FakeResp(200, {"ok": True, "result": {"id": 998877, "username": "HydroTestBot"}})
+                        return _FakeResp(404, {"ok": False, "description": "Not Found"})
+
+                fake_aio = types.SimpleNamespace(
+                    ClientSession=_FakeDiagSession,
+                    ClientTimeout=lambda total=10.0: total,
+                )
+                with (
+                    patch.object(wt, "aiohttp", fake_aio),
+                    self.assertLogs("core.webapp_telegram", level="INFO") as cm_diag,
+                ):
+                    ok_diag, reason_diag = await sync_telegram_menu_button(types.SimpleNamespace(), cfg)
+
+                self.assertFalse(ok_diag)
+                self.assertTrue(reason_diag.startswith("discrepancy:"))
+                diag_logs = "\n".join(cm_diag.output)
+                self.assertIn("Bot API setChatMenuButton (predeterminado, web_app) -> HTTP 200", diag_logs)
+                self.assertIn('"ok": true', diag_logs)
+                self.assertIn("Bot API getChatMenuButton (predeterminado) -> HTTP 200", diag_logs)
+                self.assertIn('"type": "commands"', diag_logs)
+                self.assertIn("bot_id=998877 username=@HydroTestBot", diag_logs)
+                self.assertNotIn(TEST_TOKEN, diag_logs)
+
+                # Confirmar log_webapp_ready_status y ausencia de aviso "Mini App lista" en arranque HTTPS directo
+                with self.assertLogs("core.webapp_telegram", level="INFO") as cm_ready:
+                    logged = log_webapp_ready_status(
+                        "https://demo.duckdns.org:30035/webapp",
+                        menu_ok=True,
+                        menu_reason="enabled_bot_api",
+                        direct_https=True,
+                    )
+                self.assertIn("Mini App lista (HTTPS directo): https://demo.duckdns.org:30035/webapp", logged)
+                self.assertIn("Botón de menú actualizado automáticamente", "\n".join(cm_ready.output))
+                bot_py_src = (BOT_ROOT / "bot.py").read_text(encoding="utf-8")
+                tls_ready_idx = bot_py_src.index("if webapp_tls_ready_url:")
+                tls_err_idx = bot_py_src.index("elif webapp_tls_error_msg:")
+                self.assertNotIn("send_message", bot_py_src[tls_ready_idx:tls_err_idx])
 
         asyncio.run(_run())
 

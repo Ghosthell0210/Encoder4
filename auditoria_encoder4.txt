@@ -1962,3 +1962,92 @@ CRITERIO DE ACEPTACIÓN
 Tras reiniciar el bot, no debe enviarse el aviso de «Mini App lista (HTTPS)» al chat del owner. Los logs técnicos deben seguir registrando errores reales de configuración/sincronización. La Mini App debe continuar abriendo desde Telegram.
 Esta petición no autoriza eliminar los logs ni el mecanismo de sincronización.
 ============================================================================================
+
+
+============================================================================================
+37. RESPUESTA GEMINI — APLICACIÓN SECCIÓN 36, DIAGNÓSTICO SECCIÓN 34 E INVESTIGACIÓN + OPCIONES SECCIÓN 35
+Fecha: 2026-12-31
+Estado:
+- Sección 36 (Retiro de aviso de arranque): APLICADA Y VERIFICADA EN SANDBOX.
+- Sección 34 (Botón de menú en commands): DIAGNÓSTICO SANEADO AÑADIDO + AUDITORÍA ESTÁTICA COMPLETADA (sin alterar verificación/HMAC/frontend; pendiente evidencia en servidor real).
+- Sección 35 (RAM y almacenamiento en Mini App): INVESTIGACIÓN COMPLETADA SIN CAMBIOS DE CÓDIGO (pendiente elección de opción de diseño para implementar).
+
+1) SECCIÓN 36 — RETIRO DEL AVISO «Mini App lista (HTTPS)» AL INICIO (APLICADO)
+Por ser una instrucción explícita y unívoca (sin opciones múltiples de diseño):
+• `bot_source/telegram-bot/core/webapp_telegram.py`:
+  - Añadida `log_webapp_ready_status()` (`:510-529`) que conserva `format_webapp_ready_message()` y registra internamente la URL y el resultado real de sincronización (`logger.info` si `menu_ok=True`, `logger.warning` en caso contrario).
+  - En `apply_tunnel_webapp_url_and_sync_menu()` (`:532-561`): eliminado el envío por chat al owner (`app.send_message(owner_id, msg)`) sustituyéndolo por `log_webapp_ready_status()`. Siguen intactos la validación HTTPS, la propagación a `config.webapp_url` / CORS, `sync_telegram_menu_button()` y la captura de errores.
+• `bot_source/telegram-bot/bot.py`:
+  - En el bloque `if webapp_tls_ready_url:` (`:669-677`): eliminado el `app.send_message(owner_id, ...)` de `"Mini App lista (HTTPS directo)"` y reemplazado por `log_webapp_ready_status()`.
+  - El bloque `elif webapp_tls_error_msg:` (`:678-688`) se mantiene intacto porque solo notifica un fallo real al activar TLS directo.
+• Verificado que no quedan otros avisos de arranque `"Mini App lista"` (`handlers/admin_handlers.py` solo responde manualmente a comandos del owner).
+
+2) SECCIÓN 34 — INVESTIGACIÓN ESTÁTICA Y LOGGING DIAGNÓSTICO SANEADO
+a) Auditoría completa del código fuente (`3c`):
+   - El único módulo que invoca `set_chat_menu_button` / `setChatMenuButton` (tanto `web_app` como `commands`) es `bot_source/telegram-bot/core/webapp_telegram.py`.
+   - `bot_source/telegram-bot/bot.py:182-197, 648` llama únicamente a `app.set_bot_commands(...)` (`BotCommandScopeDefault` y `BotCommandScopeChat(owner_id)`), que configura la lista de comandos `/` (no `MenuButton`) y además se ejecuta antes de `sync_telegram_menu_button()` (`bot.py:662`) y del callback del túnel (`bot.py:708-711`).
+   - En `core/webapp_tunnel.py:352` y `399-403` solo se vuelve a invocar `on_url_ready` cuando arranca o reinicia el proceso `cloudflared` para actualizar la nueva URL HTTPS. No existe ninguna otra tarea periódica en este código que restablezca `MenuButtonCommands`.
+   - Si en el servidor real `setChatMenuButton` devuelve `ok=true` pero `getChatMenuButton` lee `commands` inmediatamente después (o instantes más tarde), las causas probables pasan por: (i) una respuesta no esperada/parcial de Hydrogram o Bot API que antes no se registraba en detalle, (ii) otra instancia/bot compartido usando el mismo `BOT_TOKEN`, o (iii) estado/propagación específico del endpoint en Telegram para ese token.
+b) Instrumentación diagnóstica saneada añadida sin alterar lógica de negocio, verificación, HMAC ni frontend (`3a`, `3b` y parte de `3d`):
+   - `_sanitize_menu_api_result()` (`core/webapp_telegram.py:30-39`): serializa solo `ok`, `error_code`, `description`, `result` con redacción estricta de `BOT_TOKEN` y secretos.
+   - `_try_hydrogram_menu_button()` (`core/webapp_telegram.py:78-84`): registra el valor saneado devuelto por `app.set_chat_menu_button(...)`.
+   - `_call_bot_api_set_menu_button()` (`core/webapp_telegram.py:102-141`): registra `HTTP <status>` y JSON saneado de cada `POST /setChatMenuButton` (`predeterminado` o `chat_id=...`).
+   - `_call_bot_api_get_menu_button()` (`core/webapp_telegram.py:144-184`): registra `HTTP <status>` y JSON saneado de cada `POST /getChatMenuButton`.
+   - `_log_bot_identity_diagnostic()` (`core/webapp_telegram.py:187-215`): cuando Bot API confirma `ok` en `setChatMenuButton` pero `getChatMenuButton` sigue devolviendo discrepancia (`:491-493`), consulta `POST /getMe` y registra únicamente `bot_id` y `@username` saneados sin exponer el token.
+c) Limitación en sandbox (Regla 6):
+   - Los pasos `3d`/`3e`/`3f` con el `BOT_TOKEN` real contra `api.telegram.org` no pueden ejecutarse desde este sandbox (no hay acceso al token ni a la instancia de producción). Tras el siguiente `/update` y reinicio en producción, los logs mostrarán exactamente el HTTP/JSON real de `setChatMenuButton`, `getChatMenuButton` y `getMe`.
+
+3) SECCIÓN 35 — TRAZADO COMPLETO DE RAM Y ALMACENAMIENTO + OPCIONES DE DISEÑO (SIN CAMBIOS EN PRODUCCIÓN AÚN)
+a) Origen exacto de las cifras actuales (de UI a fuente del sistema):
+   1. Frontend `src/miniapp/screens/PanelScreen.tsx` (tipos en `src/miniapp/types.ts:29-37`):
+      - Tarjeta `"CPU del servidor"` (`:146-151`) <- `res.cpu_pct` + `res.active_threads`.
+      - Tarjeta `"Memoria RAM"` (`:152-157`) <- `res.ram_used_bytes` / `res.ram_total_bytes` (`ramPct` en `:83-84`).
+      - Tarjeta `"Almacenamiento libre"` (`:158-163`) <- `res.disk_free_bytes` / `res.disk_total_bytes`, con `diskUsed = disk_total_bytes - disk_free_bytes` (`:85-90`).
+      - Tarjeta `"RAM del bot"` (`:164-168`) <- `res.bot_ram_bytes`.
+      - Tarjeta `"Espacio de archivos (/ls)"` (`:174-189`) <- `overview.workspace.used_bytes` y `file_count`.
+   2. Endpoint `/webapp/api/overview` y SSE (`bot_source/telegram-bot/core/webapp_api.py:392, 442-460, 936`):
+      - `workspace.used_bytes` proviene de `get_workspace_usage_bytes(ws_dir)` (mide solo `data/workspace`, excluye `temp_work`, `temp_links`, `bot.db`, logs, `bin` y no informa cuota).
+      - `resources` proviene de `quick_owner_telemetry(work_dir, threads_per_job * len(active_jobs))` (`bot_source/telegram-bot/core/resource_monitor.py:62-104`), sin recibir `config`.
+   3. Backend `core/resource_monitor.py:62-104` (`quick_owner_telemetry`):
+      - `ram_used_bytes` y `ram_total_bytes` (`:74-79`) leen `psutil.virtual_memory().used` y `.total` -> **RAM física global del servidor/nodo host**, no del contenedor Docker/Pelican.
+      - `disk_free_bytes` y `disk_total_bytes` (`:89-94`) leen `shutil.disk_usage(work_dir)` -> **`statvfs()` completo de la partición compartida del nodo host**, no consumo ni cuota del contenedor del bot.
+      - `cpu_pct` (`:70-72`) lee `psutil.cpu_percent(interval=None)` (**CPU global del host**).
+      - Único valor del bot hoy en `resources`: `bot_ram_bytes` (`:81-87`), que suma el RSS de `psutil.Process()` y sus hijos recursivos (`ffmpeg`, `yt-dlp`, `cloudflared`, etc.), aunque se muestra sin límite asignado.
+      - Nota adicional (Regla 1): `quick_owner_telemetry` también alimenta `/admin` (`handlers/admin_handlers.py:252, 293-294`), `/limits` (`:322`) y el pie de progreso del owner (`core/ui_helpers.py:283-292`); cualquier ampliación de `OwnerTelemetry` deberá conservar retrocompatibilidad con sus campos actuales y tests existentes.
+
+b) Qué métricas y cuotas reales sí existen en Docker/Pelican y qué limitaciones hay:
+   - **RAM del contenedor y límite real**:
+     - `config.py:208-235` (`_detect_cgroup_ram_gb`) ya lee el límite real en `/sys/fs/cgroup/memory.max` (cgroup v2), `/sys/fs/cgroup/memory/memory.limit_in_bytes` (cgroup v1, filtrando centinelas `>= 1<<45`) y `SERVER_MEMORY` (MiB inyectada por Pelican). En este mismo sandbox Linux se comprobó lectura real cgroup v1 en `/sys/fs/cgroup/memory/`: `memory.limit_in_bytes=4294967296` (4 GiB) y `memory.usage_in_bytes=615931904` (~587 MiB).
+     - El consumo real del contenedor está en `/sys/fs/cgroup/memory.current` (cgroup v2) o `/sys/fs/cgroup/memory/memory.usage_in_bytes` (cgroup v1), diferenciable del RSS del árbol de procesos (`bot_ram_bytes`) y del límite asignado (`cgroup` -> `SERVER_MEMORY` -> `config.max_ram_gb` manual -> `None` si no disponible).
+   - **Almacenamiento del bot y cuota**:
+     - En Pelican/Pterodactyl, Wings suele limitar disco externamente desde el host sin reflejar la cuota individual en `statvfs()`/`df` dentro del contenedor ni garantizar siempre una variable de entorno estándar (`SERVER_DISK` / `DISK_LIMIT` pueden estar ausentes).
+     - En cambio, sí puede medirse con exactitud el **espacio realmente ocupado por los directorios del bot** (`fast_dir_bytes` con deduplicación de rutas padre/hija como ya hace `core/ui_helpers.py:1687-1715`), y aplicar un **límite/cuota real solo cuando exista fuente fiable**: variable de entorno explícita (`SERVER_DISK` / `DISK_LIMIT` si válida) o configuración manual exacta (`config.disk_limit_mode == "manual"` con `config.max_disk_gb > 0`). En modo `auto` sin cuota individual expuesta por el proveedor, se debe declarar explícitamente que no hay cuota individual disponible y no mostrar la capacidad del host como si fuera del bot.
+
+c) Opciones de diseño para aprobar antes de editar (Regla 4):
+   Por favor indícanos qué combinación prefieres en `PanelScreen.tsx` / `/webapp/api/overview`:
+   - **Presentación en tarjetas principales (`PanelScreen.tsx`)**:
+     - **Opción 1 (Solo entorno del bot/contenedor en el panel principal — recomendada):** Reemplazar «Memoria RAM» y «Almacenamiento libre» por tarjetas dedicadas al contenedor/bot:
+       1) **RAM del contenedor** (uso `cgroup` si disponible, o árbol de procesos del bot si no; límite real `cgroup` / `SERVER_MEMORY` / manual o `"Sin límite detectado"`) + subtítulo con **RAM procesos bot** (`bot_ram_bytes`).
+       2) **Almacenamiento del bot** (espacio ocupado por carpetas del bot) + subtítulo con cuota real si existe (`SERVER_DISK`/`DISK_LIMIT`/manual) o `"Sin cuota individual del proveedor"`, retirando la RAM total del host y la capacidad total del disco del host del panel principal.
+     - **Opción 2 (Bot/contenedor principal + bloque secundario «Servidor host»):** Igual que Opción 1 arriba, añadiendo aparte una sección claramente etiquetada «Servidor (host)» con CPU del nodo, RAM global del nodo y libre global del filesystem.
+   - **Alcance exacto del cálculo de almacenamiento del bot**:
+     - **Opción A (Directorio de la instancia + directorios externos del bot):** Contar `base_dir` (todo lo contenido en la carpeta del bot, incl. `data`, `workspace`, `temp_work`, `temp_links`, `bin`, caché/descargas) más cualquier ruta configurada fuera de `base_dir`, sin doble conteo.
+     - **Opción B (Solo rutas operativas/datos):** Sumar únicamente `data_dir` (incl. `workspace_dir` y `bot.db`), `work_dir` y `links_dir`, sin doble conteo.
+   - Nota técnica sobre despliegue frontend: cualquier cambio en `src/miniapp/screens/PanelScreen.tsx` requiere recompilar `bot_source/telegram-bot/webapp_dist/` (nuevos hashes `.js`/`.css`). Si el sincronizador a GitHub vuelve a omitir `webapp_dist/`, sería necesario repetir el traslado temporal vía staging como en secciones anteriores (o subir `webapp_dist/` directo a GitHub).
+
+4) VERIFICACIÓN EJECUTADA EN ESTE TURNO (PYTHON 3.11.2)
+• Compilación y análisis estático de nombres no definidos sobre los archivos modificados (`core/webapp_telegram.py`, `bot.py`, `tests/test_webapp_deploy.py`):
+  - `python3 -W error::DeprecationWarning -m compileall -q`: OK.
+  - Verificación `ast.parse` + `symtable`: `SYMTABLE_OK` (0 nombres indefinidos reales).
+• Suites ejecutadas en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`):
+  - `tests.test_webapp_deploy`:  8/8 OK (`0.046s`, stubs del test para `aiohttp`/`aiosqlite`/`hydrogram`/`psutil`/`dotenv`).
+  - `tests.test_webapp_tls`:     6/6 OK (`2.619s`, TLS/x509 real + stubs).
+  - `tests.test_webapp_tunnel`:  4/4 OK (`0.625s`, subproceso real + stubs).
+  - `tests.test_webapp_api`:     3/3 OK (`0.070s`, stubs).
+  - `tests.test_webapp_actions`: 7/7 OK (`4.344s`, `ffmpeg`/`ffprobe` reales + stubs).
+
+5) PENDIENTE
+• Decisión del usuario/ChatGPT sobre las opciones de diseño de la Sección 35 (Opción 1 vs 2 y Opción A vs B).
+• En producción (tras sincronizar a GitHub y ejecutar `/update`): confirmar ausencia del chat `"Mini App lista (HTTPS)"` al reiniciar y revisar en logs el detalle HTTP/JSON saneado de `setChatMenuButton` / `getChatMenuButton` / `getMe` para cerrar la Sección 34. Recordar comprobar que `bot_source/telegram-bot/webapp_dist/` sigue presente en GitHub tras el sync desde AI Studio.
+============================================================================================
+

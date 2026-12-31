@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,18 @@ def _sanitize_error_text(raw: str, bot_token: str) -> str:
     if tok:
         txt = txt.replace(tok, "[REDACTED]")
     return redact_secrets(txt)[:240]
+
+
+def _sanitize_menu_api_result(data: Any, bot_token: str) -> str:
+    if isinstance(data, dict):
+        summary: dict[str, Any] = {}
+        for key in ("ok", "error_code", "description", "result"):
+            if key in data:
+                summary[key] = data[key]
+        raw = json.dumps(summary or data, ensure_ascii=False, sort_keys=True)
+    else:
+        raw = repr(data)
+    return _sanitize_error_text(raw, bot_token)
 
 
 def _normalize_menu_text(raw: str) -> str:
@@ -77,6 +90,11 @@ async def _try_hydrogram_menu_button(
             button = cmd_cls()
 
         res = await setter(menu_button=button)
+        logger.info(
+            "Hydrogram set_chat_menu_button (%s) respondió: %s",
+            "web_app" if enable else "commands",
+            _sanitize_menu_api_result(res, bot_token),
+        )
         if res is False:
             return False
         return True
@@ -102,25 +120,38 @@ async def _call_bot_api_set_menu_button(
     token = (bot_token or "").strip()
     if not token:
         return False, "BOT_TOKEN no configurado."
+    client_session_cls = getattr(aiohttp, "ClientSession", None)
+    client_timeout_cls = getattr(aiohttp, "ClientTimeout", None)
+    if client_session_cls is None or client_timeout_cls is None:
+        return False, "aiohttp no disponible."
 
+    scope = f"chat_id={int(payload['chat_id'])}" if payload.get("chat_id") else "predeterminado"
+    btn_type = str((payload.get("menu_button") or {}).get("type") or "desconocido")
     url = f"https://api.telegram.org/bot{token}/setChatMenuButton"
-    timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    timeout = client_timeout_cls(total=timeout_sec)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with client_session_cls(timeout=timeout) as session:
             async with session.post(url, json=payload, ssl=True) as resp:
                 status = int(resp.status)
                 try:
                     data = await resp.json(content_type=None)
                 except Exception as json_exc:
-                    return False, f"Respuesta no JSON de Telegram API (HTTP {status}): {_sanitize_error_text(str(json_exc), token)}"
+                    err_msg = f"Respuesta no JSON de Telegram API (HTTP {status}): {_sanitize_error_text(str(json_exc), token)}"
+                    logger.warning("Bot API setChatMenuButton (%s, %s) -> %s", scope, btn_type, err_msg)
+                    return False, err_msg
+                safe_json = _sanitize_menu_api_result(data, token)
                 if status == 200 and isinstance(data, dict) and data.get("ok") is True:
+                    logger.info("Bot API setChatMenuButton (%s, %s) -> HTTP %d %s", scope, btn_type, status, safe_json)
                     return True, "ok"
+                logger.warning("Bot API setChatMenuButton (%s, %s) -> HTTP %d %s", scope, btn_type, status, safe_json)
                 desc = data.get("description", f"HTTP {status}") if isinstance(data, dict) else f"HTTP {status}"
                 return False, _sanitize_error_text(str(desc), token)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        return False, _sanitize_error_text(f"{type(exc).__name__}: {exc}", token)
+        err_msg = _sanitize_error_text(f"{type(exc).__name__}: {exc}", token)
+        logger.warning("Error de transporte en Bot API setChatMenuButton (%s, %s): %s", scope, btn_type, err_msg)
+        return False, err_msg
 
 
 async def _call_bot_api_get_menu_button(
@@ -138,6 +169,7 @@ async def _call_bot_api_get_menu_button(
     if client_session_cls is None or client_timeout_cls is None:
         return None, "aiohttp_no_disponible"
 
+    scope = f"chat_id={int(chat_id)}" if chat_id is not None and int(chat_id) != 0 else "predeterminado"
     url = f"https://api.telegram.org/bot{token}/getChatMenuButton"
     body: dict[str, Any] = {"chat_id": int(chat_id)} if chat_id is not None and int(chat_id) != 0 else {}
     timeout = client_timeout_cls(total=timeout_sec)
@@ -148,15 +180,52 @@ async def _call_bot_api_get_menu_button(
                 try:
                     data = await resp.json(content_type=None)
                 except Exception as json_exc:
-                    return False, f"Respuesta no JSON en getChatMenuButton (HTTP {status}): {_sanitize_error_text(str(json_exc), token)}"
+                    err_msg = f"Respuesta no JSON en getChatMenuButton (HTTP {status}): {_sanitize_error_text(str(json_exc), token)}"
+                    logger.warning("Bot API getChatMenuButton (%s) -> %s", scope, err_msg)
+                    return False, err_msg
+                safe_json = _sanitize_menu_api_result(data, token)
                 if status == 200 and isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("result"), dict):
+                    logger.info("Bot API getChatMenuButton (%s) -> HTTP %d %s", scope, status, safe_json)
                     return True, data["result"]
+                logger.warning("Bot API getChatMenuButton (%s) -> HTTP %d %s", scope, status, safe_json)
                 desc = data.get("description", f"HTTP {status}") if isinstance(data, dict) else f"HTTP {status}"
                 return False, _sanitize_error_text(str(desc), token)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         return None, _sanitize_error_text(f"{type(exc).__name__}: {exc}", token)
+
+
+async def _log_bot_identity_diagnostic(bot_token: str, *, timeout_sec: float = 5.0) -> None:
+    """Registra bot_id y @username saneados mediante getMe cuando falla la verificación del botón."""
+    token = (bot_token or "").strip()
+    if not token:
+        return
+    client_session_cls = getattr(aiohttp, "ClientSession", None)
+    client_timeout_cls = getattr(aiohttp, "ClientTimeout", None)
+    if client_session_cls is None or client_timeout_cls is None:
+        return
+    url = f"https://api.telegram.org/bot{token}/getMe"
+    try:
+        async with client_session_cls(timeout=client_timeout_cls(total=timeout_sec)) as session:
+            async with session.post(url, json={}, ssl=True) as resp:
+                status = int(resp.status)
+                data = await resp.json(content_type=None)
+                if status == 200 and isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("result"), dict):
+                    info = data["result"]
+                    bot_id = info.get("id")
+                    uname = str(info.get("username") or "").strip()
+                    logger.warning(
+                        "Diagnóstico getMe tras discrepancia de botón: bot_id=%s username=%s",
+                        bot_id,
+                        f"@{uname}" if uname else "(sin username)",
+                    )
+                else:
+                    logger.warning("Diagnóstico getMe -> HTTP %d %s", status, _sanitize_menu_api_result(data, token))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Diagnóstico getMe falló: %s", _sanitize_error_text(f"{type(exc).__name__}: {exc}", token))
 
 
 async def _verify_menu_button_via_bot_api(
@@ -422,6 +491,7 @@ async def sync_telegram_menu_button(
                 marker_path.write_text("active\n", encoding="utf-8")
                 return False, f"unverified: {ver_msg}"
             logger.warning("Bot API setChatMenuButton respondió ok pero getChatMenuButton falló verificación: %s", ver_msg)
+            await _log_bot_identity_diagnostic(bot_token)
             return False, f"discrepancy: {ver_msg}"
 
         logger.warning("No se pudo configurar el botón de menú WebApp en Telegram: %s", api_msg)
@@ -459,13 +529,35 @@ def format_webapp_ready_message(
     )
 
 
+def log_webapp_ready_status(
+    webapp_url: str,
+    *,
+    menu_ok: bool,
+    menu_reason: str = "",
+    direct_https: bool = False,
+) -> str:
+    """Registra internamente la URL HTTPS y el resultado real de sincronización sin enviar mensajes al chat."""
+    msg = format_webapp_ready_message(
+        webapp_url,
+        menu_ok=menu_ok,
+        menu_reason=menu_reason,
+        direct_https=direct_https,
+    )
+    single_line = msg.replace("\n", " | ")
+    if menu_ok:
+        logger.info("%s", single_line)
+    else:
+        logger.warning("%s", single_line)
+    return msg
+
+
 async def apply_tunnel_webapp_url_and_sync_menu(
     app: Any,
     config: Any,
     webapp_api: Any,
     public_url: str,
 ) -> tuple[bool, str, bool, str]:
-    """Propaga la URL pública del túnel a config/CORS, sincroniza el botón y notifica con veracidad."""
+    """Propaga la URL pública del túnel a config/CORS, sincroniza el botón y registra el estado en logs."""
     base_or_full = str(public_url or "").strip().rstrip("/")
     target_webapp_url = base_or_full if base_or_full.endswith("/webapp") else f"{base_or_full}/webapp"
     bot_token = str(getattr(config, "bot_token", "") or "").strip()
@@ -489,18 +581,12 @@ async def apply_tunnel_webapp_url_and_sync_menu(
         menu_reason = _sanitize_error_text(str(btn_exc), bot_token)
         logger.warning("No se pudo actualizar botón de menú tras iniciar cloudflared: %s", menu_reason)
 
-    owner_id = int(getattr(config, "owner_id", 0) or 0)
-    if owner_id > 0:
-        msg = format_webapp_ready_message(
-            normalized,
-            menu_ok=menu_ok,
-            menu_reason=menu_reason,
-            direct_https=False,
-        )
-        try:
-            await app.send_message(owner_id, msg)
-        except Exception as notify_exc:
-            logger.warning("No se pudo notificar URL de Mini App al owner: %s", _sanitize_error_text(str(notify_exc), bot_token))
+    log_webapp_ready_status(
+        normalized,
+        menu_ok=menu_ok,
+        menu_reason=menu_reason,
+        direct_https=False,
+    )
 
     return True, normalized, menu_ok, menu_reason
 

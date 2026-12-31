@@ -667,22 +667,14 @@ async def main() -> None:
             logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", startup_menu_reason)
 
     if webapp_tls_ready_url:
-        owner_id = int(getattr(config, "owner_id", 0) or 0)
-        if owner_id > 0:
-            try:
-                from core.webapp_telegram import format_webapp_ready_message
+        from core.webapp_telegram import log_webapp_ready_status
 
-                await app.send_message(
-                    owner_id,
-                    format_webapp_ready_message(
-                        webapp_tls_ready_url,
-                        menu_ok=startup_menu_ok,
-                        menu_reason=startup_menu_reason,
-                        direct_https=True,
-                    ),
-                )
-            except Exception as notify_exc:
-                logger.warning("No se pudo notificar URL HTTPS de Mini App al owner: %s", notify_exc)
+        log_webapp_ready_status(
+            webapp_tls_ready_url,
+            menu_ok=startup_menu_ok,
+            menu_reason=startup_menu_reason,
+            direct_https=True,
+        )
     elif webapp_tls_error_msg:
         owner_id = int(getattr(config, "owner_id", 0) or 0)
         if owner_id > 0:

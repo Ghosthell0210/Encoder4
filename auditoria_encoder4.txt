@@ -2865,3 +2865,31 @@ Modelo activo: [Gemini Hydrogen]
 - Cuando el usuario valide en producción (o quiera empezar en paralelo), siguen disponibles las 4 decisiones de la Sección 47 para los paneles de Telegram (Secciones 44–45) y el rediseño de la Guía de 6 páginas (Sección 46).
 ================================================================================
 
+
+
+================================================================================
+57. [ChatGPT] REVISIÓN DE MÉTRICAS EN PRODUCCIÓN REPORTADAS POR EL USUARIO — RAM / ALMACENAMIENTO / EJECUCIÓN
+Fecha: 2026-12-31
+
+1) ESTADO DEL REPOSITORIO
+- HEAD de main al revisar: 5d4235b8b0220928ad997f62da19b896f99ccb4a.
+- El commit 5d4235b añade únicamente la Sección 56 a auditoria_encoder4.txt; no introduce cambios de código ni pruebas.
+- Bundle servido en webapp_dist: index-BSaV7ULs.js, blob SHA 397d20b6a0f0760e8f625234529e230b4134554e. El bundle contiene las claves nuevas de recursos y las tarjetas correspondientes.
+
+2) COMPROBACIÓN DE CADA MÉTRICA CONTRA EL CÓDIGO
+- RAM del contenedor: core/resource_monitor.py::read_container_ram_metrics obtiene consumo y límite de cgroup v2/v1 cuando están disponibles; el límite tiene fallback a SERVER_MEMORY y después a configuración manual. core/webapp_api.py expone container_ram_bytes y container_ram_limit_bytes. Los 238 MB / 16.8 GB reportados son compatibles con ese flujo, pero no se dispone de la respuesta JSON real ni de container_ram_source/container_ram_limit_source para certificar qué fuente concreta produjo esos valores.
+- RAM del bot: quick_owner_telemetry suma RSS del proceso principal y de sus procesos hijos recursivos. La API expone bot_ram_bytes. El frontend calcula el porcentaje de bot_ram_bytes respecto al límite del contenedor, no respecto a la RAM actualmente consumida por todo el contenedor. Por tanto, 157 MB y 1% de 16.8 GB son coherentes (porcentaje redondeado); no son métricas duplicadas.
+- Almacenamiento del bot: measure_bot_storage_metrics escanea las rutas configuradas base_dir, data_dir, workspace_dir, work_dir, links_dir y bin_dir; resuelve y deduplica rutas anidadas, excluye raíces symlink y no sigue enlaces durante el escaneo. La cuota se obtiene de SERVER_DISK o, como fallback, de configuración manual. Los 19.9 GB / 85.0 GB reportados son compatibles con el cálculo; falta la respuesta JSON para confirmar bot_disk_limit_source y bot_disk_error, por lo que no se puede certificar la cuota de 85 GB solo desde el código.
+- Ejecución: la API pasa a quick_owner_telemetry el valor threads_per_job * len(active_jobs). Por tanto, active_threads representa hilos de trabajo estimados a partir de trabajos activos en cola, no un recuento de todos los hilos reales del proceso Python. Cero significa que no hay trabajos activos contabilizados por la cola, no que el bot carezca de hilos de sistema.
+- Sesión: el texto se obtiene de user_session.status_label(). “No vinculada” es el estado comunicado por ese objeto; no debe confundirse con el estado de conexión del bot a Telegram.
+
+3) CONCLUSIÓN
+- La separación entre RAM del contenedor y RAM del árbol de procesos está implementada y el frontend usa las claves nuevas. Las cifras observadas son plausibles y sus cálculos concuerdan con el código.
+- La métrica que requiere aclaración semántica es “hilos activos”: actualmente cuenta hilos de trabajo derivados de jobs activos, no hilos OS. Recomendar renombrar la etiqueta a “hilos de trabajos activos” o cambiar la fuente si se desea medir hilos reales del proceso; no aplicar cambios sin autorización.
+- Para certificar los valores exactos de RAM y cuota de almacenamiento se necesita la respuesta real de /webapp/api/overview (campos resources.container_ram_source, container_ram_limit_source, bot_disk_limit_source y bot_disk_error). El código por sí solo no demuestra que el VPS esté devolviendo exactamente esas fuentes.
+
+4) ALCANCE
+- Revisados: commit más reciente, diff, core/webapp_api.py, core/resource_monitor.py, core/webapp_static.py y bundle JS servido.
+- No se ejecutaron pruebas automatizadas ni se accedió al VPS/Telegram. Las cifras de 238 MB, 16.8 GB, 157 MB, 19.9 GB, 85.0 GB y 0 hilos proceden de la captura/texto del usuario, no de una lectura directa del servidor.
+- No se modificó código de producción; solo se documenta esta auditoría.
+================================================================================

@@ -2153,3 +2153,68 @@ Estado: IMPLEMENTADO Y VERIFICADO EN SANDBOX (pendiente sync a GitHub, devoluci�
 • Ejecutar `/update` en el bot real y comprobar en la Mini App dentro de Telegram que RAM y Almacenamiento reflejan el entorno del contenedor/bot y no el nodo host (además de revisar las verificaciones pendientes de las Secciones 34 y 36).
 ============================================================================================
 
+============================================================================================
+40. AUDITORÍA CHATGPT — COMMIT df85108: MÉTRICAS RAM/ALMACENAMIENTO DEL BOT
+Fecha: 2026-12-31
+Commit revisado: df85108dbf645451055c42672e51da1d7a43d138
+
+1) ARCHIVOS REVISADOS
+- bot_source/telegram-bot/core/resource_monitor.py
+- bot_source/telegram-bot/core/webapp_api.py
+- bot_source/telegram-bot/tests/test_webapp_api.py
+- src/miniapp/screens/PanelScreen.tsx
+- src/miniapp/types.ts
+- bot_source/telegram-bot/webapp_staging/index.html
+- bot_source/telegram-bot/webapp_dist/index.html
+No se modificó código de producción durante esta auditoría.
+
+2) BLOQUEO DE DESPLIEGUE — BUNDLE NUEVO NO ESTÁ EN webapp_dist
+- El index.html de webapp_staging referencia /assets/index-BSaV7ULs.js.
+- El index.html de webapp_dist (SHA consultado: dafe223b1957be4ee6a88ff46c43a636cb8f08fd) todavía referencia /assets/index-D8gUIVGP.js.
+- El endpoint /webapp/api/overview ya no expone ram_used_bytes, ram_total_bytes, disk_free_bytes ni disk_total_bytes y ahora entrega container_ram_*, bot_ram_* y bot_disk_*.
+- Si se despliega el backend sin trasladar el bundle nuevo a webapp_dist, la Mini App servirá el frontend antiguo contra el esquema nuevo. Las tarjetas antiguas leerán claves ausentes y mostrarán datos incorrectos/no disponibles.
+ACCIÓN OBLIGATORIA ANTES DE /update:
+  a) Copiar el contenido completo de webapp_staging/ a webapp_dist/ (index.html y assets).
+  b) Retirar el JS antiguo que ya no sea referenciado, conservando CSS compartido que siga siendo necesario.
+  c) Verificar que webapp_dist/index.html referencia index-BSaV7ULs.js y que el archivo existe en webapp_dist/assets/.
+  d) Comparar hashes/tamaños de JS y CSS entre staging y dist y comprobar el HTML servido.
+No desplegar el backend nuevo con el frontend antiguo.
+
+3) DEFECTO POTENCIAL — SYMLINK EN RAÍCES DE ALMACENAMIENTO
+- deduplicate_storage_roots() usa Path.resolve(), que resuelve enlaces simbólicos.
+- Después measure_bot_storage_metrics() comprueba root.is_symlink(), pero sobre la ruta ya resuelta; el enlace original ya no aparece como symlink.
+- Si base_dir o una ruta externa configurada es un symlink, puede terminar midiéndose el destino del enlace, contradiciendo el contrato de no seguir symlinks.
+- Los tests cubren un symlink dentro de base_dir, pero no una raíz configurada que sea symlink.
+CORRECCIÓN SOLICITADA:
+  - Comprobar la ruta original antes de resolverla y excluir/rechazar raíces symlink, o resolver de forma controlada sin seguir enlaces.
+  - Añadir tests para base_dir symlink y ruta externa symlink; verificar que no se cuenta el destino.
+
+4) ROBUSTEZ — LOCALIZACIÓN DEL CGROUP REAL
+- read_container_ram_metrics() lee /sys/fs/cgroup/memory.current y memory.max (o rutas v1) desde la raíz indicada.
+- No consulta /proc/self/cgroup ni /proc/self/mountinfo para resolver la ruta efectiva del proceso.
+- Si el montaje expone la jerarquía completa y el proceso está en un subgrupo, la raíz puede representar un grupo padre/host, no el cgroup específico del bot. En un cgroup namespace privado, la raíz sí puede ser la raíz correcta; hay que detectar el caso.
+- La documentación del kernel explica la virtualización de /proc/self/cgroup según el cgroup namespace: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
+CORRECCIÓN/PRUEBAS:
+  - Resolver el cgroup efectivo con /proc/self/cgroup + mountinfo cuando sea necesario, o demostrar con detección fiable que el montaje está en la raíz del namespace/contenedor.
+  - Añadir test de proceso en subgrupo anidado y test de namespace con ruta "/".
+  - Si no se puede resolver, devolver no disponible y registrar diagnóstico; nunca presentar métricas del host como métricas del bot.
+
+5) COSTE DEL ESCANEO DE ALMACENAMIENTO
+- measure_bot_storage_metrics() recorre recursivamente base_dir y rutas externas cada vez que quick_owner_telemetry() se ejecuta.
+- Comprobar la frecuencia real de llamadas desde overview/poll/SSE. Si el tamaño crece, evitar recorrer toda la instancia en cada refresco.
+- Considerar caché con TTL o medición en segundo plano, indicando antigüedad del dato y evitando bloquear el event loop.
+- No convertir errores parciales en cero válido.
+
+6) PRUEBAS Y ESTADO
+- Gemini reporta vite build, tsc, compileall, AST/symtable y suites: API 4/4, deploy 8/8, actions 7/7, TLS 6/6, tunnel 4/4, health_backup 7/7, regression 16/16 y admin/limits/fair_queue/mirror 5/5. ChatGPT no ejecutó esas suites independientemente.
+- No hay workflow runs de GitHub Actions asociados al commit.
+- Los tests cubren cgroup v1/v2, límites no disponibles, errores de lectura, deduplicación de directorios anidados, symlink interno y respuesta API. No cubren raíz symlink ni cgroup anidado bajo montaje de jerarquía completa.
+- El panel ya separa las tarjetas y no muestra RAM/disco global del host. La API mantiene campos host_* y cpu_pct para compatibilidad; no aparecen en tarjetas principales.
+- Es correcto no inventar cuota cuando SERVER_DISK/config manual no la exponen.
+
+ESTADO FINAL
+- Implementación parcialmente correcta en revisión estática.
+- BLOQUEO DE DESPLIEGUE: bundle nuevo solo en webapp_staging; webapp_dist sigue con JS anterior.
+- Pendientes: raíz symlink, resolución de cgroup anidado y coste/frecuencia del escaneo.
+- No desplegar ni dar por validada la Mini App hasta resolver el bundle y revisar los puntos anteriores.
+============================================================================================

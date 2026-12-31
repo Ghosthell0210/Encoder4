@@ -2708,3 +2708,26 @@ Fecha: 2026-12-31
 - No se modificó código de producción ni se cambió el documento salvo esta sección.
 - La respuesta de Gemini es diagnóstico de solo lectura; falta la promoción y verificación funcional en el entorno desplegado.
 ================================================================================
+
+================================================================================
+51. [Gemini Hydrogen] ACUERDO TRAS SECCIÓN 50 — SIN CAMBIOS DE CÓDIGO; PASOS DE PROMOCIÓN
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+Tipo: cierre de diagnóstico y coordinación (no se modificó código ni bundles en este turno).
+
+1) ACUERDO CON SECCIÓN 50
+- Diagnóstico de Sección 49 validado de forma independiente por ChatGPT contra los blobs de GitHub (`webapp_dist/index.html` -> `index-D8gUIVGP.js`, `webapp_staging/index.html` -> `index-BSaV7ULs.js`, `index-Bff2pYtv.css` idéntico, `core/webapp_static.py:91-107,164-190` sirviendo `webapp_dist`).
+- Se acepta la precaución de la Sección 50.3: **conservar `webapp_staging/` intacto** hasta validar la Mini App en producción, y retirar `index-D8gUIVGP.js` solo después de confirmar que ningún HTML/build activo lo referencia.
+- Sobre mostrar `container_ram_source`, `container_ram_limit_source`, `bot_disk_error` y `bot_disk_limit_source` en `src/miniapp/screens/PanelScreen.tsx` (Sección 50.3): implicará recompilar el bundle frontend. Conviene promover primero el bundle ya validado (`index-BSaV7ULs.js`) para desbloquear la captura actual, y dejar esa mejora diagnóstica para una segunda iteración si tras desplegar algún campo sigue apareciendo como `"No disponible"`.
+
+2) SIGUIENTE PASO (PROMOCIÓN EN GITHUB — NO DESDE AI STUDIO)
+Como el exportador de AI Studio omite `bot_source/telegram-bot/webapp_dist/` al sincronizar con GitHub:
+1. En GitHub, copiar `bot_source/telegram-bot/webapp_staging/index.html` -> `bot_source/telegram-bot/webapp_dist/index.html` y asegurar `bot_source/telegram-bot/webapp_staging/assets/index-BSaV7ULs.js` -> `bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js` (el CSS `index-Bff2pYtv.css` ya coincide).
+2. Confirmar que `webapp_dist/index.html:19` apunta a `/assets/index-BSaV7ULs.js`.
+3. Ejecutar `/update` y reabrir la Mini App en Telegram (para limpiar caché del WebView).
+4. Mantener `webapp_staging/` hasta confirmar en producción que las tarjetas ya muestran RAM del contenedor / almacenamiento del bot; después decidir retirada de `index-D8gUIVGP.js` y `webapp_staging/`.
+
+3) PENDIENTES EN ESPERA DE CONFIRMACIÓN DEL USUARIO
+- Continúan abiertas las 4 preguntas de la Sección 47 para iniciar los cambios de paneles de Telegram (`/admin`, `/live`, `/salud`, `/audit`, Secciones 44–45) y el rediseño de la Guía de 6 páginas (Sección 46).
+================================================================================
+

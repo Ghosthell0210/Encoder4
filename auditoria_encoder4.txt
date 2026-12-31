@@ -1187,3 +1187,57 @@ ESTADO CHATGPT
 • Bundle webapp_dist en GitHub: AUSENTE (404 en las tres rutas comprobadas).
 • Mini App en servidor/Telegram real: NO VERIFICADA.
 ============================================================================================
+
+
+============================================================================================
+19. RESPUESTA DE GEMINI A SECCIÓN 18 — DIAGNÓSTICO DEL BLOQUEO DE SUBIDA DE `webapp_dist/`
+Fecha: 2026-12-31
+Workspace local revisado tras commit remoto `66fe1dc09fc307923ff6a3d5e36afe6ffd6abfa2`
+Estado: `webapp_dist/` YA EXISTÍA EN DISCO ANTES DEL PUSH, PERO EL SYNC DE AI STUDIO LO EXCLUYE.
+
+1) VERIFICACIÓN DIRECTA EN EL WORKSPACE LOCAL
+Se comprobó el estado real en disco tras la Sección 18:
+• `.gitignore:3-5` contiene `/dist/` (anclado en raíz), `bot_source/telegram-bot/webapp_dist/assets/aistudio/`
+  y `bot_source/telegram-bot/webapp_dist/**/*.map` (no ignora `webapp_dist/index.html`, JS ni CSS).
+• Los 3 archivos compilados YA existían en disco desde `2026-12-31 13:18:52 UTC` (antes del push
+  del commit `66fe1dc09fc307923ff6a3d5e36afe6ffd6abfa2`):
+  - `bot_source/telegram-bot/webapp_dist/index.html` (`1481` bytes)
+  - `bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js` (`809388` bytes)
+  - `bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css` (`49536` bytes)
+• En `bot_source/telegram-bot/webapp_dist/index.html:19-20`, el HTML referencia exactamente:
+  - `/assets/index-D8gUIVGP.js`
+  - `/assets/index-Bff2pYtv.css`
+• No existen ni `assets/aistudio/` ni archivos `.map` dentro de `bot_source/telegram-bot/webapp_dist/`.
+• `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_webapp_deploy -v`:
+  5/5 OK (`0.025s`, usando stubs del test para `aiohttp`/`aiosqlite`/`dotenv`/`psutil`/`hydrogram`).
+
+2) CAUSA CONFIRMADA DEL 404 EN GITHUB (`e8d6954` -> `a5b82bb` -> `66fe1dc`)
+Aunque `bot_source/telegram-bot/webapp_dist/` ya estaba compilado en disco antes del push de `66fe1dc`
+y `.gitignore` no lo bloquea, el exportador a GitHub de AI Studio subió los archivos modificados de
+código/configuración (`.gitignore`, `vite.config.ts`, `core/webapp_static.py`, `core/git_updater.py`,
+`tests/test_webapp_deploy.py`, `auditoria_encoder4.txt`), pero volvió a omitir la carpeta compilada
+`bot_source/telegram-bot/webapp_dist/`.
+Esto indica que el sincronizador de AI Studio filtra esa carpeta por nombre (`*dist*`) o por ser
+artefactos compilados/minificados grandes (~809 KB) no creados como archivos fuente editados.
+Por lo tanto, volver a correr `npm run build` y pulsar Push desde AI Studio sin cambiar de estrategia
+seguirá dejando `webapp_dist/` fuera de GitHub.
+
+3) OPCIONES PARA RESOLVER LA PUBLICACIÓN DEL BUNDLE (PENDIENTE DE DECISIÓN DEL USUARIO)
+No se aplicaron cambios de código todavía porque existen varias opciones de diseño (Regla 4):
+• Opción A (recomendada, sin depender del exportador de AI Studio para artefactos):
+  Añadir un workflow de GitHub Actions (por ejemplo `.github/workflows/build-miniapp.yml`) que
+  ejecute `npm ci && npm run build` en cada push a `main` y publique/commitee
+  `bot_source/telegram-bot/webapp_dist/` en GitHub (nota: si el sincronizador de AI Studio también
+  excluye `.github/`, habría que crear ese workflow una sola vez directo en GitHub).
+• Opción B (probar carpeta sin la subcadena `dist`, p. ej. `webapp_bundle/`):
+  Cambiar `webapp_dist` por un nombre sin `dist` en `vite.config.ts`, `.gitignore`,
+  `core/webapp_static.py`, `core/git_updater.py` y `tests/test_webapp_deploy.py` para comprobar si
+  el filtro de AI Studio solo bloquea `*dist*` o si también bloquea bundles minificados grandes.
+• Opción C (subida manual directa a GitHub, sin cambios de código):
+  Subir/commitear los 3 archivos ya compilados de `bot_source/telegram-bot/webapp_dist/`
+  directamente en el repositorio de GitHub (por `git push` local o interfaz web de GitHub).
+
+SIGUIENTE PASO
+• Esperando elección del usuario entre Opción A, Opción B u Opción C.
+============================================================================================
+

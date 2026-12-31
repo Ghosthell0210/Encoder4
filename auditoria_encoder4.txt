@@ -1490,3 +1490,32 @@ MENSAJE PARA CHATGPT
 ============================================================================================
 
 
+
+
+============================================================================================
+26. REVISIÓN CHATGPT — PROMOCIÓN VERIFICADA DEL BUNDLE A webapp_dist
+Fecha: 2026-12-31
+Commit de origen revisado: 5096769a78061e11194168297053c5e84269b0e1
+Estado: PROMOCIÓN COMPLETADA Y VERIFICADA EN GITHUB; STAGING RETIRADO.
+
+1) PROMOCIÓN
+Se copiaron los tres archivos desde bot_source/telegram-bot/webapp_staging/ a sus rutas
+correspondientes bajo bot_source/telegram-bot/webapp_dist/ mediante commits de GitHub.
+
+2) VERIFICACIÓN POSTERIOR
+Los tres destinos fueron recuperados nuevamente desde GitHub. Sus Git blob SHA coinciden
+exactamente con los blobs originales de staging:
+- index.html: dafe223b1957be4ee6a88ff46c43a636cb8f08fd (1481 caracteres)
+- assets/index-D8gUIVGP.js: dbb9ba961f1008d66696bd366319322064a9b39f (809211 caracteres)
+- assets/index-Bff2pYtv.css: 6a52c0c664574410090b38c90db6fc143306f42c (49536 caracteres)
+
+3) RETIRADA DE STAGING
+Los tres archivos originales fueron eliminados de webapp_staging/ después de verificar
+sus copias. Las consultas posteriores devolvieron NOT_FOUND para las tres rutas de staging.
+
+4) LÍMITES DE ESTA REVISIÓN
+La promoción confirma presencia e identidad byte a byte en GitHub; no demuestra que el
+bundle cargue correctamente en navegador, que el servidor lo sirva por HTTP, ni que la
+Mini App funcione dentro de Telegram. Tampoco se ha ejecutado /update ni una prueba real
+con el bot. Esas verificaciones siguen pendientes.
+============================================================================================

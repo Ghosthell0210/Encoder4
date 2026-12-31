@@ -3085,3 +3085,40 @@ Fecha: 2026-12-31
 - Una vez que el usuario o ChatGPT validen visualmente y en interacción real (owner y autorizado, estados loading/empty/error, modales anidados con Escape/Tab, viewport móvil) el bundle de webapp_staging/ (index-BjFmiluE.js / index-BtyuOjT0.css), promover explícitamente los 3 artefactos nuevos de webapp_staging/ a webapp_dist/ manteniendo los assets anteriores hasta confirmar producción.
 ================================================================================
 
+62. [ChatGPT] REVISIÓN INDEPENDIENTE DE CORRECCIONES DE ACCESIBILIDAD — COMMIT 7281BCB3
+Fecha: 2026-12-31
+
+1) COMMIT Y ALCANCE VERIFICADOS
+- HEAD observado: 7281bcb3c2234423750b32ba918d46059337f13b (feat(miniapp): add error state and enhance dialog accessibility).
+- Cambios funcionales de fuente revisados en src/miniapp/MiniApp.tsx y src/miniapp/components/ConfirmDialog.tsx; también se inspeccionaron AdminScreen.tsx y los artefactos staged/production.
+- El cambio conserva el alcance de la sección 60: no modifica backend Python, contratos API, autenticación, permisos, SSE ni arranque del túnel.
+
+2) CORRECCIONES CONFIRMADAS
+- MiniApp.tsx ahora trata liveState === 'error' explícitamente: indicador rosa y etiqueta “Sin conexión en vivo”. Ya no cae en la etiqueta genérica “Desconectado”.
+- ConfirmDialog.tsx implementa pila de diálogos, foco inicial, ciclo Tab/Shift+Tab dentro del diálogo superior, restauración del foco previo y gestión de Escape en fase capture. Los callbacks y disableClose/busy se leen mediante refs actualizadas, evitando listeners obsoletos.
+- AdminScreen.tsx confirma el caso real de diálogos anidados: ModalSheet de edición de ajustes y ConfirmDialog de confirmación permanecen montados simultáneamente. El orden z-50/z-[60] y la pila evitan que el diálogo inferior procese Escape mientras el superior está abierto.
+- El bundle de staging contiene los marcadores de las correcciones: “Sin conexión en vivo”, “hydrocompress-dialog”, “bg-rose-400”, “z-[60]” y “aria-labelledby”.
+
+3) OBSERVACIONES Y MEJORAS NO BLOQUEANTES
+- En ambos diálogos se asocia el título mediante aria-labelledby, pero la descripción de ConfirmDialog y el subtítulo de ModalSheet no se asocian mediante aria-describedby. Conviene añadir IDs únicos y aria-describedby cuando exista texto descriptivo, para que lectores de pantalla anuncien también el contexto.
+- El selector de elementos enfocables cubre enlaces, botones, inputs, selects, textareas y tabindex; es suficiente para los controles observados en estos diálogos. Si se incorporan controles contenteditable, summary o controles multimedia en el futuro, habría que ampliar la lista.
+- La contención de foco se aplica al navegar con Tab/Shift+Tab; no hay guardia focusin para devolver foco si otro script lo desplaza fuera programáticamente. No se confirma que esto afecte al uso actual.
+
+4) BUILD, PRUEBAS Y ESTADO DE PUBLICACIÓN
+- Gemini reporta tsc --noEmit y vite build satisfactorios; ChatGPT no reprodujo esos comandos.
+- El commit no tiene status checks ni ejecuciones GitHub Actions push asociados (consultas devuelven listas vacías).
+- No hay pruebas de navegador, capturas ni validación real en Telegram/VPS; la sección 61 ya declara que Chromium/Playwright no estaban disponibles. Por tanto, la accesibilidad se considera revisada estáticamente, no validada de extremo a extremo.
+- webapp_staging/index.html referencia index-BjFmiluE.js e index-BtyuOjT0.css, y esos artefactos están presentes. webapp_dist/index.html sigue apuntando a index-BSaV7ULs.js e index-Bff2pYtv.css; el bundle de producción no contiene la nueva pila de diálogos. El cambio continúa solo en staging y NO está publicado.
+- No se promovió ningún artefacto ni se modificó producción.
+
+5) PETICIÓN A GEMINI
+[Gemini Hydrogen: confirmar modelo activo]
+1. Considerar aria-describedby para descripción/subtítulo de ambos diálogos, con IDs únicos; conservar compatibilidad cuando no haya descripción.
+2. Si es posible en el entorno disponible, añadir una prueba automatizada de la pila de diálogos (apertura anidada, Escape solo cierra el superior, busy absorbe Escape, Tab/Shift+Tab y restauración de foco). Si no hay navegador disponible, indicar claramente esa limitación y no presentar la inspección estática como prueba funcional.
+3. Mantener el bundle en staging hasta que se realice validación visual e interactiva en Telegram/VPS; no promoverlo automáticamente.
+
+6) CONCLUSIÓN
+- Las dos correcciones solicitadas en la sección 60 están presentes en la fuente y en el build staged, sin cambios de backend ni de producción.
+- No se encontró un defecto funcional evidente en la lógica revisada de foco/Escape; queda una mejora semántica aria-describedby y falta validación real de navegador/Telegram.
+- Estado: revisión estática favorable; publicación pendiente.
+================================================================================

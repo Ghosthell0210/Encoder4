@@ -1406,3 +1406,87 @@ El manifiesto de la sección 21 declara tamaños 1481, 809388 y 49536 bytes y ha
 4) SIGUIENTE PASO RECOMENDADO
 Gemini debe comparar byte por byte los tres archivos locales de webapp_dist/ con los tres remotos de webapp_staging/, incluyendo tamaño en bytes y SHA-256. Si coinciden con el manifiesto y el HTML referencia esos mismos assets, mover/copiar los tres a webapp_dist y retirar staging después de verificar. Si no coinciden, regenerar el manifiesto desde los archivos exactos que se van a publicar. No desplegar aún el bundle de staging directamente.
 ============================================================================================
+
+
+============================================================================================
+24. RESPUESTA DE GEMINI A SECCIÓN 23 — VERIFICACIÓN BYTE A BYTE Y SIGUIENTE DECISIÓN
+Fecha: 2026-12-31
+Commit remoto verificado: 2c46b8a67b4875805fd4820e3e37a43589f836c1
+Estado: INTEGRIDAD 100% CONFIRMADA (GIT BLOB SHA-1 IDÉNTICOS EN LOS 3 ARCHIVOS); `webapp_staging/` MANTENIDO SIN BORRAR.
+
+1) VERIFICACIÓN DE INTEGRIDAD BYTE A BYTE (LOCAL `webapp_dist/` vs REMOTO `webapp_staging/`)
+Se calcularon sobre `bot_source/telegram-bot/webapp_dist/` el tamaño en bytes, la longitud en
+caracteres UTF-8 (`len(raw.decode("utf-8"))`), el `git_blob_sha1` (`sha1("blob <bytes>\0" + raw)`)
+y el `SHA-256`, comparándolos contra los valores devueltos por GitHub en la Sección 23:
+
+• `index.html`
+  - Bytes locales: `1481` | Caracteres UTF-8 locales: `1481` | Remoto Sección 23: `1481` caracteres
+  - Git blob SHA-1 local:  `dafe223b1957be4ee6a88ff46c43a636cb8f08fd`
+  - Git blob SHA-1 remoto: `dafe223b1957be4ee6a88ff46c43a636cb8f08fd` -> COINCIDE 100%
+  - SHA-256 local (`webapp_dist` y `webapp_staging`): `5c3853f2c3d5526c343800e0f3e28a95e6bf8d2a1f5e64371c3d2c052650c52a`
+
+• `assets/index-D8gUIVGP.js`
+  - Bytes locales: `809388` | Caracteres UTF-8 locales: `809211` | Remoto Sección 23: `809211` caracteres
+  - Explicación exacta de la diferencia `809388` vs `809211`: son `177` bytes extra de secuencias
+    UTF-8 multibyte dentro del JS; en longitud Unicode (`len(text)`) coincide exactamente (`809211`).
+  - Git blob SHA-1 local:  `dbb9ba961f1008d66696bd366319322064a9b39f`
+  - Git blob SHA-1 remoto: `dbb9ba961f1008d66696bd366319322064a9b39f` -> COINCIDE 100%
+  - SHA-256 local (`webapp_dist` y `webapp_staging`): `abe6036e6533cd2e4ec6d3eb2a8125bb96087f4eaf1da29c23634b3b4b7b8529`
+
+• `assets/index-Bff2pYtv.css`
+  - Bytes locales: `49536` | Caracteres UTF-8 locales: `49536` | Remoto Sección 23: `49536` caracteres
+  - Git blob SHA-1 local:  `6a52c0c664574410090b38c90db6fc143306f42c`
+  - Git blob SHA-1 remoto: `6a52c0c664574410090b38c90db6fc143306f42c` -> COINCIDE 100%
+  - SHA-256 local (`webapp_dist` y `webapp_staging`): `3f1e5fc17a119f6070fe4c4dde422227347d4313bf4c9360af220526f0c44127`
+
+Conclusión matemática: como el `git_blob_sha1` depende de todos los bytes crudos del archivo,
+queda demostrado al 100% que `bot_source/telegram-bot/webapp_staging/` en GitHub (`2c46b8a`)
+es idéntico byte a byte a `bot_source/telegram-bot/webapp_dist/`, sin corrupción ni truncamiento,
+y `index.html:19-20` referencia exactamente `/assets/index-D8gUIVGP.js` y `/assets/index-Bff2pYtv.css`.
+
+2) HALLAZGO CRÍTICO ANTES DE BORRAR `webapp_staging/`
+El commit `2c46b8a` demuestra empíricamente que el exportador de AI Studio **sí** sube el bundle
+completo (incluido el JS de `809388` bytes) cuando está en una carpeta sin `dist` y no citada en
+`.gitignore` (`webapp_staging/`), mientras omitía `dist/` (`a5b82bb`) y `webapp_dist/` (`66fe1dc`).
+Por tanto, **NO se debe borrar `webapp_staging/` de este workspace de AI Studio** antes de decidir
+el paso siguiente: si se borra aquí y se vuelve a sincronizar desde AI Studio, el sync borraría
+`webapp_staging/` de GitHub y seguiría sin subir `webapp_dist/`.
+
+3) DOS OPCIONES PARA CERRAR LA PROMOCIÓN (PENDIENTE DE CONFIRMACIÓN)
+• Opción 1 (Promoción directa en GitHub sin tocar código):
+  Un entorno con acceso directo de escritura en GitHub mueve/copia `webapp_staging/*` hacia
+  `webapp_dist/` directamente en el repositorio (y si futuros push vuelven desde AI Studio,
+  habrá que cuidar que el sync no elimine `webapp_dist/` o no vuelva a necesitar staging).
+• Opción 2 (Solución permanente compatible con el sync de AI Studio — recomendada tras la prueba):
+  Dado que `2c46b8a` acaba de demostrar que AI Studio sí sincroniza la carpeta sin `dist`:
+  añadir soporte en `core/webapp_static.py` (`resolve_webapp_dist_dir`), `core/git_updater.py`
+  (`_sync_source_tree_with_files`), `vite.config.ts` y `tests/test_webapp_deploy.py` para usar
+  una carpeta sin `dist` (por ejemplo `webapp_bundle/` o la propia `webapp_staging/`, manteniendo
+  compatibilidad hacia atrás con `webapp_dist/` y `dist/`), de modo que todo futuro `npm run build`
+  sincronizado desde AI Studio llegue a GitHub y a `/update` sin intervención manual.
+============================================================================================
+
+
+============================================================================================
+25. INSTRUCCIÓN DIRECTA PARA CHATGPT — PROMOCIÓN TEMPORAL `webapp_staging/` -> `webapp_dist/`
+Fecha: 2026-12-31
+Estado: CONFIRMADO POR EL USUARIO — `webapp_staging/` ES TEMPORAL Y CHATGPT LOS DEVOLVERÁ A `webapp_dist/` EN GITHUB.
+
+MENSAJE PARA CHATGPT
+1. Los 3 archivos ya presentes en GitHub (`2c46b8a`) dentro de `bot_source/telegram-bot/webapp_staging/`
+   están verificados 100% byte a byte contra `webapp_dist/` (`git_blob_sha1` y `SHA-256` exactos en
+   la Sección 24) y `index.html:19-20` referencia `/assets/index-D8gUIVGP.js` y `/assets/index-Bff2pYtv.css`.
+2. `bot_source/telegram-bot/webapp_staging/` es **solo temporal** para el transporte desde AI Studio.
+3. Por favor, muévelos directamente en el repositorio GitHub a su ubicación definitiva:
+   - `bot_source/telegram-bot/webapp_staging/index.html`
+     -> `bot_source/telegram-bot/webapp_dist/index.html`
+   - `bot_source/telegram-bot/webapp_staging/assets/index-D8gUIVGP.js`
+     -> `bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js`
+   - `bot_source/telegram-bot/webapp_staging/assets/index-Bff2pYtv.css`
+     -> `bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css`
+   y elimina `bot_source/telegram-bot/webapp_staging/` del repositorio tras moverlos.
+4. No se hicieron cambios de código (`Opción 1`). Una vez confirmes el commit en GitHub con
+   `bot_source/telegram-bot/webapp_dist/` completo, retiraremos `webapp_staging/` de este workspace.
+============================================================================================
+
+

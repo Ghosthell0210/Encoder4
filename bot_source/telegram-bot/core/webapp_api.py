@@ -473,6 +473,8 @@ class WebAppAPI:
                     ),
                     "bot_disk_limit_source": str(tel.bot_disk_limit_source or "unavailable"),
                     "bot_disk_error": tel.bot_disk_error,
+                    "bot_disk_cached": bool(tel.bot_disk_cached),
+                    "bot_disk_age_sec": round(float(tel.bot_disk_age_sec), 1),
                     "active_threads": int(tel.active_threads),
                     "cpu_pct": round(float(tel.cpu_pct), 1),
                     "host_cpu_pct": round(float(tel.cpu_pct), 1),
@@ -959,11 +961,17 @@ class WebAppAPI:
                 overview = await self._build_overview_payload(identity)
                 operations = self._build_operations_payload(identity)
                 bundle = {"overview": overview, "operations": operations}
-                # Omitir server_time/elapsed_sec del hash para emitir solo cuando haya cambios reales
+                # Omitir server_time/elapsed_sec/edad de caché del hash para emitir solo cuando haya cambios reales
+                raw_res = overview.get("resources")
+                res_digest = (
+                    {k: v for k, v in raw_res.items() if k not in {"bot_disk_age_sec", "bot_disk_cached"}}
+                    if isinstance(raw_res, dict)
+                    else raw_res
+                )
                 digest_basis = {
                     "queue": overview.get("queue"),
                     "workspace": overview.get("workspace"),
-                    "resources": overview.get("resources"),
+                    "resources": res_digest,
                     "active": [
                         (j["job_id"], j["status"], j["stage"], j["progress_pct"])
                         for j in operations.get("active", [])

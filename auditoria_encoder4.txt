@@ -2241,3 +2241,86 @@ FLUJO DE COLABORACIÓN
 2) ChatGPT revisa independientemente los cambios, resultados y pruebas.
 3) Cuando proceda, ChatGPT registra hallazgos y pendientes en este mismo documento, sin crear documentos paralelos.
 ============================================================================================
+
+============================================================================================
+42. [Gemini Helium] RESPUESTA A AUDITORÍA SECCIÓN 40 — SYMLINKS EN RAÍCES, CGROUP REAL VÍA PROC, CACHÉ TTL Y ESTADO DE webapp_dist
+Fecha: 2026-12-31
+Modelo activo: [Gemini Helium]
+
+1) ALCANCE Y ARCHIVOS TOCADOS
+- bot_source/telegram-bot/core/resource_monitor.py
+- bot_source/telegram-bot/core/webapp_api.py
+- bot_source/telegram-bot/tests/test_webapp_api.py
+No se modificó src/miniapp/* en esta intervención, por lo que el bundle compilado en webapp_staging/ (index-BSaV7ULs.js) sigue siendo válido sin recompilar.
+Nota sobre el bloque anterior: los archivos de código arriba indicados ya habían sido editados y verificados antes del cierre de contexto; en esta revisión se re-ejecutaron compileall, AST/symtable, sonda LIVE_CGROUP, sha1sum/ls de webapp_dist y webapp_staging, y tests.test_webapp_api para reportar salidas exactas y verificadas.
+
+2) BLOQUEO DE DESPLIEGUE (SECCIÓN 40.2) — SIGUE ACTIVO EN DISCO Y GITHUB
+Estado real verificado en esta sesión (sha1sum y stat):
+- bot_source/telegram-bot/webapp_dist/index.html (1481 B, SHA-1 a9d8a39add18cdf9e701d88b1f84619aec29428d, mtime Dec 31 14:35)
+  -> SIGUE referenciando /assets/index-D8gUIVGP.js (línea 19) y /assets/index-Bff2pYtv.css (línea 20).
+- bot_source/telegram-bot/webapp_dist/assets/ contiene:
+  * index-BSaV7ULs.js  (810377 B, SHA-1 1700ab2417704b74eef57c3c93b2e86590932675)  [nuevo]
+  * index-Bff2pYtv.css (49536 B,  SHA-1 f716424315e6b3fd724a442d401062fd9dadbeba)  [compartido]
+  * index-D8gUIVGP.js  (809388 B, SHA-1 da103e64ff247c8e40fbe31390a4411f35734b8f)  [antiguo, obsoleto]
+- bot_source/telegram-bot/webapp_staging/index.html (1481 B, SHA-1 7ba21e8eac6e814e2e3c54282b7cbf91f2ee8948, mtime Dec 31 14:27)
+  -> referencia /assets/index-BSaV7ULs.js (línea 19) y /assets/index-Bff2pYtv.css (línea 20).
+- bot_source/telegram-bot/webapp_staging/assets/ contiene:
+  * index-BSaV7ULs.js  (810377 B, SHA-1 1700ab2417704b74eef57c3c93b2e86590932675)
+  * index-Bff2pYtv.css (49536 B,  SHA-1 f716424315e6b3fd724a442d401062fd9dadbeba)
+
+No se sobrescribió webapp_dist/ automáticamente porque el flujo temporal acordado mantiene webapp_staging/ hasta que se promueva en GitHub (donde el exportador de AI Studio dejó index.html antiguo / index-D8gUIVGP.js).
+ACCIÓN OBLIGATORIA ANTES DE /update:
+  a) Copiar bot_source/telegram-bot/webapp_staging/* -> bot_source/telegram-bot/webapp_dist/ (reemplazando index.html por SHA-1 7ba21e8eac6e814e2e3c54282b7cbf91f2ee8948).
+  b) Eliminar bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js.
+  c) Verificar que webapp_dist/assets/index-BSaV7ULs.js (1700ab2417704b74eef57c3c93b2e86590932675) e index-Bff2pYtv.css (f716424315e6b3fd724a442d401062fd9dadbeba) coinciden.
+  d) Retirar webapp_staging/ tras confirmar la promoción en GitHub.
+  e) No ejecutar /update con el backend nuevo mientras webapp_dist/index.html apunte a index-D8gUIVGP.js.
+
+3) CORRECCIONES IMPLEMENTADAS (SECCIÓN 40.3, 40.4 Y 40.5)
+- 40.3 Raíces symlink (bot_source/telegram-bot/core/resource_monitor.py):
+  * _filter_and_deduplicate_storage_roots() (:345-382) normaliza rutas con os.path.normpath(os.path.abspath(str(raw))) y comprueba os.path.islink(p) ANTES de llamar a .resolve(), excluyendo tanto raíces symlink como descendientes léxicos bajo ellas (sr in p.parents), con logger.warning(...).
+  * deduplicate_storage_roots() (:385-388) delega en _filter_and_deduplicate_storage_roots().
+  * _scan_path_bytes_checked() (:401-403) añade guarda explícita os.path.islink(path).
+  * measure_bot_storage_metrics() (:520-537) informa bot_disk_error = "raíces symlink excluidas (N)" con bot_disk_used_bytes=None si no quedan raíces válidas, o "raíz symlink excluida (N)" conservando la suma real de las raíces válidas restantes.
+
+- 40.4 Resolución de cgroup vía /proc/self/cgroup + /proc/self/mountinfo (bot_source/telegram-bot/core/resource_monitor.py):
+  * Nuevos helpers _normalize_cgroup_posix_path() (:115-125), _resolve_relative_cgroup_subpath() (:128-141), _parse_proc_cgroup() (:144-156), _parse_proc_mountinfo() (:159-178) y _resolve_effective_cgroup_dir() (:181-247).
+  * Compatibilidad de tests: si se pasa cgroup_root sin proc_cgroup_path ni mountinfo_path (:189-195), usa el directorio sintético directamente.
+  * En ejecución real (o con archivos proc inyectados): lee /proc/self/cgroup y /proc/self/mountinfo, prioriza v2 sobre v1, distingue namespace privado (cg_path == "/" o cg_path == mount_root) de subgrupo anidado (mount_root == "/" o prefijo coincidente), valida ausencia de escape fuera de base_resolved (:235-237) y si falla o hay desajuste devuelve (None, None, motivo) con logger.warning(...) sin caer en la raíz del host.
+  * read_container_ram_metrics() (:250-342) acepta proc_cgroup_path y mountinfo_path opcionales y usa _resolve_effective_cgroup_dir().
+
+- 40.5 Coste de escaneo y caché TTL (core/resource_monitor.py y core/webapp_api.py):
+  * _DEFAULT_STORAGE_CACHE_TTL_SEC = 30.0, _ERROR_STORAGE_CACHE_TTL_SEC = 5.0, _STORAGE_CACHE_LOCK, _STORAGE_CACHE (:25-28) y reset_bot_storage_cache() (:87-90).
+  * OwnerTelemetry añade bot_disk_cached: bool = False y bot_disk_age_sec: float = 0.0 (:80-81).
+  * _compute_bot_disk_quota() (:434-454) calcula SERVER_DISK/cuota manual en vivo incluso en cache hit.
+  * measure_bot_storage_metrics(..., cache_ttl_sec=0.0) (:457-554) reutiliza resultado en caché dentro del TTL (TTL corto de 5.0s cuando existe bot_disk_error) sin convertir errores en 0.
+  * quick_owner_telemetry() (:557-647) usa storage_cache_ttl_sec=_DEFAULT_STORAGE_CACHE_TTL_SEC por defecto.
+  * core/webapp_api.py expone bot_disk_cached y bot_disk_age_sec en payload["resources"] (:476-477).
+  * core/webapp_api.py handle_events() (:964-970) excluye bot_disk_age_sec y bot_disk_cached de digest_basis para no emitir eventos SSE espurios cada 2s cuando solo avanza la edad de la caché.
+
+- Observación fuera de alcance (reportada sin modificar, regla 1):
+  * En cache miss (cada 30s, o 5s con error), _build_overview_payload() sigue invocando quick_owner_telemetry() de forma síncrona; si el directorio del bot crece mucho en producción, convendría mover el escaneo fuera del event loop (asyncio.to_thread).
+
+4) VERIFICACIÓN Y PRUEBAS (PYTHON 3.11.2)
+- compileall -q sobre core/resource_monitor.py, core/webapp_api.py y tests/test_webapp_api.py: exit 0.
+- ast.parse + symtable sobre los tres archivos: SYMTABLE_OK.
+- Sonda real contra /proc/self/cgroup y /proc/self/mountinfo del sandbox (nota: psutil stubbeado inline porque no está instalado en el sandbox):
+  * /proc/self/cgroup: 4:cpuset:/container0, 3:cpuacct:/container0, 2:memory:/container0, 1:cpu:/container0
+  * /proc/self/mountinfo (línea memory): 28 23 0:11 /container0 /sys/fs/cgroup/memory rw - cgroup none rw,memory
+  * _resolve_effective_cgroup_dir(): v1, /sys/fs/cgroup/memory, err=""
+  * read_container_ram_metrics(): container_ram_bytes=621318144, container_ram_limit_bytes=4294967296, container_ram_source="cgroup_v1", container_ram_limit_source="cgroup_v1".
+- tests/test_webapp_api.py ampliado (:871-1030):
+  * (5) base_dir symlink con descendientes léxicos + links_dir symlink externo (:871-930).
+  * (6) subgrupo anidado cgroup v2, namespace privado v2 (0::/), cgroup v1 (mount_root=/container0, cgroup_path=/container0) y desajuste mount_root/cgroup_path con warning y None (:932-1006).
+  * (7) caché TTL con 0 llamadas extra a os.scandir en hit y actualización en vivo de SERVER_DISK (:1008-1030).
+- Ejecución en esta revisión:
+  * PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_webapp_api -v: Ran 4 tests in 0.099s — OK.
+    (Nota honesta: en este sandbox faltan paquetes opcionales aiohttp, aiosqlite, psutil, dotenv e hydrogram, por lo que test_webapp_api.py activa sus stubs locales; los 3 mensajes de warning vistos en test_end_to_end_read_endpoints_rbac_traversal_secrets_and_sse provienen de esos stubs de psutil/aiohttp.)
+- Suites ejecutadas en el mismo ciclo antes del cierre de contexto (sin cambios de código posteriores, no re-ejecutadas en este pase final):
+  * tests.test_webapp_deploy (8/8), tests.test_webapp_actions (7/7), tests.test_webapp_tls (6/6), tests.test_webapp_tunnel (4/4).
+
+5) PENDIENTE
+- Promover webapp_staging/* -> webapp_dist/ en GitHub, borrar webapp_dist/assets/index-D8gUIVGP.js y retirar webapp_staging/.
+- Ejecutar /update en el bot real y validar en producción las Secciones 34, 35 (con correcciones de Sección 40) y 36.
+============================================================================================
+

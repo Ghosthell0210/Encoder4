@@ -7,7 +7,9 @@ import contextlib
 import logging
 import math
 import os
+import posixpath
 import shutil
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -20,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 _MAX_SANE_CGROUP_BYTES = 1 << 45
 _MIN_SANE_CGROUP_BYTES = 128 * 1024 * 1024
+_DEFAULT_STORAGE_CACHE_TTL_SEC = 30.0
+_ERROR_STORAGE_CACHE_TTL_SEC = 5.0
+_STORAGE_CACHE_LOCK = threading.Lock()
+_STORAGE_CACHE: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
 
 
 @dataclass(slots=True)
@@ -71,9 +77,17 @@ class OwnerTelemetry:
     bot_disk_limit_bytes: int | None = None
     bot_disk_limit_source: str = "unavailable"
     bot_disk_error: str | None = None
+    bot_disk_cached: bool = False
+    bot_disk_age_sec: float = 0.0
 
 
 _CPU_PRIMED = False
+
+
+def reset_bot_storage_cache() -> None:
+    """Limpia la caché TTL de escaneo de almacenamiento del bot."""
+    with _STORAGE_CACHE_LOCK:
+        _STORAGE_CACHE.clear()
 
 
 def _read_cgroup_inactive_file_bytes(stat_path: Path, keys: tuple[str, ...]) -> int:
@@ -98,60 +112,199 @@ def _read_cgroup_inactive_file_bytes(stat_path: Path, keys: tuple[str, ...]) -> 
     return 0
 
 
+def _normalize_cgroup_posix_path(raw: str) -> str | None:
+    cleaned = str(raw or "").strip()
+    if not cleaned.startswith("/"):
+        return None
+    norm = posixpath.normpath(cleaned)
+    if not norm.startswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if any(p == ".." for p in parts):
+        return None
+    return norm
+
+
+def _resolve_relative_cgroup_subpath(mount_root: str, cgroup_path: str) -> str | None:
+    """Calcula la ruta relativa del proceso dentro del montaje cgroup o None si no es verificable."""
+    m_root = _normalize_cgroup_posix_path(mount_root)
+    cg_path = _normalize_cgroup_posix_path(cgroup_path)
+    if m_root is None or cg_path is None:
+        return None
+    if cg_path == "/" or cg_path == m_root:
+        return ""
+    if m_root == "/":
+        return cg_path.lstrip("/")
+    prefix = m_root.rstrip("/") + "/"
+    if cg_path.startswith(prefix):
+        return cg_path[len(prefix) :]
+    return None
+
+
+def _parse_proc_cgroup(proc_cgroup_path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    content = proc_cgroup_path.read_text(encoding="utf-8")
+    for line in content.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hier_id, controllers, cg_path = parts
+        if hier_id == "0" and controllers == "":
+            result["v2"] = cg_path.strip()
+        elif "memory" in [c.strip() for c in controllers.split(",") if c.strip()]:
+            result["v1"] = cg_path.strip()
+    return result
+
+
+def _parse_proc_mountinfo(mountinfo_path: Path) -> dict[str, tuple[str, str]]:
+    mounts: dict[str, tuple[str, str]] = {}
+    content = mountinfo_path.read_text(encoding="utf-8")
+    for line in content.splitlines():
+        if " - " not in line:
+            continue
+        left_raw, right_raw = line.split(" - ", 1)
+        left = left_raw.split()
+        right = right_raw.split()
+        if len(left) < 5 or len(right) < 3:
+            continue
+        mount_root = left[3]
+        mount_point = left[4]
+        fstype = right[0]
+        super_opts = {opt.strip() for opt in right[2].split(",") if opt.strip()}
+        if fstype == "cgroup2" and "v2" not in mounts:
+            mounts["v2"] = (mount_root, mount_point)
+        elif fstype == "cgroup" and "memory" in super_opts and "v1" not in mounts:
+            mounts["v1"] = (mount_root, mount_point)
+    return mounts
+
+
+def _resolve_effective_cgroup_dir(
+    *,
+    cgroup_root: Path | None = None,
+    proc_cgroup_path: Path | None = None,
+    mountinfo_path: Path | None = None,
+) -> tuple[str | None, Path | None, str]:
+    """Resuelve (versión, directorio_cgroup_del_proceso, motivo_si_falla) sin caer en la raíz del host."""
+    # Si un test pasa cgroup_root explícito sin archivos proc, usar ese directorio sintético directo.
+    if cgroup_root is not None and proc_cgroup_path is None and mountinfo_path is None:
+        cg_override = Path(cgroup_root)
+        if (cg_override / "memory.current").is_file() or (cg_override / "memory.max").is_file():
+            return "v2", cg_override, ""
+        if (cg_override / "memory").is_dir():
+            return "v1", cg_override / "memory", ""
+        return None, None, "cgroup_override_sin_archivos"
+
+    p_cg = Path(proc_cgroup_path) if proc_cgroup_path is not None else Path("/proc/self/cgroup")
+    p_mi = Path(mountinfo_path) if mountinfo_path is not None else Path("/proc/self/mountinfo")
+    try:
+        cg_entries = _parse_proc_cgroup(p_cg)
+    except OSError as exc:
+        logger.warning("No se pudo leer %s para resolver cgroup del proceso: %s", p_cg, exc)
+        return None, None, "proc_cgroup_ilegible"
+    try:
+        mounts = _parse_proc_mountinfo(p_mi)
+    except OSError as exc:
+        logger.warning("No se pudo leer %s para resolver montaje cgroup: %s", p_mi, exc)
+        return None, None, "mountinfo_ilegible"
+
+    for version in ("v2", "v1"):
+        cg_path = cg_entries.get(version)
+        mount_info = mounts.get(version)
+        if not cg_path or not mount_info:
+            continue
+        mount_root, mount_point = mount_info
+        sub = _resolve_relative_cgroup_subpath(mount_root, cg_path)
+        if sub is None:
+            logger.warning(
+                "No se pudo mapear cgroup %s (%s) dentro de mount_root=%s; se evita leer la raíz del host.",
+                version,
+                cg_path,
+                mount_root,
+            )
+            return None, None, "cgroup_mount_mismatch"
+        if cgroup_root is not None:
+            base = Path(cgroup_root) if version == "v2" else (Path(cgroup_root) / "memory")
+        else:
+            base = Path(mount_point)
+        try:
+            base_resolved = base.resolve()
+            target = (base / sub).resolve() if sub else base_resolved
+        except OSError as exc:
+            logger.warning("No se pudo resolver directorio cgroup (%s/%s): %s", base, sub, exc)
+            return None, None, "cgroup_resolve_error"
+        if target != base_resolved and base_resolved not in target.parents:
+            logger.warning("Ruta cgroup fuera del montaje esperado (%s -> %s); descartada.", base_resolved, target)
+            return None, None, "cgroup_path_escape"
+        if target.is_dir():
+            return version, target, ""
+        logger.warning(
+            "Directorio cgroup efectivo (%s) no existe o no es accesible; se evita leer la raíz del host.",
+            target,
+        )
+        return None, None, "cgroup_dir_inaccesible"
+
+    logger.warning("No se detectó entrada cgroup de memoria válida en %s / %s.", p_cg, p_mi)
+    return None, None, "cgroup_no_detectado"
+
+
 def read_container_ram_metrics(
     *,
     config: Any = None,
     cgroup_root: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    proc_cgroup_path: Path | None = None,
+    mountinfo_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Lee consumo RAM del contenedor (cgroup v2/v1) y límite asignado sin mezclar RAM física del host."""
-    cg_root = Path(cgroup_root) if cgroup_root is not None else Path("/sys/fs/cgroup")
+    """Lee consumo RAM del contenedor (cgroup v2/v1 resuelto vía proc) y límite asignado sin mezclar RAM física del host."""
     env = environ if environ is not None else os.environ
+    cg_version, cg_dir, cg_reason = _resolve_effective_cgroup_dir(
+        cgroup_root=cgroup_root,
+        proc_cgroup_path=proc_cgroup_path,
+        mountinfo_path=mountinfo_path,
+    )
 
     used_bytes: int | None = None
     used_source = "unavailable"
-
-    v2_cur = cg_root / "memory.current"
-    v1_cur = cg_root / "memory" / "memory.usage_in_bytes"
-    if v2_cur.is_file():
-        try:
-            raw_val = int(v2_cur.read_text(encoding="utf-8").strip())
-            if raw_val >= 0:
-                inactive = _read_cgroup_inactive_file_bytes(cg_root / "memory.stat", ("inactive_file",))
-                used_bytes = max(0, raw_val - inactive) if inactive <= raw_val else raw_val
-                used_source = "cgroup_v2"
-        except (OSError, ValueError) as exc:
-            logger.warning("No se pudo leer consumo RAM cgroup v2 (%s): %s", v2_cur, exc)
-    elif v1_cur.is_file():
-        try:
-            raw_val = int(v1_cur.read_text(encoding="utf-8").strip())
-            if raw_val >= 0:
-                inactive = _read_cgroup_inactive_file_bytes(
-                    cg_root / "memory" / "memory.stat",
-                    ("total_inactive_file", "inactive_file"),
-                )
-                used_bytes = max(0, raw_val - inactive) if inactive <= raw_val else raw_val
-                used_source = "cgroup_v1"
-        except (OSError, ValueError) as exc:
-            logger.warning("No se pudo leer consumo RAM cgroup v1 (%s): %s", v1_cur, exc)
-
     limit_bytes: int | None = None
     limit_source = "unavailable"
 
-    v2_max = cg_root / "memory.max"
-    if v2_max.is_file():
-        try:
-            raw_max = v2_max.read_text(encoding="utf-8").strip()
-            if raw_max and raw_max != "max":
-                parsed_max = int(raw_max)
-                if _MIN_SANE_CGROUP_BYTES <= parsed_max < _MAX_SANE_CGROUP_BYTES:
-                    limit_bytes = parsed_max
-                    limit_source = "cgroup_v2"
-        except (OSError, ValueError) as exc:
-            logger.warning("No se pudo leer límite RAM cgroup v2 (%s): %s", v2_max, exc)
-
-    if limit_bytes is None:
-        v1_max = cg_root / "memory" / "memory.limit_in_bytes"
+    if cg_version == "v2" and cg_dir is not None:
+        v2_cur = cg_dir / "memory.current"
+        if v2_cur.is_file():
+            try:
+                raw_val = int(v2_cur.read_text(encoding="utf-8").strip())
+                if raw_val >= 0:
+                    inactive = _read_cgroup_inactive_file_bytes(cg_dir / "memory.stat", ("inactive_file",))
+                    used_bytes = max(0, raw_val - inactive) if inactive <= raw_val else raw_val
+                    used_source = "cgroup_v2"
+            except (OSError, ValueError) as exc:
+                logger.warning("No se pudo leer consumo RAM cgroup v2 (%s): %s", v2_cur, exc)
+        v2_max = cg_dir / "memory.max"
+        if v2_max.is_file():
+            try:
+                raw_max = v2_max.read_text(encoding="utf-8").strip()
+                if raw_max and raw_max != "max":
+                    parsed_max = int(raw_max)
+                    if _MIN_SANE_CGROUP_BYTES <= parsed_max < _MAX_SANE_CGROUP_BYTES:
+                        limit_bytes = parsed_max
+                        limit_source = "cgroup_v2"
+            except (OSError, ValueError) as exc:
+                logger.warning("No se pudo leer límite RAM cgroup v2 (%s): %s", v2_max, exc)
+    elif cg_version == "v1" and cg_dir is not None:
+        v1_cur = cg_dir / "memory.usage_in_bytes"
+        if v1_cur.is_file():
+            try:
+                raw_val = int(v1_cur.read_text(encoding="utf-8").strip())
+                if raw_val >= 0:
+                    inactive = _read_cgroup_inactive_file_bytes(
+                        cg_dir / "memory.stat",
+                        ("total_inactive_file", "inactive_file"),
+                    )
+                    used_bytes = max(0, raw_val - inactive) if inactive <= raw_val else raw_val
+                    used_source = "cgroup_v1"
+            except (OSError, ValueError) as exc:
+                logger.warning("No se pudo leer consumo RAM cgroup v1 (%s): %s", v1_cur, exc)
+        v1_max = cg_dir / "memory.limit_in_bytes"
         if v1_max.is_file():
             try:
                 parsed_max = int(v1_max.read_text(encoding="utf-8").strip())
@@ -160,6 +313,8 @@ def read_container_ram_metrics(
                     limit_source = "cgroup_v1"
             except (OSError, ValueError) as exc:
                 logger.warning("No se pudo leer límite RAM cgroup v1 (%s): %s", v1_max, exc)
+    elif cg_reason:
+        logger.debug("Consumo RAM de contenedor no disponible (%s).", cg_reason)
 
     if limit_bytes is None:
         srv_mem_raw = str(env.get("SERVER_MEMORY", "") or "").strip()
@@ -187,25 +342,49 @@ def read_container_ram_metrics(
     }
 
 
-def deduplicate_storage_roots(paths: list[Path | str | None]) -> list[Path]:
-    """Resuelve rutas candidatas y elimina subdirectorios anidados para evitar doble conteo."""
-    unique: list[Path] = []
+def _filter_and_deduplicate_storage_roots(paths: list[Path | str | None]) -> tuple[list[Path], list[Path]]:
+    """Excluye raíces symlink (y descendientes léxicos de estas) antes de resolver y deduplicar."""
+    raw_entries: list[Path] = []
     for raw in paths:
         if raw is None or str(raw).strip() == "":
             continue
+        raw_entries.append(Path(os.path.normpath(os.path.abspath(str(raw)))))
+
+    symlink_roots: list[Path] = []
+    for p in raw_entries:
         try:
-            resolved = Path(raw).resolve()
+            if os.path.islink(p):
+                if p not in symlink_roots:
+                    symlink_roots.append(p)
+                logger.warning("Raíz de almacenamiento symlink excluida sin seguir destino: %s", p)
         except OSError as exc:
-            logger.warning("No se pudo resolver ruta de almacenamiento (%s): %s", raw, exc)
+            logger.warning("No se pudo comprobar si la ruta es symlink (%s): %s", p, exc)
+
+    unique: list[Path] = []
+    for p in raw_entries:
+        if any(p == sr or sr in p.parents for sr in symlink_roots):
+            if p not in symlink_roots:
+                logger.warning("Subruta bajo raíz symlink excluida sin seguir destino: %s", p)
+            continue
+        try:
+            resolved = p.resolve()
+        except OSError as exc:
+            logger.warning("No se pudo resolver ruta de almacenamiento (%s): %s", p, exc)
             continue
         if resolved not in unique:
             unique.append(resolved)
 
     top_dirs: list[Path] = []
-    for cand in sorted(unique, key=lambda p: len(p.parts)):
+    for cand in sorted(unique, key=lambda item: len(item.parts)):
         if any(cand == parent or parent in cand.parents for parent in top_dirs):
             continue
         top_dirs.append(cand)
+    return top_dirs, symlink_roots
+
+
+def deduplicate_storage_roots(paths: list[Path | str | None]) -> list[Path]:
+    """Resuelve rutas candidatas seguras (sin raíces symlink) y elimina subdirectorios anidados."""
+    top_dirs, _ = _filter_and_deduplicate_storage_roots(paths)
     return top_dirs
 
 
@@ -219,6 +398,9 @@ def _scan_path_bytes_checked(path: Path) -> tuple[int, int, str | None]:
         logger.warning("Error accediendo a ruta de almacenamiento (%s): %s", path, exc)
         return 0, 1, str(exc)
 
+    if os.path.islink(path):
+        logger.warning("Enlace simbólico omitido en escaneo de almacenamiento: %s", path)
+        return 0, 0, None
     if not os.path.isdir(path):
         return int(st.st_size), 0, None
 
@@ -249,11 +431,35 @@ def _scan_path_bytes_checked(path: Path) -> tuple[int, int, str | None]:
     return total, errors, first_err
 
 
+def _compute_bot_disk_quota(config: Any, environ: Mapping[str, str]) -> tuple[int | None, str]:
+    quota_bytes: int | None = None
+    quota_source = "unavailable"
+    srv_disk_raw = str(environ.get("SERVER_DISK", "") or "").strip()
+    if srv_disk_raw:
+        try:
+            mib = float(srv_disk_raw)
+            if math.isfinite(mib) and mib >= 128.0:
+                quota_bytes = int(round(mib * 1024 * 1024))
+                quota_source = "env_server_disk"
+        except ValueError as exc:
+            logger.warning("SERVER_DISK inválido (%r): %s", srv_disk_raw, exc)
+
+    if quota_bytes is None and config is not None:
+        disk_mode = str(getattr(config, "disk_limit_mode", "auto") or "auto").strip().lower()
+        max_disk_gb = float(getattr(config, "max_disk_gb", 0.0) or 0.0)
+        if disk_mode == "manual" and math.isfinite(max_disk_gb) and max_disk_gb > 0:
+            quota_bytes = int(round(max_disk_gb * (1024**3)))
+            quota_source = "config_manual"
+
+    return quota_bytes, quota_source
+
+
 def measure_bot_storage_metrics(
     *,
     config: Any = None,
     storage_paths: list[Path | str | None] | None = None,
     environ: Mapping[str, str] | None = None,
+    cache_ttl_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Mide almacenamiento ocupado por la instancia completa del bot y cuota real si existe."""
     env = environ if environ is not None else os.environ
@@ -272,15 +478,35 @@ def measure_bot_storage_metrics(
     else:
         raw_candidates = []
 
-    roots = deduplicate_storage_roots(raw_candidates)
+    quota_bytes, quota_source = _compute_bot_disk_quota(config, env)
+    ttl = max(0.0, float(cache_ttl_sec or 0.0))
+    cache_key = tuple(os.path.normpath(os.path.abspath(str(p))) for p in raw_candidates if p is not None and str(p).strip() != "")
+    now_mono = time.monotonic()
+
+    if ttl > 0.0:
+        with _STORAGE_CACHE_LOCK:
+            cached_entry = _STORAGE_CACHE.get(cache_key)
+            if cached_entry is not None:
+                cached_ts, cached_scan = cached_entry
+                age_sec = max(0.0, now_mono - cached_ts)
+                eff_ttl = min(ttl, _ERROR_STORAGE_CACHE_TTL_SEC) if cached_scan.get("bot_disk_error") else ttl
+                if age_sec < eff_ttl:
+                    return {
+                        "bot_disk_used_bytes": cached_scan["bot_disk_used_bytes"],
+                        "bot_disk_limit_bytes": quota_bytes,
+                        "bot_disk_limit_source": quota_source,
+                        "bot_disk_error": cached_scan["bot_disk_error"],
+                        "bot_disk_cached": True,
+                        "bot_disk_age_sec": round(age_sec, 1),
+                    }
+
+    roots, symlink_roots = _filter_and_deduplicate_storage_roots(raw_candidates)
     total_used = 0
     total_errors = 0
     first_error: str | None = None
     readable_roots = 0
 
     for root in roots:
-        if root.is_symlink():
-            continue
         root_bytes, root_errs, root_err_msg = _scan_path_bytes_checked(root)
         total_used += root_bytes
         if root_errs == 0 and root.exists():
@@ -291,43 +517,40 @@ def measure_bot_storage_metrics(
         if first_error is None and root_err_msg:
             first_error = root_err_msg
 
-    if not roots:
+    if not roots and symlink_roots:
         bot_disk_used_bytes: int | None = None
-        bot_disk_error: str | None = "sin_rutas_configuradas"
+        bot_disk_error: str | None = f"raíces symlink excluidas ({len(symlink_roots)})"
+    elif not roots:
+        bot_disk_used_bytes = None
+        bot_disk_error = "sin_rutas_configuradas"
     elif total_errors > 0 and readable_roots == 0:
         bot_disk_used_bytes = None
         bot_disk_error = first_error or "error_lectura_almacenamiento"
     elif total_errors > 0:
         bot_disk_used_bytes = total_used
         bot_disk_error = f"lectura parcial ({total_errors} entrada(s) inaccesibles)"
+    elif symlink_roots:
+        bot_disk_used_bytes = total_used
+        bot_disk_error = f"raíz symlink excluida ({len(symlink_roots)})"
     else:
         bot_disk_used_bytes = total_used
         bot_disk_error = None
 
-    quota_bytes: int | None = None
-    quota_source = "unavailable"
-    srv_disk_raw = str(env.get("SERVER_DISK", "") or "").strip()
-    if srv_disk_raw:
-        try:
-            mib = float(srv_disk_raw)
-            if math.isfinite(mib) and mib >= 128.0:
-                quota_bytes = int(round(mib * 1024 * 1024))
-                quota_source = "env_server_disk"
-        except ValueError as exc:
-            logger.warning("SERVER_DISK inválido (%r): %s", srv_disk_raw, exc)
-
-    if quota_bytes is None and config is not None:
-        disk_mode = str(getattr(config, "disk_limit_mode", "auto") or "auto").strip().lower()
-        max_disk_gb = float(getattr(config, "max_disk_gb", 0.0) or 0.0)
-        if disk_mode == "manual" and math.isfinite(max_disk_gb) and max_disk_gb > 0:
-            quota_bytes = int(round(max_disk_gb * (1024**3)))
-            quota_source = "config_manual"
+    scan_result = {
+        "bot_disk_used_bytes": bot_disk_used_bytes,
+        "bot_disk_error": bot_disk_error,
+    }
+    if ttl > 0.0:
+        with _STORAGE_CACHE_LOCK:
+            _STORAGE_CACHE[cache_key] = (now_mono, scan_result)
 
     return {
         "bot_disk_used_bytes": bot_disk_used_bytes,
         "bot_disk_limit_bytes": quota_bytes,
         "bot_disk_limit_source": quota_source,
         "bot_disk_error": bot_disk_error,
+        "bot_disk_cached": False,
+        "bot_disk_age_sec": 0.0,
     }
 
 
@@ -338,6 +561,9 @@ def quick_owner_telemetry(
     config: Any = None,
     cgroup_root: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    proc_cgroup_path: Path | None = None,
+    mountinfo_path: Path | None = None,
+    storage_cache_ttl_sec: float = _DEFAULT_STORAGE_CACHE_TTL_SEC,
 ) -> OwnerTelemetry:
     """Captura telemetría instantánea (host legacy + métricas reales de contenedor/bot)."""
     global _CPU_PRIMED
@@ -384,9 +610,20 @@ def quick_owner_telemetry(
     except OSError as exc:
         logger.debug("No se pudo leer statvfs en %s: %s", work_dir, exc)
 
-    ram_metrics = read_container_ram_metrics(config=config, cgroup_root=cgroup_root, environ=environ)
+    ram_metrics = read_container_ram_metrics(
+        config=config,
+        cgroup_root=cgroup_root,
+        environ=environ,
+        proc_cgroup_path=proc_cgroup_path,
+        mountinfo_path=mountinfo_path,
+    )
     storage_paths = None if config is not None else [work_dir]
-    disk_metrics = measure_bot_storage_metrics(config=config, storage_paths=storage_paths, environ=environ)
+    disk_metrics = measure_bot_storage_metrics(
+        config=config,
+        storage_paths=storage_paths,
+        environ=environ,
+        cache_ttl_sec=storage_cache_ttl_sec,
+    )
 
     return OwnerTelemetry(
         cpu_pct=round(max(0.0, host_cpu), 1),
@@ -405,6 +642,8 @@ def quick_owner_telemetry(
         bot_disk_limit_bytes=disk_metrics["bot_disk_limit_bytes"],
         bot_disk_limit_source=disk_metrics["bot_disk_limit_source"],
         bot_disk_error=disk_metrics["bot_disk_error"],
+        bot_disk_cached=bool(disk_metrics["bot_disk_cached"]),
+        bot_disk_age_sec=float(disk_metrics["bot_disk_age_sec"]),
     )
 
 

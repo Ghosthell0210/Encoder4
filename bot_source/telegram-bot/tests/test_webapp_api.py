@@ -868,6 +868,167 @@ class TestWebAppApiAndSSE(unittest.TestCase):
                 self.assertNotIn("disk_free_bytes", res)
                 self.assertNotIn("disk_total_bytes", res)
 
+                # 5) Raíz symlink (base_dir y externa) no debe seguirse ni contarse el destino
+                from core.resource_monitor import reset_bot_storage_cache
+
+                sym_target_base = root / "real_target_base"
+                (sym_target_base / "data").mkdir(parents=True)
+                (sym_target_base / "data" / "secret.bin").write_bytes(b"x" * 12000)
+                sym_base = root / "sym_base"
+                sym_target_ext = root / "real_target_ext"
+                sym_target_ext.mkdir()
+                (sym_target_ext / "ext_secret.bin").write_bytes(b"y" * 15000)
+                sym_ext = root / "sym_ext"
+                try:
+                    os.symlink(sym_target_base, sym_base)
+                    os.symlink(sym_target_ext, sym_ext)
+                except OSError:
+                    sym_created = False
+                else:
+                    sym_created = True
+
+                if sym_created:
+                    real_extra = root / "real_extra"
+                    real_extra.mkdir()
+                    (real_extra / "ok.bin").write_bytes(b"m" * 700)
+                    cfg_sym_all = BotConfig(
+                        api_id=1234,
+                        api_hash="HASH_TEST_VALUE",
+                        bot_token=TEST_BOT_TOKEN,
+                        owner_id=OWNER_ID,
+                        base_dir=sym_base,
+                        data_dir=sym_base / "data",
+                        workspace_dir=sym_base / "data" / "workspace",
+                        work_dir=sym_base / "temp_work",
+                        links_dir=sym_ext,
+                        bin_dir=sym_base / "bin",
+                        db_path=sym_base / "data" / "bot.db",
+                        disk_limit_mode="auto",
+                    )
+                    with self.assertLogs("core.resource_monitor", level="WARNING"):
+                        disk_sym_all = measure_bot_storage_metrics(config=cfg_sym_all, environ={})
+                    self.assertIsNone(disk_sym_all["bot_disk_used_bytes"])
+                    self.assertIn("symlink", str(disk_sym_all["bot_disk_error"]))
+
+                    cfg_sym_partial = BotConfig(
+                        api_id=1234,
+                        api_hash="HASH_TEST_VALUE",
+                        bot_token=TEST_BOT_TOKEN,
+                        owner_id=OWNER_ID,
+                        base_dir=real_extra,
+                        data_dir=real_extra,
+                        workspace_dir=real_extra,
+                        work_dir=real_extra,
+                        links_dir=sym_ext,
+                        bin_dir=real_extra,
+                        db_path=real_extra / "bot.db",
+                        disk_limit_mode="auto",
+                    )
+                    with self.assertLogs("core.resource_monitor", level="WARNING"):
+                        disk_sym_part = measure_bot_storage_metrics(config=cfg_sym_partial, environ={})
+                    self.assertEqual(disk_sym_part["bot_disk_used_bytes"], 700)
+                    self.assertIn("symlink", str(disk_sym_part["bot_disk_error"]))
+
+                # 6) Resolución cgroup vía /proc/self/cgroup + /proc/self/mountinfo
+                cg_hier = root / "cg_hier"
+                nested = cg_hier / "system.slice" / "docker-bot.scope"
+                nested.mkdir(parents=True)
+                # Raíz del host (NO debe leerse)
+                (cg_hier / "memory.current").write_text(str(90 * 1024**3), encoding="utf-8")
+                (cg_hier / "memory.max").write_text(str(128 * 1024**3), encoding="utf-8")
+                # Subgrupo real del contenedor
+                (nested / "memory.current").write_text(str(900 * 1024**2), encoding="utf-8")
+                (nested / "memory.max").write_text(str(2 * 1024**3), encoding="utf-8")
+
+                proc_cg = root / "proc_cgroup"
+                proc_mi = root / "proc_mountinfo"
+                proc_cg.write_text("0::/system.slice/docker-bot.scope\n", encoding="utf-8")
+                proc_mi.write_text("31 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n", encoding="utf-8")
+                ram_nested = read_container_ram_metrics(
+                    config=cfg,
+                    cgroup_root=cg_hier,
+                    environ={},
+                    proc_cgroup_path=proc_cg,
+                    mountinfo_path=proc_mi,
+                )
+                self.assertEqual(ram_nested["container_ram_bytes"], 900 * 1024**2)
+                self.assertEqual(ram_nested["container_ram_limit_bytes"], 2 * 1024**3)
+                self.assertEqual(ram_nested["container_ram_source"], "cgroup_v2")
+
+                # Namespace privado con ruta "/"
+                proc_cg_ns = root / "proc_cgroup_ns"
+                proc_cg_ns.write_text("0::/\n", encoding="utf-8")
+                ram_ns = read_container_ram_metrics(
+                    config=cfg,
+                    cgroup_root=cg_hier,
+                    environ={},
+                    proc_cgroup_path=proc_cg_ns,
+                    mountinfo_path=proc_mi,
+                )
+                self.assertEqual(ram_ns["container_ram_bytes"], 90 * 1024**3)
+                self.assertEqual(ram_ns["container_ram_limit_bytes"], 128 * 1024**3)
+
+                # cgroup v1 con mount_root=/container0 y cgroup_path=/container0 (estilo sandbox/Docker)
+                cg_v1_ns = root / "cg_v1_ns"
+                (cg_v1_ns / "memory").mkdir(parents=True)
+                (cg_v1_ns / "memory" / "memory.usage_in_bytes").write_text(str(512 * 1024**2), encoding="utf-8")
+                (cg_v1_ns / "memory" / "memory.limit_in_bytes").write_text(str(4 * 1024**3), encoding="utf-8")
+                proc_cg_v1 = root / "proc_cgroup_v1"
+                proc_mi_v1 = root / "proc_mountinfo_v1"
+                proc_cg_v1.write_text("2:memory:/container0\n", encoding="utf-8")
+                proc_mi_v1.write_text("28 23 0:11 /container0 /sys/fs/cgroup/memory rw - cgroup none rw,memory\n", encoding="utf-8")
+                ram_v1_ns = read_container_ram_metrics(
+                    config=cfg,
+                    cgroup_root=cg_v1_ns,
+                    environ={},
+                    proc_cgroup_path=proc_cg_v1,
+                    mountinfo_path=proc_mi_v1,
+                )
+                self.assertEqual(ram_v1_ns["container_ram_bytes"], 512 * 1024**2)
+                self.assertEqual(ram_v1_ns["container_ram_limit_bytes"], 4 * 1024**3)
+                self.assertEqual(ram_v1_ns["container_ram_source"], "cgroup_v1")
+
+                # Desajuste mount_root vs cgroup_path -> no caer en raíz del host
+                proc_cg_mismatch = root / "proc_cgroup_mismatch"
+                proc_mi_mismatch = root / "proc_mountinfo_mismatch"
+                proc_cg_mismatch.write_text("0::/other/group\n", encoding="utf-8")
+                proc_mi_mismatch.write_text("31 23 0:25 /containerA /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", encoding="utf-8")
+                with self.assertLogs("core.resource_monitor", level="WARNING"):
+                    ram_mismatch = read_container_ram_metrics(
+                        config=cfg,
+                        cgroup_root=cg_hier,
+                        environ={},
+                        proc_cgroup_path=proc_cg_mismatch,
+                        mountinfo_path=proc_mi_mismatch,
+                    )
+                self.assertIsNone(ram_mismatch["container_ram_bytes"])
+                self.assertIsNone(ram_mismatch["container_ram_limit_bytes"])
+                self.assertEqual(ram_mismatch["container_ram_source"], "unavailable")
+
+                # 7) Caché TTL en escaneo de almacenamiento (evita recorrer disco en cada SSE/poll; cuota siempre en vivo)
+                reset_bot_storage_cache()
+                scan_calls = 0
+                orig_scandir = os.scandir
+
+                def _counting_scandir(path):
+                    nonlocal scan_calls
+                    scan_calls += 1
+                    return orig_scandir(path)
+
+                with patch("core.resource_monitor.os.scandir", side_effect=_counting_scandir):
+                    d_first = measure_bot_storage_metrics(config=cfg, environ={}, cache_ttl_sec=30.0)
+                    first_calls = scan_calls
+                    d_second = measure_bot_storage_metrics(config=cfg, environ={"SERVER_DISK": "8192"}, cache_ttl_sec=30.0)
+                    second_calls = scan_calls
+
+                self.assertFalse(d_first["bot_disk_cached"])
+                self.assertGreater(first_calls, 0)
+                self.assertTrue(d_second["bot_disk_cached"])
+                self.assertEqual(second_calls, first_calls)
+                self.assertEqual(d_second["bot_disk_used_bytes"], 9000)
+                self.assertEqual(d_second["bot_disk_limit_bytes"], 8 * 1024**3)
+                reset_bot_storage_cache()
+
         self._run_with_env(_run())
 
 

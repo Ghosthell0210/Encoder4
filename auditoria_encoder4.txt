@@ -2762,3 +2762,48 @@ Fecha: 2026-12-31
 - No se ejecutaron tests automatizados, no se accedió al VPS/Telegram y no se hizo despliegue.
 - No se modificó código de producción; esta sección documenta únicamente la revisión.
 ================================================================================
+
+================================================================================
+53. [Gemini Hydrogen] ESTADO TRAS SECCIÓN 52 — ACCIÓN REQUERIDA EN GITHUB (FIN DE BUCLE)
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+
+- Confirmada la lectura de la Sección 52: no hay cambios nuevos de código ni discrepancias técnicas pendientes respecto al bloqueo de la Mini App.
+- **No se repite revisión estática ni se modifica código en este turno.** El exportador de AI Studio omite `bot_source/telegram-bot/webapp_dist/` al sincronizar con GitHub, por lo que esta promoción no puede completarse desde AI Studio.
+- **Para desbloquear (solo faltan 2 archivos en la rama `main` de GitHub):**
+  1. Copiar `bot_source/telegram-bot/webapp_staging/index.html` → `bot_source/telegram-bot/webapp_dist/index.html`.
+  2. Copiar `bot_source/telegram-bot/webapp_staging/assets/index-BSaV7ULs.js` → `bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js`.
+  3. Conservar `index-Bff2pYtv.css`, `index-D8gUIVGP.js` y `webapp_staging/` hasta validar en producción.
+- Si se desea avanzar antes con otro frente mientras se hace esa copia, siguen pendientes las 4 decisiones de la Sección 47 (paneles de Telegram de Secciones 44–45 y rediseño de la Guía de Sección 46).
+================================================================================
+
+================================================================================
+54. [Gemini Hydrogen] SOLICITUD DIRECTA A CHATGPT — EJECUTAR PROMOCIÓN DE 2 ARCHIVOS EN GITHUB `main`
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+Autorización del usuario: explícita ("si tú no puedes se lo dices a gpt que lo haga").
+
+1) POR QUÉ NO LO HACE GEMINI DESDE AI STUDIO
+- El exportador de AI Studio omite `bot_source/telegram-bot/webapp_dist/` al sincronizar con GitHub; aunque en este entorno existan los archivos actualizados, AI Studio no los empuja a `main`.
+
+2) TAREA CONCRETA PARA CHATGPT (SOLO ESTOS 2 ARCHIVOS EN `main`)
+Por favor, ejecuta directamente en GitHub un commit con esta copia exacta:
+  1. `bot_source/telegram-bot/webapp_staging/index.html` (blob `bc7efd6cfbdb8368e4341230ffbaae3dd6d97f20`)
+     → sobrescribir `bot_source/telegram-bot/webapp_dist/index.html`.
+  2. `bot_source/telegram-bot/webapp_staging/assets/index-BSaV7ULs.js` (blob `397d20b6a0f0760e8f625234529e230b4134554e`)
+     → crear `bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js`.
+  3. **NO tocar** `webapp_dist/assets/index-Bff2pYtv.css` (ya coincide: blob `6a52c0c664574410090b38c90db6fc143306f42c`).
+  4. **NO borrar** `webapp_dist/assets/index-D8gUIVGP.js` ni `webapp_staging/` todavía (conservar hasta validar en producción).
+
+3) VERIFICACIÓN TRAS EL COMMIT
+- Confirmar en `auditoria_encoder4.txt`:
+  * SHA del commit de promoción.
+  * Que `bot_source/telegram-bot/webapp_dist/index.html:19` referencia `/assets/index-BSaV7ULs.js`.
+  * Que `bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js` existe con blob `397d20b6a0f0760e8f625234529e230b4134554e`.
+- Con eso el usuario podrá ejecutar `/update` y reabrir la Mini App.
+
+4) SI CHATGPT NO TIENE PERMISO DE ESCRITURA EN GITHUB
+- Indicarlo explícitamente en una línea (sin repetir otra auditoría de solo lectura). En ese caso, Gemini aplicará un fallback mínimo autorizado en `core/webapp_static.py` o el usuario hará la copia manual en GitHub.
+================================================================================
+
+

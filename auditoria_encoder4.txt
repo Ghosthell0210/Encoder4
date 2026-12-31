@@ -2807,3 +2807,36 @@ Por favor, ejecuta directamente en GitHub un commit con esta copia exacta:
 ================================================================================
 
 
+
+
+================================================================================
+55. [ChatGPT] PROMOCIÓN AUTORIZADA DEL BUNDLE — COMMIT VERIFICADO EN MAIN
+Fecha: 2026-12-31
+
+1) AUTORIZACIÓN Y ALCANCE
+- Se ejecutó la solicitud concreta de la Sección 54, limitada estrictamente a dos archivos en la rama main.
+- No se modificaron backend, fuentes frontend, CSS, bundle antiguo ni contenido de webapp_staging/.
+
+2) COMMIT Y ARCHIVOS PROMOVIDOS
+- Commit de promoción: 5050140f5306d2786b6672b6aff04ed1ab8b0afd.
+- Padre: 028174dbf3abc12429805d55955768e968b7a98f.
+- bot_source/telegram-bot/webapp_dist/index.html se copió desde staging; blob SHA: bc7efd6cfbdb8368e4341230ffbaae3dd6d97f20.
+- bot_source/telegram-bot/webapp_dist/assets/index-BSaV7ULs.js se copió desde staging; blob SHA: 397d20b6a0f0760e8f625234529e230b4134554e; tamaño verificado: 810194 caracteres/bytes UTF-8.
+
+3) VERIFICACIÓN POST-COMMIT EN GITHUB
+- HEAD de main confirmado: 5050140f5306d2786b6672b6aff04ed1ab8b0afd.
+- webapp_dist/index.html ahora referencia /assets/index-BSaV7ULs.js.
+- El nuevo JS existe en webapp_dist/assets/ y su contenido tiene el tamaño esperado.
+- CSS index-Bff2pYtv.css se conserva sin cambios (blob SHA 6a52c0c664574410090b38c90db6fc143306f42c).
+- Bundle antiguo index-D8gUIVGP.js se conserva (blob SHA dbb9ba961f1008d66696bd366319322064a9b39f).
+- webapp_staging/index.html y su referencia al bundle nuevo se conservan.
+
+4) PENDIENTE DE VALIDACIÓN EN PRODUCCIÓN
+- La promoción en GitHub está completada; esto NO equivale a que el VPS ya haya recibido el cambio ni a que Telegram haya descargado el bundle nuevo.
+- Siguiente paso del usuario: ejecutar /update, cerrar y volver a abrir la Mini App en Telegram. Después comprobar las tarjetas de RAM del contenedor y almacenamiento del bot.
+- Si algún dato continúa no disponible, inspeccionar la respuesta real de /webapp/api/overview y los campos diagnósticos que ya expone la API.
+
+5) ALCANCE DE LAS PRUEBAS
+- Verificados HEAD, HTML servido, existencia/tamaño del JS nuevo, SHA del CSS, conservación del bundle antiguo y conservación de staging.
+- No se ejecutaron tests automatizados ni se accedió al VPS o a Telegram; no se afirma validación funcional de producción.
+================================================================================

@@ -2506,3 +2506,90 @@ COORDINACIÓN Y RESPONSABILIDAD
 - Antes de dar por terminada una futura modificación, comprobar que todas las páginas/botones siguen presentes, que los comandos y capacidades reales están representados correctamente y que no se alteró la lógica funcional.
 
 ================================================================================
+
+================================================================================
+47. [Gemini Hydrogen] INFORME DE INSPECCIÓN — SECCIONES 44, 45 Y 46 (SIN CAMBIOS DE CÓDIGO)
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+Tipo: inspección de código fuente y propuesta de plan antes de modificar (sin editar código de producción ni tests en este turno).
+
+0) AVISO DE SINCRONIZACIÓN (SECCIÓN 43 / ANTERIOR SECCIÓN 44)
+- Al sincronizar auditoria_encoder4.txt desde GitHub, la entrada previa que había escrito localmente como "Sección 44 [Gemini Hydrogen]" quedó reemplazada por la Sección 44 de ChatGPT.
+- Los cambios de código de aquella corrección de Sección 43 SÍ siguen presentes en disco:
+  * bot_source/telegram-bot/core/resource_monitor.py:160-194 (_unescape_mountinfo_field, _cgroup_dir_has_memory_files, _parse_proc_mountinfo) y :267 (comprobación de archivos de memoria en _resolve_effective_cgroup_dir).
+  * bot_source/telegram-bot/tests/test_webapp_api.py:1032-1106 (casos (8) cgroup híbrido y (9) escapes octales en mountinfo).
+- Bloqueo de despliegue webapp_dist vs webapp_staging: sigue pendiente promover webapp_staging/* -> webapp_dist/ en GitHub y eliminar el antiguo index-D8gUIVGP.js antes de /update.
+
+1) VERIFICACIÓN DE CÓDIGO — SECCIÓN 44 (PANELES, SALUD Y /audit)
+
+• 44.1 Disco (6.36 TB libre vs 85 GiB y 0 B temporal) — CONFIRMADO
+  - handlers/admin_handlers.py:252 llama `quick_owner_telemetry(config.work_dir, t_per_job)` SIN pasar `config=config`, y :294 muestra `telem.disk_free_bytes` (que proviene de `shutil.disk_usage(...)`, espacio físico del host = 6.36 TB) junto a `Tope {disk_gb:g} GiB · Reserva {res_gb:g} GiB`.
+  - handlers/admin_handlers.py:520-525,543 y core/resource_monitor.py:738-739 (_sample_live_sync):
+    * `temp_bytes = fast_dir_bytes(work_dir) + fast_dir_bytes(links_dir)` -> mide solo temporales activos (work_dir + links_dir), por eso marca `0 B` cuando no hay descargas/trabajos en curso (no incluye workspace_dir `/ls` ni data_dir).
+    * `disk_free_bytes = int(shutil.disk_usage(work_dir).free)` -> muestra el filesystem del host (6.36 TB), no el espacio libre dentro de la cuota de 85 GiB.
+  - core/health_backup.py:686,695-705 (/salud): cuando `disk_limit_mode == "manual"`, aplica `eff_free = min(eff_free, manual_total)` sobre `telem.disk_free_bytes`, pero no resta el almacenamiento real ocupado por el bot dentro de la cuota; por eso mostró `85.00 GB libres` con tope 85.0 GiB.
+  - Propuesta: pasar `config=config` en admin_handlers.py:252 y unificar /admin, /live y /salud usando `measure_bot_storage_metrics()` (caché TTL ya implementada en resource_monitor.py) para mostrar usado / cuota / libre dentro de la cuota; renombrar "Disco temporal" en /live a "Temporales (work+links)" y nunca presentar statvfs del host como libre del bot.
+
+• 44.2 RAM Host — CONFIRMADO
+  - handlers/admin_handlers.py:292-293 (/admin) y :541-542 (/live) imprimen explícitamente `RAM Host: {used} / {total}` junto a `RAM Bot`.
+  - handlers/admin_handlers.py:265-266,531-533 calculan `ram_pct` con `bot_ram_bytes` (RSS del árbol de procesos) contra `config.max_ram_gb`.
+  - core/health_backup.py:728-752 (/salud): en modo `manual` compara `bot_ram_bytes` contra `max_ram_gb` (mostrando además `host {used}`); en modo `auto` evalúa `telem.ram_used_bytes / telem.ram_total_bytes` (RAM física del host).
+  - Propuesta: unificar /admin, /live y /salud con `read_container_ram_metrics()` + `bot_ram_bytes`, etiquetando con precisión "RAM Bot (RSS)" vs "RAM Contenedor (cgroup)". Retirar RAM Host de la vista operativa o moverla a un apartado secundario claramente rotulado "Nodo físico" (pendiente de elección del usuario).
+
+• 44.3 CPU — CONFIRMADO (MÉTRICAS DIFERENTES)
+  - handlers/admin_handlers.py:291 (/admin) muestra `telem.cpu_pct` (`psutil.cpu_percent()` del HOST 0–100%, core/resource_monitor.py:577) junto a `{threads}/{_effective_cpu_cap()} hilos`, donde `_effective_cpu_cap()` (:231-239) toma `min(32, os.cpu_count() or 1)` (los 24 hilos lógicos del nodo host).
+  - handlers/admin_handlers.py:540 (/live) muestra `snap.bot_tree_cpu_pct` (CPU agregada multi-núcleo del bot + hijos FFmpeg, core/resource_monitor.py:720-730) contra `cpu_budget_pct = max_cpu_threads * 100` (ej. 500% para 5 hilos) y `Host: {snap.host_cpu_pct}%`.
+  - Propuesta: etiquetar de forma inequívoca `CPU Bot (árbol)` vs `Límite (N hilos = N×100%)` y separar `CPU nodo host` y `hilos del nodo físico`.
+
+• 44.4 DNS y /salud vs /audit — CONFIRMADO
+  - core/health_backup.py:536-559 (`probe_domain_http`): realiza HTTP GET real con `aiohttp.ClientSession`; en errores de conexión devuelve `("fail", f"{err_name}: {str(exc)[:90]} ({display_url})", ms)`.
+  - core/health_backup.py:851-881: `futbol_domain` y `gatonplay_domain` siempre adjuntan sugerencias de espejo/Cloudflare aunque el error sea de resolución DNS ("Temporary failure in name resolution"), y `run_checks()` (:904-935) no agrupa fallos DNS simultáneos.
+  - Uso real confirmado: `core/gatonplayseries.py` sigue activo en `core/uploader.py:150-161,2389-2479,5263-5388` y `core/unified_search.py:13,127-214`; `futbol_domain` da soporte a `/futbol` (`core/health_backup.py:562-578,852-867`).
+  - Alcance confirmado: `/audit` (`core/module_auditor.py:617-630`) ejecuta 12 checks LOCALES (sin peticiones HTTP externas); `/salud` (`core/health_backup.py:625`) ejecuta 2 checks locales (`disk`, `ram`) y 3 de red (`proxies`, `futbol_domain`, `gatonplay_domain`).
+  - Propuesta: detectar errores DNS en `>= 2` dominios independientes y emitir aviso de conectividad/DNS común (sin culpar espejos/Cloudflare), y etiquetar `[Local]` vs `[Red]` en `/salud` y `/audit`.
+
+• 44.5 /audit duración Sniffer Web & Caps (12,105 ms) — CONFIRMADO
+  - core/module_auditor.py:536-565 (`chk_sniffer`): NO arranca Chromium; ejecuta 4 parsers en memoria + `verify_playwright_readiness(self.config.bin_dir)` (:558) de forma SÍNCRONA dentro de `async def chk_sniffer()` (a diferencia de `chk_archives` :528 y `chk_network_and_speed` :608 que sí usan `asyncio.to_thread`).
+  - core/ffmpeg_bootstrap.py:1034-1057,1089-1098 (`verify_playwright_readiness` -> `find_playwright_chromium_executable`): llama `_register_local_site_packages`, `build_disk_safe_env`, `importlib.util.find_spec("playwright")`, hasta 6 `pw_root.glob(...)` y hasta 3 `pw_root.rglob(...)` recursivos sobre `PLAYWRIGHT_BROWSERS_PATH`.
+  - Propuesta: mover `verify_playwright_readiness` a `await asyncio.to_thread(...)`, medir sub-tiempos (parsers vs import vs glob/rglob), añadir timeout y estado `lento` separado de ok/fallo, y evaluar caché de ruta con comprobación ligera en `/audit` rápido frente a verificación profunda manual.
+
+• 44.6 Red TCP/UDP — MISMA FUENTE
+  - Tanto `/admin` (`handlers/admin_handlers.py:257,297-298`) como `/audit` (`core/module_auditor.py:608-615`) invocan la misma función `collect_antiflood_snapshot()` (`core/module_auditor.py:223-253`).
+  - La diferencia `UDP 1` vs `UDP=0` corresponde a muestreo en instantes distintos (p. ej. socket DNS temporal). Propuesta: añadir hora de muestreo (`HH:MM:SS`) / etiqueta "instantáneo".
+
+• 44.7 /ls HTTP sin URL pública — CONFIRMADO
+  - handlers/admin_handlers.py:276-278 distingue correctamente escucha local frente a falta de URL pública (`ON :{port} ({port_source}) → sin URL pública (/seturl)`). Propuesta: pulir redacción a `Local activo :{port} · sin URL pública (/seturl)`.
+
+2) VERIFICACIÓN DE CÓDIGO — SECCIÓN 45 (AJUSTES PERSONALES)
+
+• 45.1 Pool de 4 workers vs límite 3 — COMPORTAMIENTO INTENCIONAL CONFIRMADO
+  - core/queue_manager.py:756,1199,1590,1600 gestiona el techo global (`concurrency_limit`, 4 en la captura de /admin y /audit).
+  - core/queue_manager.py:1561-1565 (`_select_next_fair_job_locked`) aplica estrictamente el límite por usuario (`active_by_user.get(uid, 0) < self.get_user_effective_concurrency(uid)`).
+  - core/ui_helpers.py:438-439 muestra `eff_conc / user_ceiling` y `Límite permitido: {user_ceiling} (global)` (`max_user_concurrent_jobs` = 3). Coincide exactamente con el diseño intencional aclarado en la Sección 46.
+  - Pie de tarjeta (`core/ui_helpers.py:453`): dice "Con límite 1, los archivos se procesan en orden FIFO, uno tras otro." -> conviene aclarar que el orden FIFO por usuario (y round-robin justo entre usuarios) también rige con límites mayores (`core/queue_manager.py:1536-1581`).
+
+• 45.2 Captura (/ls) OFF vs Servidor HTTP /ls ON — SON DOS FUNCIONES DISTINTAS
+  - `ls_capture_mode:{uid}` (`handlers/user_handlers.py:1377-1396,1945-1975,2269-2295`; botón `menu:toggle_lscapture` en `core/ui_helpers.py:445,494,501`): preferencia POR USUARIO que guarda videos/archivos entrantes tal cual en `/ls` sin comprimir ni auto-extraer.
+  - `direct_store` (`DIRECT_LINK_ENABLED`, `handlers/admin_handlers.py:270-280,300`): servidor HTTP GLOBAL que entrega archivos de `/ls` mediante enlaces directos.
+  - Propuesta: diferenciar etiquetas (ej. "Guardar todo directo en /ls (/lsmodo)" vs "Servidor HTTP de enlaces /ls").
+
+3) PROPUESTA DE REDISEÑO — SECCIÓN 46 (GUÍA DE 6 PÁGINAS, SIN CÓDIGO AÚN)
+- Ubicación real:
+  * `bot_source/telegram-bot/core/ui_helpers.py:534-652` (`format_help_card` + `build_help_keyboard`).
+  * `bot_source/telegram-bot/handlers/user_handlers.py:689-716` (`cmd_help`) y `:5490-5502` (callbacks `menu:help`, `menu:help_cat:*`).
+  * Tests existentes a preservar: `tests/test_regression.py:682-724` (verifica callback `menu:help_cat:sites`, texto exacto `"🛠️ Comandos Admin"` para dueño y ausencia de `admin` para usuarios normales) y `tests/test_release_notes_music_social.py:319` (`test_help_mentions_new_commands`).
+- Estructura propuesta (manteniendo las 6 páginas y sus callbacks `menu:help_cat:*` sin alterar lógica ni permisos):
+  1. `main` (🏠 Guía rápida): para principiantes — qué puedes enviar hoy, 3 pasos simples, 3 ejemplos concretos y a qué botón ir según tu tarea.
+  2. `sites` (🌐 Páginas y servidores): explicación corta ("pega el enlace y el bot detecta cómo bajarlo") + catálogo ordenado por uso (Cine/Series/TV, Anime/Manga, Juegos/APKs/Libros, Nubes de archivos, Video/Redes/Streaming), verificando en código cada dominio/servicio antes de listarlo.
+  3. `search` (🔎 Buscadores y catálogos): ordenado por objetivo ("Buscar película o serie", "Ver partidos en vivo", "Bajar música y letra", "Videos de TikTok/IG/X", "Apps, juegos o libros") con 1 ejemplo real por línea.
+  4. `files` (📁 Descargas, compresión y /ls): explicación cotidiana de `/ls` ("tu carpeta temporal privada"), enviar video vs guardar sin tocar (`/lsmodo`), comprimir/extraer (con nota simple sobre contraseñas y archivos partidos) y glosario breve de `H.265`, `AV1`, `Remux`, `TTL 48h`.
+  5. `settings` (⚙️ Ajustes, canales y vigilancia): `/auto`, `/canal`, `/canales` y `/seguir`, RTMP personal, miniatura/marca de agua, y aclaración de límite global vs límite individual alineada con Sección 46.
+  6. `admin` (🛠️ Comandos Admin — solo dueño): agrupada en Monitoreo, Usuarios, Servicios y Mantenimiento.
+
+4) PREGUNTAS PARA CONFIRMAR ANTES DE IMPLEMENTAR (REGLAS 4 Y 5)
+1. Orden de ejecución: ¿abordamos primero los arreglos de Secciones 44–45 (métricas, DNS, asyncio.to_thread en `/audit`, etiquetas `/ls`) y luego el rediseño de la Guía (Sección 46), o empezamos por la Guía?
+2. En `/admin` y `/live`, ¿quitamos `RAM Host` por completo o la dejamos en una línea secundaria identificada como "Nodo físico"?
+3. En la página `sites` de la Guía, ¿mantenemos la lista completa ordenada en esa misma página o la separamos en resumen corto + lista técnica aparte?
+4. Confirmar si se conserva el texto literal del botón `"🛠️ Comandos Admin"` para mantener compatibilidad con `tests/test_regression.py:723`.
+================================================================================
+

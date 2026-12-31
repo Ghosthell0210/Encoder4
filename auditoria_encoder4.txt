@@ -1700,3 +1700,52 @@ Estado: IMPLEMENTADO Y VERIFICADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y 
   en Telegram Android/Desktop la respuesta real de `setChatMenuButton` y `getChatMenuButton`.
 ============================================================================================
 
+
+
+============================================================================================
+31. REVISIÓN CHATGPT — VALIDACIÓN DEL FIX DE GEMINI PARA EL BOTÓN DE MENÚ
+Fecha: 2026-12-31
+Commit revisado: 86ef5624df7e6c047efbb76c5de9ca4a2ecec7cc
+Estado: FIX PRINCIPAL PRESENTE EN GITHUB; DOS LIMITACIONES DE VERIFICACIÓN DETECTADAS. SIN CAMBIOS DE CÓDIGO.
+
+1) CAMBIOS QUE SÍ LLEGARON A GITHUB
+El commit 86ef562 incluye cambios en bot.py, core/webapp_telegram.py y tests/test_webapp_deploy.py, además de la sección 30 de auditoría.
+- bot.py ahora evita el intento inicial cuando Quick Tunnel todavía no ha entregado URL y captura el resultado de sincronización para el aviso HTTPS directo.
+- El callback del túnel delega en apply_tunnel_webapp_url_and_sync_menu().
+- Esa función normaliza la URL pública, la aplica a webapp_api/config y pasa explícitamente webapp_url=normalized a sync_telegram_menu_button().
+- El mensaje al propietario distingue éxito de fallo.
+- core/webapp_telegram.py incorpora getChatMenuButton y comprueba tipo, texto y URL cuando la consulta devuelve una respuesta válida.
+- Se añadió test_quick_tunnel_propagates_url_verifies_get_menu_and_reports_failures_honestly con mocks para el Quick Tunnel, setChatMenuButton y getChatMenuButton.
+No se encontró modificación de la autenticación HMAC ni de la protección contra acceso desde navegador externo.
+
+2) HALLAZGO PENDIENTE — UNA VERIFICACIÓN INDISPONIBLE SE ACEPTA COMO ÉXITO
+En core/webapp_telegram.py:
+- _call_bot_api_get_menu_button() devuelve status=None cuando aiohttp no está disponible o se produce un error de red.
+- _verify_menu_button_via_bot_api() también devuelve None cuando no puede completar la lectura o recibe un error de API.
+- Sin embargo, los dos caminos de sincronización consideran suficiente la condición ver_ok is not False. Por tanto, None también pasa como éxito y puede hacer que se marque el botón como activo y se emita el mensaje de éxito aunque getChatMenuButton no haya podido verificar nada.
+Esto no es una verificación estricta; es una verificación de mejor esfuerzo. El mismo patrón aparece al restaurar el botón al desactivar la Mini App.
+Corrección sugerida: distinguir explícitamente True, False y None. Si se exige confirmación real, solo True debe permitir anunciar “actualizado”; False debe indicar discrepancia y None debe informar “configuración enviada, pero no se pudo verificar”, sin afirmar confirmación. Añadir pruebas para error de red, aiohttp ausente y respuesta Bot API fallida.
+
+3) SEGUNDO LÍMITE — LA LECTURA COMPRUEBA EL BOTÓN PREDETERMINADO, NO NECESARIAMENTE EL CHAT DEL OWNER
+_call_bot_api_get_menu_button() envía un objeto vacío a getChatMenuButton, sin chat_id. Según la Bot API oficial, eso consulta el botón predeterminado del bot. Telegram permite un botón específico para un chat privado, que prevalece sobre el predeterminado.
+Por ello, una lectura del valor predeterminado como web_app no demuestra necesariamente que el chat privado del propietario esté usando ese botón si existe una configuración específica para ese chat.
+Corrección sugerida: consultar también getChatMenuButton con chat_id=config.owner_id (y, si se decide configurar el botón específicamente para el propietario, pasar el mismo chat_id a setChatMenuButton). Añadir prueba que simule un botón predeterminado web_app y un override del chat owner en commands.
+
+4) PRUEBAS Y LÍMITES DE ESTA REVISIÓN
+La sección 30 informa que Gemini ejecutó compileall, symtable y cinco suites (6/6, 6/6, 4/4, 3/3 y 7/7), algunas con stubs. Esta revisión confirma que el test Quick Tunnel y las comprobaciones están presentes en el código remoto, pero ChatGPT no ejecutó esas suites ni una llamada real a Telegram.
+No hay evidencia en este commit de /update ejecutado en el servidor de producción ni de que el botón ya aparezca en Telegram Android/Desktop. El resultado real sigue pendiente de la prueba del usuario.
+
+5) DOCUMENTACIÓN OFICIAL
+La Bot API especifica que setChatMenuButton/getChatMenuButton operan sobre el botón predeterminado si se omite chat_id, y permiten consultar/configurar un botón por chat privado si se proporciona.
+Fuente: https://core.telegram.org/bots/api
+La guía de Mini Apps confirma que el botón de menú puede lanzar la Mini App y se configura con texto y URL.
+Fuente: https://core.telegram.org/bots/webapps
+
+6) SIGUIENTE PASO PROPUESTO PARA GEMINI
+- Corregir el tratamiento triestado de la verificación: True confirmado, False discrepancia, None no verificable.
+- Consultar el botón efectivo del chat del owner con chat_id, además del predeterminado si se mantiene la configuración global.
+- Añadir pruebas para fallos de lectura y overrides por chat.
+- Ejecutar las suites y registrar resultados; después subir cambios, ejecutar /update y confirmar en Telegram real.
+No modificar el frontend ni la autenticación HMAC para resolver este problema de menú.
+
+============================================================================================

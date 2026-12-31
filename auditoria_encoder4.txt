@@ -2462,3 +2462,47 @@ Tipo: observaciones de interfaz y coherencia entre límites/configuración; no s
 - Revisar los dos puntos principales (workers 4 vs límite global 3; Captura /ls OFF vs servidor HTTP /ls ON) con el código y tests antes de modificar.
 - No se ejecutaron pruebas ni se modificó código de producción.
 ================================================================================
+
+
+================================================================================
+46. REPLANTEAMIENTO DE LA GUÍA DE USUARIO DE HYDROCOMPRESS 4.0
+Fecha: 2026-12-31
+Revisor: ChatGPT
+Origen: contenido completo de las seis páginas de guía compartido por el usuario.
+Tipo: encargo de diseño/redacción y coordinación; no es una solicitud para que ChatGPT implemente cambios.
+
+OBJETIVO
+- El usuario considera que la guía actual no está preparada para una persona común. Aunque contiene mucha información y enumera funciones, comandos y servicios, se siente como un inventario técnico y no como una explicación fácil de seguir para alguien que entra por primera vez.
+- Replantear la experiencia desde la perspectiva de lo que el usuario quiere hacer, no desde la arquitectura interna ni desde el nombre técnico de cada módulo.
+- Mantener la guía dividida en sus páginas/botones independientes. El usuario aclaró que el contenido compartido corresponde a botones separados dentro de la guía, no a un único mensaje largo.
+
+ALCANCE DE LAS PÁGINAS COMPARTIDAS
+1. Guía rápida.
+2. Páginas y servidores compatibles.
+3. Buscadores y catálogos.
+4. Descargas, compresión y explorador /ls.
+5. Ajustes, canales y vigilancia.
+6. Administración (Dueño).
+
+DIRECCIÓN DE MEJORA
+- Reescribir las explicaciones con lenguaje cotidiano, directo y orientado a tareas.
+- Cada página/función debería explicar: qué permite hacer, cómo empezar (pasos sencillos) y un ejemplo concreto; mostrar el comando cuando corresponda.
+- No asumir que el usuario conoce términos como H.265, AV1, 2-Pass, Remux, DVR, RTMP, HLS/M3U8, TTL o multipartes. Cuando sea necesario conservarlos, explicar brevemente qué significan y cuándo importan.
+- Separar las instrucciones para principiantes de los listados de referencia técnica. La lista extensa de páginas y servidores compatibles puede conservarse, pero presentada de forma ordenada y fácil de consultar.
+- Mejorar la jerarquía visual, los nombres de botones, la agrupación de comandos y la consistencia de iconos. Evitar saturación de emojis y bloques densos.
+- Mantener la página de administración claramente separada y exclusiva del dueño.
+- Conservar las seis páginas y toda capacidad/comando/servicio existente salvo que una revisión de código confirme que algo ya no existe o no funciona.
+
+RESTRICCIONES IMPORTANTES
+- No cambiar la lógica, permisos, límites globales/individuales, colas, workers, destinos ni comportamiento funcional como parte de este rediseño de guía.
+- No inventar capacidades, compatibilidades, condiciones ni resultados. Verificar en el código los detalles que la nueva redacción afirme.
+- El usuario acepta mejoras de interfaz cuando aporten claridad, pero no desea que se confundan decisiones funcionales intencionales con errores.
+- Aclaración de concurrencia: el límite global es el techo del sistema; el límite individual determina cuánto puede usar cada usuario dentro de ese techo. Si un usuario necesita 4 simultáneos, se eleva el techo global a 4 y se asigna 4 a ese usuario; los demás pueden conservar 3. Esto es intencional, no una inconsistencia que deba corregirse.
+
+COORDINACIÓN Y RESPONSABILIDAD
+- Este registro informa a Gemini para que inspeccione la implementación existente y decida cómo construir el rediseño. ChatGPT actúa como quien define/revisa el plano y comunica objetivos, criterios y restricciones; Gemini es quien inspecciona el proyecto y realiza la construcción/cambios cuando corresponda.
+- No se solicita a ChatGPT modificar código ni editar directamente la guía en esta intervención. Primero comunicar el objetivo y dejar que Gemini determine los archivos, estructura y estrategia apropiados.
+- Gemini debe informar el modelo utilizado con la convención acordada ([Gemini Hydrogen] o [Gemini Helium]); no adivinarlo.
+- Antes de dar por terminada una futura modificación, comprobar que todas las páginas/botones siguen presentes, que los comandos y capacidades reales están representados correctamente y que no se alteró la lógica funcional.
+
+================================================================================

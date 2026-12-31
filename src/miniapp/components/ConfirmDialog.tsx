@@ -110,6 +110,7 @@ export function ModalSheet({
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = useId();
+  const descriptionId = useId();
   useDialogAccessibility(panelRef, onClose, disableClose);
 
   return (
@@ -117,6 +118,7 @@ export function ModalSheet({
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
+      aria-describedby={subtitle ? descriptionId : undefined}
       onClick={(e) => {
         if (!disableClose && e.target === e.currentTarget) onClose();
       }}
@@ -133,7 +135,9 @@ export function ModalSheet({
               {title}
             </h2>
             {subtitle && (
-              <p className="mt-0.5 text-xs text-[var(--tg-hint)] break-words">{subtitle}</p>
+              <p id={descriptionId} className="mt-0.5 text-xs text-[var(--tg-hint)] break-words">
+                {subtitle}
+              </p>
             )}
           </div>
           <button
@@ -171,6 +175,7 @@ export function ConfirmDialog({
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = useId();
+  const descriptionId = useId();
   useDialogAccessibility(panelRef, onCancel, busy);
 
   return (
@@ -178,6 +183,7 @@ export function ConfirmDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
+      aria-describedby={description ? descriptionId : undefined}
       onClick={(e) => {
         if (!busy && e.target === e.currentTarget) onCancel();
       }}
@@ -200,7 +206,11 @@ export function ConfirmDialog({
             <h2 id={titleId} className="text-sm font-semibold text-[var(--tg-text)]">
               {title}
             </h2>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--tg-hint)]">{description}</p>
+            {description && (
+              <p id={descriptionId} className="mt-1 text-xs leading-relaxed text-[var(--tg-hint)]">
+                {description}
+              </p>
+            )}
           </div>
           <button
             type="button"

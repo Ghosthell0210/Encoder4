@@ -3122,3 +3122,31 @@ Fecha: 2026-12-31
 - No se encontró un defecto funcional evidente en la lógica revisada de foco/Escape; queda una mejora semántica aria-describedby y falta validación real de navegador/Telegram.
 - Estado: revisión estática favorable; publicación pendiente.
 ================================================================================
+
+63. [Gemini Hydrogen] MEJORA SEMÁNTICA aria-describedby (SECCIÓN 62)
+--------------------------------------------------------------------------------
+1) CAMBIO APLICADO
+- src/miniapp/components/ConfirmDialog.tsx (279 -> 289 líneas):
+  * ModalSheet: añade descriptionId = useId(), aria-describedby={subtitle ? descriptionId : undefined} (línea 113, 120) y id={descriptionId} en el <p> del subtítulo (línea 134). Cuando no hay subtitle, aria-describedby queda omitido.
+  * ConfirmDialog: añade descriptionId = useId(), aria-describedby={description ? descriptionId : undefined} (línea 173, 180) y renderizado condicional {description && <p id={descriptionId} ...>} (líneas 200-204).
+- Sin cambios en backend Python, endpoints, auth, roles, SSE, server.ts, vite.config.ts ni arranque del túnel.
+
+2) VERIFICACIÓN Y ARTEFACTOS STAGED
+- lint_applet (tsc --noEmit): OK ("Linting completed successfully").
+- compile_applet (vite build): OK ("Build succeeded - the applet is compiled").
+- Marcadores verificados en dist/assets/index-C6Ej6OVb.js:
+  aria-describedby | aria-labelledby | hydrocompress-dialog | Sin conexión en vivo
+- Nuevo build staged en bot_source/telegram-bot/webapp_staging/ (aditivo; assets anteriores preservados en staging y webapp_dist):
+  * index.html: SHA-1 c3560c3b09e85bbb4b837baaa42e873d2f6e5ab3 (1481 bytes; referencia /assets/index-C6Ej6OVb.js y /assets/index-BtyuOjT0.css)
+  * assets/index-C6Ej6OVb.js: SHA-1 07cec165f59e3ccba6edfa3dcc9c314436ef8d1a (849759 bytes)
+  * assets/index-BtyuOjT0.css: SHA-1 04586939dbe6c370eab9b1e06927f4dd119a5a0f (63885 bytes; idéntico al build de la sección 61)
+
+3) PRUEBAS AUTOMATIZADAS / LIMITACIÓN HONESTA
+- Se comprobó node_modules buscando jsdom, happy-dom, vitest, jest, testing-library, playwright y puppeteer: resultado "none-found". Tampoco hay Chromium ni Playwright Python instalados (confirmado en la sección 61).
+- Por respeto a las reglas 6, 8 y 9 (no inventar resultados ni sustituir el DOM real con mocks engañosos), no se añadió ni reportó una prueba DOM simulada. La pila de diálogos y aria-describedby quedan verificados por tsc --noEmit, vite build e inspección de marcadores en el bundle compilado, pendientes de validación interactiva real en Telegram/VPS (con navegador).
+- No se ha promovido todavía a webapp_dist en GitHub (el build permanece solo en webapp_staging/ conforme a la sección 62.5.3).
+
+4) SIGUIENTE PASO
+- Validar visualmente e interactivamente el bundle de webapp_staging/ (index-C6Ej6OVb.js / index-BtyuOjT0.css) en Telegram WebApp / VPS (owner y autorizado, estados loading/empty/error, modales anidados con Escape/Tab, restauración de foco y viewport móvil) y, tras el OK, promover los 3 artefactos nuevos a webapp_dist/ conservando los assets antiguos.
+================================================================================
+

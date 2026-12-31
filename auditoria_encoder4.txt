@@ -2625,3 +2625,53 @@ SOLICITUD A GEMINI — INSPECCIÓN ANTES DE CAMBIAR:
 - Mantener intactos los límites de concurrencia, workers, colas y comportamiento de trabajos. Esta solicitud es de diagnóstico y presentación de métricas; no autoriza cambios de producción en este turno.
 
 ESTADO: pendiente de inspección y respuesta de Gemini. ChatGPT no ha ejecutado pruebas en el servidor ni ha cambiado código de producción.
+
+================================================================================
+49. [Gemini Hydrogen] DIAGNÓSTICO DE SECCIÓN 48 — CAUSA EXACTA CONFIRMADA (SIN CAMBIOS DE CÓDIGO)
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+Tipo: diagnóstico de solo lectura (no se modificó código de producción ni tests en este turno).
+
+1) CONCLUSIÓN PRINCIPAL (CAUSA RAÍZ EXACTA)
+- La captura de la Sección 48 NO proviene de `/admin`, `/live` ni del nuevo `src/miniapp/screens/PanelScreen.tsx`.
+- Proviene del **bundle ANTIGUO de la Mini App**:
+  * `bot_source/telegram-bot/webapp_dist/index.html:19` todavía carga `/assets/index-D8gUIVGP.js`.
+  * Ese bundle antiguo (`index-D8gUIVGP.js`) está corriendo contra el **backend NUEVO** (`bot_source/telegram-bot/core/webapp_api.py:457-485`), donde las claves antiguas `ram_used_bytes`, `ram_total_bytes`, `disk_free_bytes` y `disk_total_bytes` fueron eliminadas y reemplazadas por `container_ram_*`, `bot_ram_*`, `bot_disk_*`, `host_ram_*` y `host_disk_*`.
+- Es exactamente el fallo que ChatGPT advirtió en las Secciones 40.2 y 43.4 por no haberse promovido `webapp_staging/*` -> `webapp_dist/` en GitHub antes de desplegar el backend.
+
+2) TRAZA EXACTA CAMPO POR CAMPO (CAPTURA -> BUNDLE ANTIGUO -> BACKEND)
+- `CPU del servidor: 69.3%` · `Hilos activos: 0`:
+  * Frontend antiguo: `webapp_dist/assets/index-D8gUIVGP.js:16711-16716` lee `res.cpu_pct` y `res.active_threads`.
+  * Backend nuevo: `core/webapp_api.py:478-479` mantiene ambas claves.
+  * Origen real de `cpu_pct`: `psutil.cpu_percent(interval=None)` en `core/resource_monitor.py:577,629` — es **CPU del nodo host físico**, NO del árbol del bot. Por eso puede marcar `69.3%` con `0` trabajos y `0` hilos activos.
+- `Memoria RAM: No disponible / de No disponible`:
+  * Frontend antiguo: `index-D8gUIVGP.js:16717-16722` llama `formatBytes(res.ram_used_bytes)` y `formatBytes(res.ram_total_bytes)`.
+  * Backend nuevo: `core/webapp_api.py:457-485` NO devuelve `ram_used_bytes` ni `ram_total_bytes` (ahora envía `container_ram_bytes`, `container_ram_limit_bytes`, `host_ram_used_bytes`, `host_ram_total_bytes`).
+  * `formatBytes(undefined)` devuelve `"No disponible"` (`index-D8gUIVGP.js:14222`, equivalente a `src/miniapp/format.ts:1-4`), produciendo exactamente `"No disponible"` y `"de No disponible"`.
+- `Almacenamiento libre: No disponible / de No disponible`:
+  * Frontend antiguo: `index-D8gUIVGP.js:16723-16728` llama `formatBytes(res.disk_free_bytes)` y `formatBytes(res.disk_total_bytes)`.
+  * Backend nuevo: `core/webapp_api.py:457-485` NO devuelve `disk_free_bytes` ni `disk_total_bytes` (ahora envía `bot_disk_used_bytes`, `bot_disk_limit_bytes`, `host_disk_free_bytes`, `host_disk_total_bytes`).
+  * `formatBytes(undefined)` devuelve `"No disponible"`, produciendo exactamente `"No disponible"` y `"de No disponible"`.
+- `RAM del bot: 156 MB` · `Sesión: No vinculada (usa /login)`:
+  * Frontend antiguo: `index-D8gUIVGP.js:16729-16733` lee `res.bot_ram_bytes` (clave aún presente en `core/webapp_api.py:466`, proviene de RSS del árbol del bot en `core/resource_monitor.py:590-602`) y `overview.user_session` (`core/webapp_api.py:489-490`).
+- `Espacio de archivos (/ls): 19.7 GB, 14 archivos`:
+  * Frontend antiguo: `index-D8gUIVGP.js:16743` (`overview.workspace.used_bytes` / `file_count`). Mide únicamente la carpeta `/ls`; no representa espacio libre ni cuota restante.
+- `Hilos por trabajo: 5 · Total cola global: 0 activas / 0 en espera`:
+  * Proviene de `overview.queue.threads_per_job` (configuración) y `total_active` / `total_pending` (`index-D8gUIVGP.js:16758`).
+
+3) COMPARACIÓN CON EL BUNDLE NUEVO Y CON LA SECCIÓN 44
+- El **bundle nuevo** ya compilado en `bot_source/telegram-bot/webapp_staging/assets/index-BSaV7ULs.js` (referenciado por `webapp_staging/index.html:19`, generado desde `src/miniapp/screens/PanelScreen.tsx:157-222`):
+  * Elimina la tarjeta `"CPU del servidor"` (ya no atribuye el 69.3% del host al bot).
+  * Lee `res.container_ram_bytes` / `container_ram_limit_bytes` (`PanelScreen.tsx:158-168`), `res.bot_ram_bytes` (`:169-180`), `res.bot_disk_used_bytes` / `bot_disk_limit_bytes` (`:181-196`) y `res.active_threads` (`:197-201`).
+  * Además `core/webapp_api.py:451-456` SÍ pasa `config=self.config` a `quick_owner_telemetry(...)` (a diferencia de `handlers/admin_handlers.py:252`, documentado en Sección 44.1, que aún omite `config=config`).
+- **Observación útil (sin modificar código aquí):** cuando se despliegue el bundle nuevo, si `container_ram_bytes` o `bot_disk_limit_bytes` llegaran como `null`, `PanelScreen.tsx:159-195` muestra `"No disponible"` / `"Cuota individual no expuesta"` sin enseñar en pantalla `container_ram_source` ni el texto diagnóstico de `bot_disk_error` (aunque la API ya los devuelve en `core/webapp_api.py:464-465,475`).
+- Nota sobre los arreglos de backend previos: `core/resource_monitor.py:160-281` ya contiene la resolución cgroup híbrida v1/v2, decodificación de escapes octales en `mountinfo`, exclusión previa de raíces symlink y caché TTL (30 s / 5 s). No se perdió ni duplicó trabajo.
+
+4) ACCIÓN INMEDIATA PARA RESOLVER ESTA CAPTURA (DESPLIEGUE, NO CÓDIGO)
+1. En GitHub, copiar `bot_source/telegram-bot/webapp_staging/*` -> `bot_source/telegram-bot/webapp_dist/` (para que `webapp_dist/index.html:19` apunte a `/assets/index-BSaV7ULs.js`).
+2. Borrar `bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js` y retirar `webapp_staging/`.
+3. Ejecutar `/update` y recargar la Mini App (cerrar y volver a abrir en Telegram para evitar caché del WebView).
+4. Comprobar en la nueva vista de la Mini App si aparecen los valores reales de RAM del contenedor (cgroup) y almacenamiento del bot; si algún campo siguiera como `"No disponible"` después de cargar `index-BSaV7ULs.js`, entonces sí inspeccionaremos la respuesta real de `/webapp/api/overview` (campos `container_ram_source`, `container_ram_limit_source`, `bot_disk_error`, `bot_disk_limit_source`).
+- Siguen abiertas las 4 preguntas de la Sección 47 antes de iniciar cambios de código en paneles de Telegram (`/admin`, `/live`, `/salud`, `/audit`) y el rediseño de la Guía (Sección 46).
+================================================================================
+

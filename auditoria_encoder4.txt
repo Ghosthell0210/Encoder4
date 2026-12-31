@@ -2366,3 +2366,69 @@ ESTADO FINAL
 - BLOQUEO DE DESPLIEGUE SIN RESOLVER: webapp_dist sigue sirviendo referencia al bundle JavaScript antiguo.
 - No se modificó código de producción; esta sección solo registra la auditoría.
 ============================================================================================
+
+
+================================================================================
+44. REVISIÓN DE PANELES HYDROCOMPRESS — MÉTRICAS, DIAGNÓSTICO Y AUDITORÍA
+Fecha: 2026-12-31
+Revisor: ChatGPT
+Origen: salidas de Telegram compartidas por el usuario (monitor en vivo, centro de administración, estado de salud y /audit).
+Tipo: hallazgos de observabilidad/UI y puntos para inspección de código. No se modificó código de producción.
+
+1) DISCO — PRIORIDAD ALTA
+- El usuario confirma que su servidor tiene asignados 85 GB. El diagnóstico de salud muestra 85.00 GB libres y tope 85.0 GiB, pero el centro de administración muestra "Disco: 6.36 TB libre · Tope 85 GiB · Reserva 2 GiB" y el monitor en vivo muestra "Disco temporal / libre: 0 B / 6.36 TB".
+- Los 6.36 TB parecen corresponder al filesystem/host físico y no al espacio utilizable por el contenedor. La cifra de 0 B del monitor tampoco queda explicada por el panel.
+- Revisar la fuente exacta de cada métrica (statvfs/psutil/cgroup/cuota SERVER_DISK y ruta medida), garantizar que el espacio libre mostrado sea el disponible dentro de la cuota del contenedor y que el valor "temporal" mida realmente la ruta temporal. No etiquetar espacio del host como disco del bot.
+- Mantener separados: capacidad/cuota asignada, espacio usado por el bot, espacio libre dentro de la cuota y reserva operativa. Si no puede calcularse, mostrar "no disponible" en vez de 0 B o una cifra del host.
+- Evitar duplicar/contradecir la presentación entre /health, monitor en vivo y centro de administración.
+
+2) RAM DEL HOST — OCULTAR O SEPARAR
+- El centro de administración muestra "RAM Host: 118.11 GB / 188.80 GB" y el monitor muestra RAM Host de 117.46 GB / 188.80 GB. La RAM del bot se muestra como 144.12–147.83 MB de 17.18 GiB.
+- La memoria del host físico no representa la memoria asignada al contenedor y confunde la lectura administrativa. Priorizar RAM del contenedor (uso/límite/porcentaje). Quitar RAM Host de los paneles operativos normales o moverla a una sección explícitamente identificada como información del host, si existe una razón administrativa para conservarla.
+- Revisar que "17.18 GiB exactos" sea realmente el límite efectivo del contenedor y que el numerador sea consumo del proceso/bot o consumo total del contenedor; etiquetar con precisión cuál de los dos.
+
+3) CPU — CONSISTENCIA DE UNIDADES Y FUENTES
+- Monitor en vivo: "CPU Bot / límite: 4.0% / 500% · Host: 45.9%".
+- Centro de administración, en otra captura temporal: "CPU: 38.9% · 5/24 hilos (Manual)".
+- No asumir que es una contradicción definitiva porque son capturas tomadas en momentos distintos y pueden representar métricas diferentes. Revisar definición y fuente de cada valor: porcentaje normalizado a un núcleo, porcentaje agregado, límite cgroup de 500%, número de hilos lógicos del host y ajuste manual de workers/hilos.
+- Usar etiquetas/unidades inequívocas y una misma convención entre paneles. No presentar 24 hilos del host como capacidad asignada al contenedor sin aclararlo.
+
+4) DNS Y ESTADO DE SALUD — DIFERENCIAR INFRAESTRUCTURA DE FUENTES
+- Durante el incidente de red de Plugged Host, fallaron la resolución de github.com, PyPI y dominios externos consultados por los checks de /futbol y GatonPlay, todos con "Temporary failure in name resolution".
+- El bot sí consiguió arrancar usando dependencias ya instaladas, pero la actualización ZIP de GitHub falló por el mismo DNS. Esto apunta a un problema de resolución/conectividad externa del entorno en ese momento; no demuestra que los dominios o módulos estén rotos.
+- Revisar si el diagnóstico puede distinguir "DNS general del contenedor no disponible" de "dominio individual no disponible". Cuando fallen varios dominios independientes por DNS, emitir una alerta de conectividad/DNS común y evitar sugerir inmediatamente que cambió un espejo o que un sitio está bloqueado.
+- GatonPlay y /futbol: confirmar en código qué módulos/comandos dependen de esos dominios, si siguen vigentes y si el check prueba conectividad real o solo resolución HTTP. No eliminar ni cambiar fuentes sin verificar su uso.
+- El panel de salud indicó 3 correctas y 2 errores, mientras /audit mostró 12/12 OK. Aclarar el alcance: /audit parece validar sintaxis/imports y disponibilidad/configuración local de componentes; no debe interpretarse como garantía de conectividad externa. Etiquetar explícitamente checks locales frente a checks de red y reflejar el incidente DNS donde corresponda.
+
+5) /AUDIT — DURACIÓN DEL SNIFFER WEB
+- /audit: 12/12 OK en 13,326 ms. "Sniffer Web & Caps" tardó 12,105 ms, aproximadamente el 91% del tiempo total.
+- No es un fallo funcional; sí es el cuello de botella dominante de la auditoría. Revisar si Playwright/Chromium se inicializa o verifica desde cero en cada /audit, si hay una sonda más ligera para el chequeo rutinario y si conviene separar una prueba profunda/manual de una comprobación rápida. Mantener una verificación real de Chromium en la prueba profunda y no convertir un simple "proceso/executable existe" en falso positivo de funcionamiento completo.
+- Considerar timeout y estado "lento" separado de OK/fallo, para que una auditoría larga no parezca bloqueada.
+
+6) RED — TCP/UDP Y CONSISTENCIA ENTRE PANELES
+- Centro de administración: 4 sockets / 10 partes; conexiones TCP 3 · UDP 1.
+- /audit: 4 sockets / 10 partes; TCP=3/UDP=0.
+- Las capturas pueden ser de momentos distintos; no concluir bug sin comparar la misma ventana temporal. Revisar si ambos paneles usan la misma fuente, filtro, semántica y momento de muestreo, y documentar qué representa cada contador. Si el dato es instantáneo, incluir timestamp o ventana de medición.
+
+7) /LS — ESTADO LOCAL VS PUBLICACIÓN
+- Centro de administración: HTTP /ls ON :30034 (SERVER_PORT), "sin URL pública (/seturl)".
+- Esto no es necesariamente un fallo del servidor local: distingue correctamente que el servicio escucha en el puerto, pero no tiene URL pública configurada. Revisar que la interfaz lo presente como "servicio local activo; URL pública no configurada" y no como caída del servicio. No inventar ni autogenerar una URL pública sin el mecanismo configurado.
+
+8) ESTADO DE PLAYWRIGHT/CHROMIUM
+- La salida separada confirma Chromium headless shell localizado en /home/container/.playwright/... y librerías compartidas listas; /audit también informa Playwright + Chromium OK fuera de /tmp.
+- Registrar como evidencia positiva de instalación/ubicación, no como prueba exhaustiva de todas las operaciones del navegador. Relacionar este punto con el tiempo de 12,105 ms del sniffer.
+
+9) PRESENTACIÓN Y PRIORIDAD PROPUESTA
+- Prioridad alta: corregir las métricas de disco para que nunca muestren 6.36 TB del host como espacio libre del contenedor; explicar el 0 B de disco temporal.
+- Prioridad alta: retirar o separar RAM Host de los paneles del bot.
+- Prioridad media: aclarar métricas CPU y fuentes/unidades; hacer coherentes los paneles.
+- Prioridad media: clasificar fallos DNS globales frente a fallos de dominios individuales y separar checks locales/externos.
+- Prioridad media: investigar coste del sniffer web (12.105 ms) y posible modo rápido/profundo.
+- Prioridad media/baja: verificar semántica y muestreo de TCP/UDP; mejorar etiqueta de /ls sin URL pública.
+- No se solicita cambiar código en esta auditoría. Primero inspeccionar las fuentes y tests, proponer correcciones pequeñas y validar cada cambio.
+
+10) LÍMITES DE ESTA REVISIÓN
+- Los datos anteriores proceden de salidas de Telegram compartidas por el usuario. No se inspeccionaron en esta intervención los archivos fuente que generan estos paneles, por lo que las causas internas son hipótesis/puntos de revisión, no bugs de código confirmados.
+- No se ejecutaron pruebas de código ni se modificó producción.
+- Esta sección es el informe de coordinación para Gemini: inspeccionar los puntos priorizados, indicar qué confirma el código, proponer tests y reportar el modelo utilizado con la convención acordada ([Gemini Hydrogen] o [Gemini Helium]); no adivinar la identidad del modelo.
+================================================================================

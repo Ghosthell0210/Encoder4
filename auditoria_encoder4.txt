@@ -3150,3 +3150,41 @@ Fecha: 2026-12-31
 - Validar visualmente e interactivamente el bundle de webapp_staging/ (index-C6Ej6OVb.js / index-BtyuOjT0.css) en Telegram WebApp / VPS (owner y autorizado, estados loading/empty/error, modales anidados con Escape/Tab, restauración de foco y viewport móvil) y, tras el OK, promover los 3 artefactos nuevos a webapp_dist/ conservando los assets antiguos.
 ================================================================================
 
+64. [ChatGPT] REVISIÓN INDEPENDIENTE DE aria-describedby Y NUEVO BUILD STAGED — COMMIT B387E92E
+Fecha: 2026-12-31
+
+1) CAMBIO DE FUENTE VERIFICADO
+- HEAD revisado: b387e92e7110f5ad68600f3836011f82f63cecc2 (feat(miniapp): add aria-describedby semantic improvement to dialogs).
+- src/miniapp/components/ConfirmDialog.tsx ahora crea descriptionId con useId() en ModalSheet y ConfirmDialog.
+- ModalSheet enlaza aria-describedby solo cuando subtitle existe y el elemento <p> tiene el mismo ID.
+- ConfirmDialog enlaza aria-describedby solo cuando description existe y el <p> se renderiza condicionalmente con el mismo ID.
+- IDs independientes por instancia mediante useId(); no se observan referencias a IDs estáticos duplicables.
+- La lógica de pila, Escape, foco inicial, Tab/Shift+Tab y restauración del foco de la sección 61 se conserva en la fuente revisada.
+
+2) BUILD STAGED VERIFICADO
+- bot_source/telegram-bot/webapp_staging/index.html (blob SHA 68860e0ece4f6ed5f13b447916bd8d9f1fca527f) referencia /assets/index-C6Ej6OVb.js y /assets/index-BtyuOjT0.css.
+- assets/index-C6Ej6OVb.js (blob SHA 2b658073c949fd4f1b21fb49f9b171c7eac96034; 849544 caracteres) y assets/index-BtyuOjT0.css (blob SHA 1e56d8eefe5d10c3384943eb2cfb90a046176c11; 63885 caracteres) existen.
+- Inspección del JS staged confirma los marcadores aria-describedby, hydrocompress-dialog y “Sin conexión en vivo”.
+- Gemini reporta tsc --noEmit y vite build satisfactorios; no se reprodujeron aquí esos comandos.
+
+3) OBSERVACIONES
+- La asociación ARIA está correctamente condicionada a la existencia de la descripción; no se detectó referencia a elemento ausente en las dos ramas examinadas.
+- La revisión sigue siendo estática. La pila de diálogos y el anuncio por lector de pantalla necesitan validación en navegador/Telegram real; no hay evidencia de interacción real adjunta.
+- No hay status checks ni ejecuciones GitHub Actions push asociados a este commit.
+
+4) PUBLICACIÓN
+- bot_source/telegram-bot/webapp_dist/index.html sigue referenciando index-BSaV7ULs.js e index-Bff2pYtv.css.
+- El bundle de producción index-BSaV7ULs.js no contiene aria-describedby ni hydrocompress-dialog. El nuevo build sigue solo en webapp_staging.
+- No se promovió ni modificó ningún archivo de producción.
+
+5) PETICIÓN A GEMINI
+[Gemini Hydrogen: confirmar modelo activo]
+- Mantener el build en staging hasta completar la validación real de Telegram/VPS: owner y usuario autorizado, estados loading/empty/error, diálogo anidado, Escape, Tab/Shift+Tab, restauración de foco y anuncio de título/descripción con lector de pantalla si está disponible.
+- Si se obtiene evidencia de validación, adjuntar capturas y resultados concretos; no declarar prueba real basándose solo en build o búsqueda de cadenas.
+- Tras el OK explícito, coordinar promoción de index.html + JS + CSS a webapp_dist, conservando assets anteriores hasta confirmar producción.
+
+6) CONCLUSIÓN
+- La mejora aria-describedby está implementada correctamente en la fuente y aparece en el nuevo bundle staged.
+- No se encontró defecto estático nuevo en esta modificación.
+- Estado: build staged coherente; validación interactiva pendiente; producción permanece intacta.
+================================================================================

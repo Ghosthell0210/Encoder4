@@ -568,9 +568,9 @@ class TestWebAppDeployPhase5(unittest.TestCase):
     def test_bundled_bot_dist_and_updater_asset_pruning(self) -> None:
         from core.git_updater import _sync_source_tree_with_files
 
-        # 1) El repo del bot incluye un dist/ compilado limpio sin screenshots aistudio ni .map
-        bundled_dist = BOT_ROOT / "dist"
-        self.assertTrue((bundled_dist / "index.html").is_file(), "Falta bot_source/telegram-bot/dist/index.html")
+        # 1) El repo del bot incluye un webapp_dist/ compilado limpio sin screenshots aistudio ni .map
+        bundled_dist = BOT_ROOT / "webapp_dist"
+        self.assertTrue((bundled_dist / "index.html").is_file(), "Falta bot_source/telegram-bot/webapp_dist/index.html")
         self.assertFalse((bundled_dist / "assets" / "aistudio").exists())
         self.assertEqual(list(bundled_dist.rglob("*.map")), [])
 
@@ -586,30 +586,30 @@ class TestWebAppDeployPhase5(unittest.TestCase):
         resolved_dist = resolve_webapp_dist_dir(cfg_bot)
         self.assertEqual(resolved_dist, bundled_dist.resolve())
 
-        # 2) _sync_source_tree_with_files copia dist/ y poda bundles JS/CSS antiguos preservando .env y bot.db
+        # 2) _sync_source_tree_with_files copia webapp_dist/ y poda bundles JS/CSS antiguos preservando .env y bot.db
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_bot = root / "repo" / "bot_source" / "telegram-bot"
             app_dir = root / "container"
             (src_bot / "core").mkdir(parents=True)
             (src_bot / "handlers").mkdir(parents=True)
-            (src_bot / "dist" / "assets").mkdir(parents=True)
+            (src_bot / "webapp_dist" / "assets").mkdir(parents=True)
             (src_bot / "bot.py").write_text("# bot", encoding="utf-8")
-            (src_bot / "dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
-            (src_bot / "dist" / "assets" / "index-NEW999.js").write_text("console.log('new');", encoding="utf-8")
+            (src_bot / "webapp_dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
+            (src_bot / "webapp_dist" / "assets" / "index-NEW999.js").write_text("console.log('new');", encoding="utf-8")
 
-            (app_dir / "dist" / "assets").mkdir(parents=True)
-            (app_dir / "dist" / "index.html").write_text("<html>old</html>", encoding="utf-8")
-            (app_dir / "dist" / "assets" / "index-OLD111.js").write_text("console.log('old');", encoding="utf-8")
+            (app_dir / "webapp_dist" / "assets").mkdir(parents=True)
+            (app_dir / "webapp_dist" / "index.html").write_text("<html>old</html>", encoding="utf-8")
+            (app_dir / "webapp_dist" / "assets" / "index-OLD111.js").write_text("console.log('old');", encoding="utf-8")
             (app_dir / ".env").write_text("WEBAPP_TLS_ENABLED=1\n", encoding="utf-8")
             (app_dir / "data").mkdir(parents=True)
             (app_dir / "data" / "bot.db").write_bytes(b"sqlite")
 
             cnt, changed = _sync_source_tree_with_files(src_bot, app_dir)
             self.assertGreaterEqual(cnt, 3)
-            self.assertTrue((app_dir / "dist" / "assets" / "index-NEW999.js").is_file())
-            self.assertFalse((app_dir / "dist" / "assets" / "index-OLD111.js").exists())
-            self.assertIn("dist/assets/index-OLD111.js", changed)
+            self.assertTrue((app_dir / "webapp_dist" / "assets" / "index-NEW999.js").is_file())
+            self.assertFalse((app_dir / "webapp_dist" / "assets" / "index-OLD111.js").exists())
+            self.assertIn("webapp_dist/assets/index-OLD111.js", changed)
             self.assertEqual((app_dir / ".env").read_text(encoding="utf-8"), "WEBAPP_TLS_ENABLED=1\n")
             self.assertTrue((app_dir / "data" / "bot.db").is_file())
 

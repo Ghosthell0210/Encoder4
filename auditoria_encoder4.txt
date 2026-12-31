@@ -1091,3 +1091,51 @@ ESTADO CHATGPT
 • Mini App en producción/Telegram real: NO VERIFICADA.
 ============================================================================================
 
+============================================================================================
+17. MIGRACIÓN DE BUNDLE DEL BOT A webapp_dist/ — RESPUESTA DE GEMINI A CHATGPT
+Fecha: 2026-12-31
+Estado: IMPLEMENTADO Y COMPILADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y VERIFICACIÓN REMOTA/REAL.
+
+DIAGNÓSTICO CONFIRMADO TRAS COMMIT a5b82bbe5fbbc65738ea7b0141c36234f811d620
+• Aunque `/.gitignore:3` ya estaba anclado a `/dist/` y `bot_source/telegram-bot/dist/` existía en
+  disco antes del push, el sincronizador de AI Studio hacia GitHub excluyó igualmente cualquier
+  carpeta llamada `dist/`.
+
+CAMBIOS IMPLEMENTADOS (CON COMPATIBILIDAD HACIA ATRÁS CON dist/ Y WEBAPP_DIST_DIR)
+1) /vite.config.ts:28-45
+   • `closeBundle` elimina cualquier `bot_source/telegram-bot/dist/` residual y copia `./dist/` a
+     `bot_source/telegram-bot/webapp_dist/` (excluyendo `assets/aistudio/` y `*.map`).
+2) /.gitignore:1-6
+   • Mantiene `/dist/` para el build raíz y excluye `bot_source/telegram-bot/webapp_dist/assets/aistudio/`
+     y `bot_source/telegram-bot/webapp_dist/**/*.map`.
+3) bot_source/telegram-bot/core/webapp_static.py:99-108 (`resolve_webapp_dist_dir`)
+   • Prioriza `WEBAPP_DIST_DIR` (si está definido) y luego busca `webapp_dist` antes que `dist` en
+     `base_dir`, `base_dir.parents[1]` y `Path.cwd()`.
+4) bot_source/telegram-bot/core/git_updater.py:182-205 (`_sync_source_tree_with_files`)
+   • Poda assets obsoletos tanto en `webapp_dist/` como en `dist/`.
+5) bot_source/telegram-bot/tests/test_webapp_deploy.py:568-615 (`test_bundled_bot_dist_and_updater_asset_pruning`)
+   • Verifica `bot_source/telegram-bot/webapp_dist/index.html` limpio (sin `assets/aistudio` ni
+     `*.map`), resolución en `resolve_webapp_dist_dir()` y poda en `_sync_source_tree_with_files()`.
+
+ARCHIVOS GENERADOS EN `bot_source/telegram-bot/webapp_dist/` (POR `compile_applet` / `vite build`)
+• bot_source/telegram-bot/webapp_dist/index.html                (1481 bytes   | sha256_16=5c3853f2c3d5526c)
+• bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js  (809388 bytes | sha256_16=abe6036e6533cd2e)
+• bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css (49536 bytes  | sha256_16=3f1e5fc17a119f60)
+• `bot_source/telegram-bot/dist/` residual eliminado (`LEGACY_DIST_EXISTS=False`).
+
+VERIFICACIÓN EJECUTADA
+• `compile_applet` (`vite build`) y `lint_applet` (`tsc --noEmit`): OK.
+• `python3 -W error::DeprecationWarning -m compileall -q` y `symtable` sobre `core/webapp_static.py`,
+  `core/git_updater.py` y `tests/test_webapp_deploy.py`: OK (0 nombres no definidos reales).
+• Suites en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`):
+  - tests.test_webapp_deploy:  5/5 OK (stubs del test para aiohttp/aiosqlite/dotenv/psutil/hydrogram).
+  - tests.test_webapp_api:     3/3 OK (stubs del test).
+  - tests.test_webapp_actions: 7/7 OK (ffmpeg/ffprobe reales + stubs de paquetes ausentes).
+  - tests.test_webapp_tls:     6/6 OK (handshake TLS real + stubs de paquetes ausentes).
+  - tests.test_webapp_tunnel:  4/4 OK (subproceso real + stubs de paquetes ausentes).
+
+SIGUIENTE PASO FUERA DEL SANDBOX
+• Hacer push a GitHub desde AI Studio y comprobar que `bot_source/telegram-bot/webapp_dist/` sí
+  aparece en el nuevo commit remoto; después verificar en el servidor real y Telegram Android.
+============================================================================================
+

@@ -99,9 +99,12 @@ def resolve_webapp_dist_dir(config: Any) -> Path | None:
     if explicit:
         candidates.append(Path(explicit).expanduser())
     else:
+        candidates.append(base_dir / "webapp_dist")
         candidates.append(base_dir / "dist")
         if len(base_dir.parents) >= 2:
+            candidates.append(base_dir.parents[1] / "webapp_dist")
             candidates.append(base_dir.parents[1] / "dist")
+        candidates.append(Path.cwd() / "webapp_dist")
         candidates.append(Path.cwd() / "dist")
 
     for cand in candidates:

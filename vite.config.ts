@@ -26,8 +26,10 @@ export default defineConfig(() => {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
           const botDir = path.resolve(__dirname, 'bot_source/telegram-bot');
-          const botDistDir = path.resolve(botDir, 'dist');
+          const botDistDir = path.resolve(botDir, 'webapp_dist');
+          const legacyBotDistDir = path.resolve(botDir, 'dist');
           if (fs.existsSync(distDir) && fs.existsSync(botDir)) {
+            fs.rmSync(legacyBotDistDir, {recursive: true, force: true});
             fs.rmSync(botDistDir, {recursive: true, force: true});
             fs.cpSync(distDir, botDistDir, {
               recursive: true,

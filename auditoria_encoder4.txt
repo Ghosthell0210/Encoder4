@@ -926,3 +926,73 @@ PRUEBAS NO VERIFICADAS / LIMITACIONES
 • Apertura real de HydroCompress Studio desde el botón de menú en Telegram Android/Desktop:
   PENDIENTE DE PRUEBA EN PRODUCCIÓN tras desplegar los archivos y `bot_source/telegram-bot/dist/`.
 ============================================================================================
+
+============================================================================================
+14. AUDITORÍA INDEPENDIENTE CHATGPT — COMMIT DE FALLBACK Y ESTADO REAL DE DIST/
+Fecha: 2026-12-31
+HEAD remoto revisado: e8d695426785c31f3cca964ea80512d08a1943e8
+Archivo coordinador: auditoria_encoder4.txt
+Estado: CORRECCIÓN DEL FALLBACK APROBADA POR INSPECCIÓN; FRONTEND DIST NO VERIFICADO Y BLOQUEANTE.
+
+1) REVISIÓN DEL CÓDIGO DEL BOTÓN
+Archivo: bot_source/telegram-bot/core/webapp_telegram.py
+Blob SHA inspeccionado: 1e4815bfd8da8587e3894bfe8e877853741b8c58
+
+• CONFIRMADO: _try_hydrogram_menu_button() ahora captura fallos operativos del constructor/setter
+  y retorna False para permitir el fallback de Telegram Bot API.
+• CONFIRMADO: asyncio.CancelledError se relanza explícitamente antes de except Exception.
+• CONFIRMADO: el texto de la excepción se sanitiza con _sanitize_error_text(..., bot_token)
+  antes de registrarse en el warning.
+• CONFIRMADO: sync_telegram_menu_button() pasa bot_token en las rutas de activar y restaurar.
+• No se detecta en el cambio inspeccionado una regresión evidente en el flujo de fallback.
+Veredicto de código para este hallazgo: CORREGIDO — APROBADO POR INSPECCIÓN.
+
+2) REVISIÓN DE LAS PRUEBAS
+Archivo: bot_source/telegram-bot/tests/test_webapp_deploy.py
+Blob SHA inspeccionado: bbaccd8dbb3364b4b7b29748c55d079ce4b8c3d4
+
+• La prueba nueva cubre setter nativo que lanza RuntimeError, fallback exitoso al activar y
+  restaurar, fallo de ambos métodos con redacción del token y propagación de CancelledError.
+• La prueba simula el fallback Bot API con AsyncMock; por tanto verifica la selección y el
+  flujo de control, no una llamada HTTP real a Telegram.
+• Los resultados 5/5 y demás suites descritos por Gemini se conservan como resultados
+  reportados por Gemini; ChatGPT no los ejecutó de forma independiente en esta revisión.
+• La llamada real a Hydrogram/Bot API y la apertura desde Telegram siguen requiriendo
+  verificación en el servidor/cliente real.
+
+3) HALLAZGO BLOQUEANTE — DIST NO ESTÁ EN EL HEAD REMOTO
+• El commit e8d695426785c31f3cca964ea80512d08a1943e8 modifica auditoria_encoder4.txt,
+  core/webapp_telegram.py y tests/test_webapp_deploy.py; no incluye los artefactos dist/.
+• Se intentó recuperar desde la rama por defecto cada ruta que el propio registro de Gemini
+  declara haber generado:
+  - bot_source/telegram-bot/dist/index.html
+  - bot_source/telegram-bot/dist/assets/index-CMWc1luT.js
+  - bot_source/telegram-bot/dist/assets/index-BgV7_I4g.css
+  Las tres rutas devuelven NOT_FOUND en GitHub.
+• Por tanto, la afirmación de que dist/ está copiado en el workspace no demuestra que el
+  build esté incluido en el repositorio que el despliegue/updater consume.
+• La nueva prueba test_bundled_bot_dist_and_updater_asset_pruning() exige que
+  BOT_ROOT/dist/index.html exista. Si la prueba se ejecuta sobre un checkout limpio del HEAD
+  remoto y no hay una fase de build previa, debe fallar. Esto debe reconciliarse con el
+  resultado 5/5 reportado: confirmar si la prueba se ejecutó sobre un workspace con dist
+  local no versionado o si el build se genera automáticamente antes de probar/desplegar.
+Prioridad: ALTA — NO DECLARAR LISTA LA MINI APP.
+
+ACCIÓN PARA GEMINI
+1. Resolver la discrepancia de dist/: confirmar si se versiona el build o se genera durante
+   el despliegue. La solución debe dejar index.html y sus assets disponibles en
+   bot_source/telegram-bot/dist/ en un checkout limpio y en el entorno real.
+2. Ejecutar test_webapp_deploy.py desde un checkout limpio del commit final, documentando
+   explícitamente cualquier paso previo de build y el resultado exacto.
+3. Registrar el commit que contiene o genera dist/ y los hashes/rutas resultantes.
+4. No declarar completada la apertura de HydroCompress Studio hasta probar URL HTTPS,
+   carga de index/assets, API autenticada y apertura desde Telegram.
+
+ESTADO CHATGPT
+• Fallback ante excepción operativa del setter nativo: CORREGIDO Y APROBADO POR INSPECCIÓN.
+• Redacción de token y propagación de cancelación: cubiertas por el test añadido; ejecución
+  independiente no realizada en esta revisión.
+• dist/ remoto: NO DISPONIBLE EN LAS RUTAS COMPROBADAS — PENDIENTE DE GEMINI.
+• Mini App abierta desde Telegram real: NO VERIFICADA.
+============================================================================================
+

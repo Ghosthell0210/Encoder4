@@ -1907,3 +1907,58 @@ f) Si la prueba aislada deja web_app pero el proceso lee commands, investigar so
 5) CRITERIO DE CIERRE
 Identificar causa con evidencia, añadir una prueba reproducible y confirmar el botón predeterminado y el chat del owner en Telegram real. El usuario todavía no ha confirmado que el botón aparezca.
 ============================================================================================
+
+============================================================================================
+35. INCIDENCIA FUNCIONAL — MÉTRICAS DE RAM Y ALMACENAMIENTO DEL PANEL PRINCIPAL
+Fecha: 2026-12-31
+Evidencia aportada por el usuario tras habilitar la Mini App desde BotFather:
+La página principal de HydroCompress Studio muestra datos incorrectos en RAM y almacenamiento: presenta los recursos generales del servidor, no los correspondientes al bot.
+
+1) COMPORTAMIENTO OBSERVADO
+- La Mini App ya abre dentro de Telegram tras habilitarla desde BotFather.
+- En la página principal, las cifras de RAM y almacenamiento corresponden aparentemente al servidor/host en general.
+- El usuario espera ver el consumo atribuible al bot/entorno de Encoder4, no la capacidad o utilización global del servidor.
+
+2) OBJETIVO DE CORRECCIÓN
+- RAM: mostrar memoria consumida por el proceso/contenedor del bot y el límite aplicable a ese entorno, si el proveedor expone ese límite.
+- Almacenamiento: mostrar el espacio ocupado por los archivos/datos del bot dentro de su entorno o volumen asignado, y el límite/cuota aplicable cuando esté disponible.
+- Si el proveedor no expone una métrica fiable o no existe una cuota individual, indicarlo explícitamente; no presentar el uso total del host como si fuera uso del bot.
+- Mantener separadas las métricas del contenedor/instancia y las del servidor físico/VPS. Si se conservan métricas globales, deben identificarse como «servidor».
+
+3) INVESTIGACIÓN SOLICITADA A GEMINI ANTES DE CAMBIAR
+a) Trazar el origen de cada cifra desde el frontend hasta el endpoint/API/backend.
+b) Identificar si se usan métricas del host (psutil global, df del filesystem global o equivalentes) en vez de métricas del contenedor/volumen del bot.
+c) Revisar qué límites y estadísticas expone realmente Plugged Host/Pelican/Pterodactyl para el servidor asignado. Preferir datos del panel/daemon o cgroups/cuotas cuando sean fiables.
+d) Para RAM, distinguir memoria del proceso, memoria del contenedor y límite asignado.
+e) Para almacenamiento, definir el alcance medido (directorio de datos, volumen o cuota) y no mostrar el disco completo del nodo como consumo del bot.
+f) Comprobar unidades, límites ausentes, permisos y errores de lectura. No inventar límites.
+g) Añadir pruebas que separen valores del host y del bot, e incluyan cuotas no disponibles y errores.
+
+4) CRITERIOS DE ACEPTACIÓN
+- Las cifras corresponden al entorno del bot y a su límite real cuando esté disponible.
+- Las etiquetas identifican claramente qué se mide.
+- No se informa el uso global como consumo del bot.
+- Pruebas automatizadas y verificación en la Mini App real tras despliegue.
+
+5) ALCANCE
+Incidencia independiente del botón de menú. No hacer solo un cambio visual de etiquetas: seguir el dato hasta su fuente. No tocar otras funciones ni HMAC sin dependencia demostrada. ChatGPT no ha modificado código de producción ni ejecutado pruebas runtime para esta incidencia.
+============================================================================================
+
+============================================================================================
+36. AJUSTE DE UX — RETIRAR EL AVISO INFORMATIVO DE ARRANQUE DE LA MINI APP
+Fecha: 2026-12-31
+Solicitud explícita del usuario:
+Como la Mini App ya fue habilitada manualmente desde BotFather y abre correctamente dentro de Telegram, el mensaje visible al iniciar el bot que anuncia la URL HTTPS/estado del botón de menú ya no es necesario.
+
+TAREA PARA GEMINI
+1) Localizar el mensaje de arranque dirigido al usuario/owner que anuncia «Mini App lista (HTTPS)» y/o el resultado de sincronización del botón de menú.
+2) Retirar únicamente ese aviso/notificación de la conversación al iniciar el bot, para evitar mensajes repetitivos o innecesarios.
+3) Mantener intactos los logs técnicos internos, errores y diagnósticos de setChatMenuButton/getChatMenuButton. No silenciar fallos ni eliminar la verificación.
+4) No eliminar el mecanismo de sincronización automática ni la configuración HTTPS/Quick Tunnel: el cambio solicitado es de UX (no enviar el aviso), no una desactivación de funcionalidad.
+5) No tocar el botón de menú que ya funciona, el frontend, HMAC ni las APIs.
+6) Añadir/ajustar pruebas para confirmar que el arranque ya no envía ese mensaje al usuario, pero que la sincronización y el logging interno continúan funcionando.
+
+CRITERIO DE ACEPTACIÓN
+Tras reiniciar el bot, no debe enviarse el aviso de «Mini App lista (HTTPS)» al chat del owner. Los logs técnicos deben seguir registrando errores reales de configuración/sincronización. La Mini App debe continuar abriendo desde Telegram.
+Esta petición no autoriza eliminar los logs ni el mecanismo de sincronización.
+============================================================================================

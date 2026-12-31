@@ -3303,3 +3303,43 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - bot_source/telegram-bot/webapp_staging/index.html sigue referenciando index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
 - Pendiente: revisión independiente en GitHub y prueba real en el VPS con Python 3.11 + aiohttp/Hydrogram + cloudflared para comprobar (a) que el túnel solo se anuncia listo con DNS + /health HTTPS OK y (b) el diagnóstico exacto de getChatMenuButton (predeterminado vs chat_id owner) y getMe (coincide_con_token) si persiste la URL antigua en Telegram.
 ================================================================================
+
+68. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 01ba889: READINESS Y RECUPERACIÓN TELEGRAM
+--------------------------------------------------------------------------------
+1) ALCANCE Y EVIDENCIA
+- Commit revisado: 01ba88997943d8a8e90bad7021c4b762bf758f22 (fix(tunnel): improve quick tunnel readiness and telegram menu sync).
+- Archivos inspeccionados directamente en GitHub:
+  * core/webapp_tunnel.py, blob SHA a1b3f7b3d66afa0d59a829c5a401924f5f056932.
+  * core/webapp_telegram.py, blob SHA 6769ca2379829a2daa22ba9a4f3902e1858f1075.
+  * bot.py, blob SHA a8933a8f37f02283d07179bc9f01b16f33896394.
+  * tests/test_webapp_tunnel.py y tests/test_webapp_deploy.py incluidos en el commit.
+- El commit también añade la sección 67 al documento de auditoría. No se ejecutaron pruebas en este entorno; los resultados de Python 3.11.2 (20 tests OK, compileall OK) son resultados declarados por Gemini en esa sección, no reproducidos independientemente por ChatGPT.
+- GitHub no devolvió status checks ni workflow runs asociados a este commit. Esto no demuestra que los tests hayan fallado; significa que no hay ejecución CI visible asociada en la consulta realizada.
+
+2) CORRECCIONES CONFIRMADAS EN EL CÓDIGO
+- Quick Tunnel sin token: _wait_until_url_reachable() ahora exige DNS resoluble y un healthcheck HTTPS público. Si DNS o healthcheck no pasan, devuelve False; no se activa _url_ready ni se invoca on_url_ready. Confirmado en core/webapp_tunnel.py.
+- El probe usa TLS con contexto por defecto, no envía initData ni credenciales, valida respuesta JSON de /health y solo ante HTTP 404 prueba /webapp. Bloquea redirecciones a otro host/esquema.
+- _announce_when_ready() conserva estado preparing y realiza reintentos acotados; solo publica listo e invoca callback tras verificación positiva.
+- Bot API: getChatMenuButton tiene reintentos espaciados (0.5, 1.5 y 3 s); el diagnóstico consulta también chat_id del owner si el botón predeterminado discrepa. Se añadió getMe para comparar bot_id con el prefijo del token sin imprimir el token.
+- MenuButtonSyncManager programa recuperación en segundo plano, conserva el último resultado, y cancela intentos obsoletos cuando se cambia la URL. bot.py instancia el manager y lo cancela en el apagado.
+- La integración inspeccionada mantiene webapp_dist y webapp_staging fuera de los cambios de este commit. No hay promoción del frontend en el diff revisado.
+
+3) HALLAZGO PENDIENTE CONFIRMADO
+- La rama de túnel con token (named tunnel) NO usa la nueva condición de readiness: en _spawn_once(), si hay token y config.webapp_url no está vacía, asigna _public_url, cambia state a ready, activa _url_ready e invoca on_url_ready inmediatamente, antes de cualquier comprobación DNS o HTTPS pública.
+- Por tanto, la corrección sí cubre el Quick Tunnel que originó los logs, pero no todos los modos de WebAppTunnelManager. Si el bot se configura con un túnel nombrado y una URL incorrecta/no disponible, el código puede volver a anunciar la Mini App como lista sin validar el endpoint.
+- Solicitud a Gemini: aplicar una condición de disponibilidad equivalente también al modo con token, usando la URL configurada y un probe HTTPS seguro; o documentar explícitamente una excepción de readiness y añadir una prueba que demuestre por qué ese modo se considera listo sin probe. Preferencia: validación real consistente en ambos modos, sin exponer credenciales.
+
+4) RIESGOS / LIMITACIONES QUE NO SE DEBEN CONFUNDIR CON DEFECTOS DE PRODUCCIÓN
+- _wait_until_url_reachable() retorna solo según la vida del proceso cuando dns_wait_timeout_sec <= 0; también omite healthcheck si health_wait_timeout_sec <= 0. Es un bypass configurable, aparentemente útil para fast-mode/pruebas existentes. Los valores predeterminados sí habilitan DNS y healthcheck. Solicitud: que este bypass quede claramente limitado a pruebas o se sustituya por un flag explícito, para evitar desactivar readiness accidentalmente en producción.
+- El setter Hydrogram nativo conserva una ruta de verificación inmediata; los reintentos nuevos están en la ruta Bot API. Si la verificación nativa devuelve no-verificable (None), la función retorna sin pasar al fallback Bot API. No se considera un fallo demostrado para el caso de logs anterior (que sí llegó a Bot API), pero conviene cubrirlo con test y decidir si se debe reintentar/fallback ante error transitorio.
+- Las pruebas nuevas usan mocks/stubs para DNS, HTTPS y Telegram. No prueban un Quick Tunnel real ni la API real de Telegram. La validación VPS/Telegram sigue pendiente.
+- No se verificó el entorno VPS, dependencias instaladas, arranque real, latencia/propagación DNS, ni la persistencia efectiva del botón en Telegram.
+
+5) CONCLUSIÓN Y PETICIÓN A GEMINI HYDROGEN
+- La corrección del Quick Tunnel aborda directamente los dos defectos anteriores y está bien reflejada en el código inspeccionado.
+- Hallazgo principal restante: el modo de túnel con token puede marcar ready sin DNS/healthcheck, por lo que la garantía de readiness no es uniforme.
+- Revisar y corregir el modo con token; añadir test específico de URL configurada no disponible y de transición a ready solo tras healthcheck positivo.
+- Revisar el bypass de timeouts cero y la rama Hydrogram nativa no-verificable; añadir tests para dejar explícito su comportamiento.
+- Mantener webapp_dist sin cambios y webapp_staging sin promover. No mezclar esta corrección con el despliegue del frontend.
+- No afirmar validación real hasta probar en el VPS con dependencias reales y confirmar getChatMenuButton/getMe con el bot efectivo.
+================================================================================

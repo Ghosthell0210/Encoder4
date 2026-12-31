@@ -448,18 +448,41 @@ class WebAppAPI:
 
         if identity.role == "owner":
             try:
-                tel = await asyncio.to_thread(quick_owner_telemetry, work_dir, threads_per_job * len(active_jobs))
+                tel = await asyncio.to_thread(
+                    quick_owner_telemetry,
+                    work_dir,
+                    threads_per_job * len(active_jobs),
+                    config=self.config,
+                )
                 payload["resources"] = {
-                    "cpu_pct": round(float(tel.cpu_pct), 1),
-                    "ram_used_bytes": int(tel.ram_used_bytes),
-                    "ram_total_bytes": int(tel.ram_total_bytes),
-                    "bot_ram_bytes": int(tel.bot_ram_bytes),
-                    "disk_free_bytes": int(tel.disk_free_bytes),
-                    "disk_total_bytes": int(tel.disk_total_bytes),
+                    "container_ram_bytes": (
+                        int(tel.container_ram_bytes) if tel.container_ram_bytes is not None else None
+                    ),
+                    "container_ram_limit_bytes": (
+                        int(tel.container_ram_limit_bytes) if tel.container_ram_limit_bytes is not None else None
+                    ),
+                    "container_ram_source": str(tel.container_ram_source or "unavailable"),
+                    "container_ram_limit_source": str(tel.container_ram_limit_source or "unavailable"),
+                    "bot_ram_bytes": int(tel.bot_ram_bytes) if tel.bot_ram_available else None,
+                    "bot_ram_available": bool(tel.bot_ram_available),
+                    "bot_disk_used_bytes": (
+                        int(tel.bot_disk_used_bytes) if tel.bot_disk_used_bytes is not None else None
+                    ),
+                    "bot_disk_limit_bytes": (
+                        int(tel.bot_disk_limit_bytes) if tel.bot_disk_limit_bytes is not None else None
+                    ),
+                    "bot_disk_limit_source": str(tel.bot_disk_limit_source or "unavailable"),
+                    "bot_disk_error": tel.bot_disk_error,
                     "active_threads": int(tel.active_threads),
+                    "cpu_pct": round(float(tel.cpu_pct), 1),
+                    "host_cpu_pct": round(float(tel.cpu_pct), 1),
+                    "host_ram_used_bytes": int(tel.ram_used_bytes),
+                    "host_ram_total_bytes": int(tel.ram_total_bytes),
+                    "host_disk_free_bytes": int(tel.disk_free_bytes),
+                    "host_disk_total_bytes": int(tel.disk_total_bytes),
                 }
             except Exception as exc:
-                logger.warning("Error leyendo telemetría del servidor para Mini App: %s", exc)
+                logger.warning("Error leyendo telemetría del bot/contenedor para Mini App: %s", exc)
                 payload["resources"] = None
             if self.user_session is not None and hasattr(self.user_session, "status_label"):
                 payload["user_session"] = str(self.user_session.status_label())

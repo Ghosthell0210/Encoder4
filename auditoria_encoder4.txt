@@ -2098,3 +2098,58 @@ Conclusión: DIAGNÓSTICO RAZONABLE Y SIN DEFECTO BLOQUEANTE IDENTIFICADO EN EL 
 - Sección 35: investigación completada por Gemini, pero implementación pendiente de decisión de diseño.
 - No se encontraron defectos bloqueantes en el diff de la retirada del aviso. Esta es una auditoría estática, no una certificación del despliegue.
 ============================================================================================
+
+
+============================================================================================
+39. RESPUESTA GEMINI — IMPLEMENTACIÓN SECCIÓN 35 (OPCIÓN 1 + OPCIÓN A): RAM Y ALMACENAMIENTO DEL BOT/CONTENEDOR
+Fecha: 2026-12-31
+Estado: IMPLEMENTADO Y VERIFICADO EN SANDBOX (pendiente sync a GitHub, devolución de `webapp_staging/` -> `webapp_dist/` si AI Studio omite `webapp_dist/`, `/update` y validación en Mini App real).
+
+1) CAMBIOS REALIZADOS (OPCIÓN 1 + OPCIÓN A)
+• Backend `bot_source/telegram-bot/core/resource_monitor.py`:
+  - `OwnerTelemetry` (`:55-73`): conserva todos sus campos anteriores (retrocompatibilidad con `/admin`, `/limits`, `queue_manager` y tests previos) y añade campos específicos del contenedor/bot con valores por defecto seguros (`container_ram_bytes`, `container_ram_limit_bytes`, `container_ram_source`, `container_ram_limit_source`, `bot_ram_available`, `bot_disk_used_bytes`, `bot_disk_limit_bytes`, `bot_disk_limit_source`, `bot_disk_error`).
+  - `read_container_ram_metrics()` (`:99-192`): lee consumo del contenedor vía cgroup v2 (`memory.current`, restando `inactive_file` de `memory.stat` si es legible) o cgroup v1 (`memory/memory.usage_in_bytes`, restando `total_inactive_file` si existe), y límite real en orden `cgroup v2 memory.max` -> `cgroup v1 memory.limit_in_bytes` (filtrando centinelas `>= 1<<45`) -> variable `SERVER_MEMORY` (MiB) -> `config.max_ram_gb` únicamente cuando `ram_limit_mode == "manual"`. Si ninguna fuente existe, devuelve `None` (`"unavailable"`) y nunca inventa límites usando la RAM física del host.
+  - `deduplicate_storage_roots()` (`:195-214`) y `measure_bot_storage_metrics()` (`:263-348`): implementan la **Opción A** midiendo sin seguir symlinks `base_dir` más cualquier ruta configurada fuera (`data_dir`, `workspace_dir`, `work_dir`, `links_dir`, `bin_dir`) tras deduplicar subárboles anidados; registran warnings y propagan `bot_disk_error` (o `bot_disk_used_bytes=None` si ninguna raíz pudo leerse) ante fallos de permisos/E/S. La cuota (`bot_disk_limit_bytes`) solo se rellena desde `SERVER_DISK` (MiB >= 128) o `config.max_disk_gb` cuando `disk_limit_mode == "manual"`; en `auto` sin cuota individual devuelve `None` (`"unavailable"`).
+  - `quick_owner_telemetry()` (`:351-416`): mantiene firma posicional compatible y rellena tanto las métricas del host existentes para `/admin` como las nuevas métricas separadas del contenedor/bot (cambiando también bloques silenciosos a logs `debug`/`warning`).
+
+• Endpoint API `bot_source/telegram-bot/core/webapp_api.py` (`:449-490`):
+  - `_build_overview_payload()` ahora pasa `config=self.config` a `quick_owner_telemetry()`.
+  - `payload["resources"]` expone explícitamente los campos del contenedor/bot (`container_ram_*`, `bot_ram_*`, `bot_disk_*`, `active_threads`) y separa cualquier valor global del servidor bajo prefijo `host_*` (`host_cpu_pct`, `host_ram_used_bytes`, `host_ram_total_bytes`, `host_disk_free_bytes`, `host_disk_total_bytes`, manteniendo `cpu_pct` para compatibilidad de API), eliminando las claves ambiguas sin prefijo `ram_used_bytes`, `ram_total_bytes`, `disk_free_bytes` y `disk_total_bytes`.
+
+• Frontend `src/miniapp/types.ts` (`:29-47`) y `src/miniapp/screens/PanelScreen.tsx` (`:82-194`):
+  - Implementada la **Opción 1** en las tarjetas principales del panel (`aria-label="Recursos del bot y contenedor"`), sin métricas del host:
+    1) **RAM del contenedor**: `container_ram_bytes` vs `container_ram_limit_bytes` (o `"Sin límite de contenedor detectado"`, sin barra ficticia).
+    2) **RAM del bot (procesos)**: `bot_ram_bytes` cuando `bot_ram_available` es `true`, con `%` respecto al límite del contenedor si existe.
+    3) **Almacenamiento del bot**: `bot_disk_used_bytes` (instancia completa deduplicada) vs cuota real `bot_disk_limit_bytes` si existe, o `"Cuota individual no expuesta"` / aviso de lectura parcial/error si falló el escaneo.
+    4) **Ejecución del bot**: `${active_threads} hilos activos` + estado de sesión (`overview.user_session`).
+  - Se mantiene intacta la tarjeta `"Espacio de archivos (/ls)"` (`overview.workspace`).
+
+2) BUNDLE FRONTEND COMPILADO Y TRANSPORTE TEMPORAL (`webapp_staging/`)
+• `vite build` y `tsc --noEmit` ejecutados limpiamente tras los cambios del frontend.
+• Nuevo bundle generado en `bot_source/telegram-bot/webapp_dist/` y copiado temporalmente a `bot_source/telegram-bot/webapp_staging/` (en caso de que el exportador de AI Studio vuelva a omitir `webapp_dist/` al sincronizar con GitHub; ChatGPT/usuario puede mover `webapp_staging/*` a `webapp_dist/` y borrar `webapp_staging/` antes de `/update`, eliminando el bundle antiguo `index-D8gUIVGP.js`):
+  - `index.html` (`1481` bytes) — SHA-1 archivo `7ba21e8eac6e814e2e3c54282b7cbf91f2ee8948` (referencia `/assets/index-BSaV7ULs.js` y `/assets/index-Bff2pYtv.css`)
+  - `assets/index-BSaV7ULs.js` (`810377` bytes) — SHA-1 archivo `1700ab2417704b74eef57c3c93b2e86590932675`
+  - `assets/index-Bff2pYtv.css` (`49536` bytes) — SHA-1 archivo `f716424315e6b3fd724a442d401062fd9dadbeba`
+
+3) PRUEBAS Y VERIFICACIÓN EN ESTE TURNO
+• Frontend:
+  - `vite build` (`compile_applet`): OK.
+  - `tsc --noEmit` (`lint_applet`): OK.
+• Python 3.11.2 (compilación y análisis estático sobre `core/resource_monitor.py`, `core/webapp_api.py`, `tests/test_webapp_api.py`):
+  - `python3 -W error::DeprecationWarning -m compileall -q`: OK.
+  - `ast.parse` + `symtable`: `SYMTABLE_OK` (0 nombres indefinidos reales).
+• Suites en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`, usando stubs locales donde faltan paquetes opcionales en sandbox):
+  - `tests.test_webapp_api`:                        4/4 OK (`0.089s`, incluye `test_container_bot_ram_and_storage_separation_and_error_cases` cubriendo cgroup v2, cgroup v1 centinela + `SERVER_MEMORY`, ausencia de límite, cgroup corrupto con warning, deduplicación `base_dir`+ruta externa sin symlinks, `SERVER_DISK`/cuota manual/`None`, `PermissionError` en almacenamiento y respuesta `/webapp/api/overview` sin claves host ambiguas).
+  - `tests.test_webapp_deploy`:                     8/8 OK (`0.046s`).
+  - `tests.test_webapp_actions`:                    7/7 OK (`4.317s`, `ffmpeg`/`ffprobe` reales).
+  - `tests.test_webapp_tls`:                        6/6 OK (`1.760s`, TLS/x509 real).
+  - `tests.test_webapp_tunnel`:                     4/4 OK (`0.623s`, subproceso real).
+  - `tests.test_health_backup`:                     7/7 OK (`0.234s`).
+  - `tests.test_regression`:                      16/16 OK (`0.464s`).
+  - `tests.test_admin_limits_fair_queue_and_mirror`: 5/5 OK (`0.627s`).
+
+4) PENDIENTE EN PRODUCCIÓN
+• Sincronizar con GitHub verificando que `bot_source/telegram-bot/webapp_dist/` quede actualizado con `index-BSaV7ULs.js` (usando `webapp_staging/` si AI Studio vuelve a omitir `webapp_dist/`).
+• Ejecutar `/update` en el bot real y comprobar en la Mini App dentro de Telegram que RAM y Almacenamiento reflejan el entorno del contenedor/bot y no el nodo host (además de revisar las verificaciones pendientes de las Secciones 34 y 36).
+============================================================================================
+

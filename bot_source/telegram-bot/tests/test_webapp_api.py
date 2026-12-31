@@ -15,6 +15,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 BOT_ROOT = Path(__file__).resolve().parents[1]
@@ -710,6 +711,162 @@ class TestWebAppApiAndSSE(unittest.TestCase):
                 await ds_off.stop()
 
                 await db.close()
+
+        self._run_with_env(_run())
+
+    def test_container_bot_ram_and_storage_separation_and_error_cases(self) -> None:
+        from core.resource_monitor import (
+            measure_bot_storage_metrics,
+            quick_owner_telemetry,
+            read_container_ram_metrics,
+        )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "bot_instance"
+                data_dir = base_dir / "data"
+                ws_dir = data_dir / "workspace"
+                work_dir = base_dir / "temp_work"
+                links_dir = root / "external_links"
+                bin_dir = base_dir / "bin"
+                for d in (ws_dir, work_dir, links_dir, bin_dir):
+                    d.mkdir(parents=True, exist_ok=True)
+
+                (ws_dir / "clip.bin").write_bytes(b"a" * 4000)
+                (work_dir / "tmp.bin").write_bytes(b"b" * 2000)
+                (links_dir / "ext.bin").write_bytes(b"c" * 3000)
+                outside = root / "outside_big.bin"
+                outside.write_bytes(b"z" * 50000)
+                try:
+                    os.symlink(outside, base_dir / "escape.bin")
+                except OSError:
+                    pass
+
+                cfg = BotConfig(
+                    api_id=1234,
+                    api_hash="HASH_TEST_VALUE",
+                    bot_token=TEST_BOT_TOKEN,
+                    owner_id=OWNER_ID,
+                    base_dir=base_dir,
+                    data_dir=data_dir,
+                    workspace_dir=ws_dir,
+                    work_dir=work_dir,
+                    links_dir=links_dir,
+                    bin_dir=bin_dir,
+                    db_path=data_dir / "bot.db",
+                    max_ram_gb=16.0,
+                    ram_limit_mode="auto",
+                    max_disk_gb=500.0,
+                    disk_limit_mode="auto",
+                    webapp_enabled=True,
+                    webapp_url="https://bot.example.com/webapp",
+                )
+
+                # 1) cgroup v2 vs host 128 GiB: no debe contaminar límite ni uso del bot
+                cg_v2 = root / "cg_v2"
+                cg_v2.mkdir()
+                (cg_v2 / "memory.current").write_text(str(2 * 1024**3), encoding="utf-8")
+                (cg_v2 / "memory.stat").write_text(f"anon 100\ninactive_file {512 * 1024**2}\n", encoding="utf-8")
+                (cg_v2 / "memory.max").write_text(str(4 * 1024**3), encoding="utf-8")
+
+                ram_v2 = read_container_ram_metrics(config=cfg, cgroup_root=cg_v2, environ={})
+                self.assertEqual(ram_v2["container_ram_bytes"], int(1.5 * 1024**3))
+                self.assertEqual(ram_v2["container_ram_limit_bytes"], 4 * 1024**3)
+                self.assertEqual(ram_v2["container_ram_source"], "cgroup_v2")
+                self.assertEqual(ram_v2["container_ram_limit_source"], "cgroup_v2")
+
+                # 2) cgroup v1 con centinela sin límite -> SERVER_MEMORY -> manual -> unavailable
+                cg_v1 = root / "cg_v1"
+                (cg_v1 / "memory").mkdir(parents=True)
+                (cg_v1 / "memory" / "memory.usage_in_bytes").write_text(str(700 * 1024**2), encoding="utf-8")
+                (cg_v1 / "memory" / "memory.limit_in_bytes").write_text(str(1 << 50), encoding="utf-8")
+
+                ram_env = read_container_ram_metrics(config=cfg, cgroup_root=cg_v1, environ={"SERVER_MEMORY": "3072"})
+                self.assertEqual(ram_env["container_ram_bytes"], 700 * 1024**2)
+                self.assertEqual(ram_env["container_ram_limit_bytes"], 3 * 1024**3)
+                self.assertEqual(ram_env["container_ram_limit_source"], "env_server_memory")
+
+                # Modo auto sin SERVER_MEMORY ni cgroup válido -> límite None (no usar default/host)
+                ram_unavail = read_container_ram_metrics(config=cfg, cgroup_root=cg_v1, environ={})
+                self.assertIsNone(ram_unavail["container_ram_limit_bytes"])
+                self.assertEqual(ram_unavail["container_ram_limit_source"], "unavailable")
+
+                # Con cgroup v2 ilegible/corrupto -> warning y valor None sin romper
+                cg_bad = root / "cg_bad"
+                cg_bad.mkdir()
+                (cg_bad / "memory.current").write_text("not_a_number", encoding="utf-8")
+                (cg_bad / "memory.max").write_text("bad_max", encoding="utf-8")
+                with self.assertLogs("core.resource_monitor", level="WARNING"):
+                    ram_bad = read_container_ram_metrics(config=cfg, cgroup_root=cg_bad, environ={})
+                self.assertIsNone(ram_bad["container_ram_bytes"])
+                self.assertIsNone(ram_bad["container_ram_limit_bytes"])
+
+                # 3) Almacenamiento: deduplicación base_dir + links_dir externo, sin symlinks y sin cuota ficticia
+                disk_auto = measure_bot_storage_metrics(config=cfg, environ={})
+                self.assertEqual(disk_auto["bot_disk_used_bytes"], 9000)
+                self.assertIsNone(disk_auto["bot_disk_limit_bytes"])
+                self.assertEqual(disk_auto["bot_disk_limit_source"], "unavailable")
+                self.assertIsNone(disk_auto["bot_disk_error"])
+
+                disk_env = measure_bot_storage_metrics(config=cfg, environ={"SERVER_DISK": "10240"})
+                self.assertEqual(disk_env["bot_disk_limit_bytes"], 10 * 1024**3)
+                self.assertEqual(disk_env["bot_disk_limit_source"], "env_server_disk")
+
+                cfg.disk_limit_mode = "manual"
+                cfg.max_disk_gb = 25.0
+                disk_man = measure_bot_storage_metrics(config=cfg, environ={})
+                self.assertEqual(disk_man["bot_disk_limit_bytes"], 25 * 1024**3)
+                self.assertEqual(disk_man["bot_disk_limit_source"], "config_manual")
+                cfg.disk_limit_mode = "auto"
+
+                # Error de lectura (PermissionError) no inventa 0 ni oculta fallo
+                with (
+                    patch("core.resource_monitor.os.scandir", side_effect=PermissionError("denied")),
+                    self.assertLogs("core.resource_monitor", level="WARNING"),
+                ):
+                    disk_err = measure_bot_storage_metrics(config=cfg, environ={})
+                self.assertIsNone(disk_err["bot_disk_used_bytes"])
+                self.assertIsNotNone(disk_err["bot_disk_error"])
+
+                # 4) Endpoint /webapp/api/overview separa host vs contenedor/bot
+                host_vm = types.SimpleNamespace(used=64 * 1024**3, total=128 * 1024**3)
+                host_du = types.SimpleNamespace(total=2000 * 1024**3, used=1500 * 1024**3, free=500 * 1024**3)
+                api = WebAppAPI(
+                    cfg,
+                    user_session=types.SimpleNamespace(status_label=lambda: "Activa"),
+                )
+                owner_hdr = {
+                    "X-Telegram-Init-Data": _sign_init_data({"id": OWNER_ID, "username": "owner_u", "first_name": "Boss"}),
+                }
+                with (
+                    patch("core.resource_monitor.psutil.virtual_memory", return_value=host_vm),
+                    patch("core.resource_monitor.shutil.disk_usage", return_value=host_du),
+                    patch(
+                        "core.webapp_api.quick_owner_telemetry",
+                        side_effect=lambda wd, thr, **kw: quick_owner_telemetry(
+                            wd,
+                            thr,
+                            config=kw.get("config"),
+                            cgroup_root=cg_v2,
+                            environ={},
+                        ),
+                    ),
+                ):
+                    r_ov = await api.handle_overview(_fake_request(headers=owner_hdr))
+                self.assertEqual(r_ov.status, 200)
+                d_ov = _parse_json(r_ov)
+                res = d_ov["resources"]
+                self.assertEqual(res["container_ram_bytes"], int(1.5 * 1024**3))
+                self.assertEqual(res["container_ram_limit_bytes"], 4 * 1024**3)
+                self.assertEqual(res["bot_disk_used_bytes"], 9000)
+                self.assertIsNone(res["bot_disk_limit_bytes"])
+                self.assertEqual(res["host_ram_total_bytes"], 128 * 1024**3)
+                self.assertEqual(res["host_disk_total_bytes"], 2000 * 1024**3)
+                self.assertNotIn("ram_used_bytes", res)
+                self.assertNotIn("ram_total_bytes", res)
+                self.assertNotIn("disk_free_bytes", res)
+                self.assertNotIn("disk_total_bytes", res)
 
         self._run_with_env(_run())
 

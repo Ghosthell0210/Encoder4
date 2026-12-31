@@ -27,13 +27,23 @@ export interface MeResponse {
 }
 
 export interface OverviewResources {
-  cpu_pct: number;
-  ram_used_bytes: number;
-  ram_total_bytes: number;
-  bot_ram_bytes: number;
-  disk_free_bytes: number;
-  disk_total_bytes: number;
+  container_ram_bytes: number | null;
+  container_ram_limit_bytes: number | null;
+  container_ram_source: string;
+  container_ram_limit_source: string;
+  bot_ram_bytes: number | null;
+  bot_ram_available: boolean;
+  bot_disk_used_bytes: number | null;
+  bot_disk_limit_bytes: number | null;
+  bot_disk_limit_source: string;
+  bot_disk_error: string | null;
   active_threads: number;
+  cpu_pct?: number;
+  host_cpu_pct?: number;
+  host_ram_used_bytes?: number;
+  host_ram_total_bytes?: number;
+  host_disk_free_bytes?: number;
+  host_disk_total_bytes?: number;
 }
 
 export interface OverviewResponse {

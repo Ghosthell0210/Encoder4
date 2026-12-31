@@ -80,13 +80,24 @@ export function PanelScreen({
   }
 
   const res = overview.resources ?? null;
-  const ramPct =
-    res && res.ram_total_bytes > 0 ? Math.round((res.ram_used_bytes / res.ram_total_bytes) * 100) : null;
-  const diskUsed =
-    res && res.disk_total_bytes > 0 ? Math.max(0, res.disk_total_bytes - res.disk_free_bytes) : null;
-  const diskPct =
-    res && res.disk_total_bytes > 0 && diskUsed !== null
-      ? Math.round((diskUsed / res.disk_total_bytes) * 100)
+  const containerRamLimit =
+    res && res.container_ram_limit_bytes !== null && res.container_ram_limit_bytes > 0
+      ? res.container_ram_limit_bytes
+      : null;
+  const containerRamPct =
+    res && res.container_ram_bytes !== null && containerRamLimit !== null
+      ? Math.round((res.container_ram_bytes / containerRamLimit) * 100)
+      : null;
+  const botRamBytes = res && res.bot_ram_available && res.bot_ram_bytes !== null ? res.bot_ram_bytes : null;
+  const botRamPct =
+    botRamBytes !== null && containerRamLimit !== null
+      ? Math.round((botRamBytes / containerRamLimit) * 100)
+      : null;
+  const botDiskLimit =
+    res && res.bot_disk_limit_bytes !== null && res.bot_disk_limit_bytes > 0 ? res.bot_disk_limit_bytes : null;
+  const botDiskPct =
+    res && res.bot_disk_used_bytes !== null && botDiskLimit !== null
+      ? Math.round((res.bot_disk_used_bytes / botDiskLimit) * 100)
       : null;
 
   return (
@@ -140,30 +151,52 @@ export function PanelScreen({
         </div>
       </section>
 
-      {/* Recursos del servidor (solo owner recibe overview.resources) */}
+      {/* Recursos del bot y contenedor (solo owner recibe overview.resources) */}
       {isOwner && (
-        <section aria-label="Recursos del servidor" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <section aria-label="Recursos del bot y contenedor" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <MetricCard
-            label="CPU del servidor"
-            value={res ? `${res.cpu_pct.toFixed(1)}%` : 'No disponible'}
-            sub={res ? `${res.active_threads} hilos activos` : 'Sin lectura'}
-            pct={res ? res.cpu_pct : null}
+            label="RAM del contenedor"
+            value={res && res.container_ram_bytes !== null ? formatBytes(res.container_ram_bytes) : 'No disponible'}
+            sub={
+              res
+                ? containerRamLimit !== null
+                  ? `de ${formatBytes(containerRamLimit)}`
+                  : 'Sin límite de contenedor detectado'
+                : 'Sin lectura'
+            }
+            pct={containerRamPct}
           />
           <MetricCard
-            label="Memoria RAM"
-            value={res ? formatBytes(res.ram_used_bytes) : 'No disponible'}
-            sub={res ? `de ${formatBytes(res.ram_total_bytes)}` : 'Sin lectura'}
-            pct={ramPct}
+            label="RAM del bot (procesos)"
+            value={botRamBytes !== null ? formatBytes(botRamBytes) : 'No disponible'}
+            sub={
+              botRamPct !== null
+                ? `${botRamPct}% del límite asignado`
+                : botRamBytes !== null
+                  ? 'Árbol de procesos activo'
+                  : 'Sin lectura de procesos'
+            }
+            pct={botRamPct}
           />
           <MetricCard
-            label="Almacenamiento libre"
-            value={res ? formatBytes(res.disk_free_bytes) : 'No disponible'}
-            sub={res ? `de ${formatBytes(res.disk_total_bytes)}` : 'Sin lectura'}
-            pct={diskPct}
+            label="Almacenamiento del bot"
+            value={res && res.bot_disk_used_bytes !== null ? formatBytes(res.bot_disk_used_bytes) : 'No disponible'}
+            sub={
+              res
+                ? res.bot_disk_error && res.bot_disk_used_bytes === null
+                  ? 'Error al leer directorios'
+                  : botDiskLimit !== null
+                    ? `de ${formatBytes(botDiskLimit)}${res.bot_disk_error ? ' · lectura parcial' : ''}`
+                    : res.bot_disk_error
+                      ? 'Lectura parcial · sin cuota'
+                      : 'Cuota individual no expuesta'
+                : 'Sin lectura'
+            }
+            pct={botDiskPct}
           />
           <MetricCard
-            label="RAM del bot"
-            value={res ? formatBytes(res.bot_ram_bytes) : 'No disponible'}
+            label="Ejecución del bot"
+            value={res ? `${res.active_threads} hilos activos` : 'No disponible'}
             sub={overview.user_session ? `Sesión: ${overview.user_session}` : 'Sesión no disponible'}
           />
         </section>

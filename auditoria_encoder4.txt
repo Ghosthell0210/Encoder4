@@ -1869,3 +1869,41 @@ El acceso directo desde navegador externo no es una prueba válida de la Mini Ap
 6) CONCLUSIÓN
 Los dos problemas detectados en la sección 31 están corregidos en el código remoto y la cobertura de tests contempla los casos principales. El bundle webapp_dist permanece intacto. No hay todavía evidencia de despliegue ni de funcionamiento real dentro de Telegram; esa es la única aceptación pendiente antes de dar el incidente por cerrado.
 ============================================================================================
+
+
+============================================================================================
+34. INCIDENCIA EN PRODUCCIÓN — getChatMenuButton PREDETERMINADO SIGUE EN COMMANDS
+Fecha: 2026-12-31
+Evidencia aportada por el usuario:
+"Mini App lista (HTTPS): https://largely-permission-excess-turning.trycloudflare.com/webapp
+Aviso: no se pudo actualizar el botón de menú automáticamente (discrepancy: getChatMenuButton (predeterminado) devolvió type=commands en lugar de web_app.)."
+
+1) QUÉ CONFIRMA
+- El proceso obtuvo una URL HTTPS de Quick Tunnel y notificó /webapp.
+- Telegram devolvió type=commands al verificar el botón predeterminado.
+- La verificación evita declarar un éxito falso.
+- El mensaje no demuestra que la Mini App esté caída ni que se haya consultado el botón del owner: _verify_menu_button_targets() retorna al fallar la comprobación predeterminada.
+
+2) CAMINO REVISADO EN fa53131
+- Hydrogram intenta app.set_chat_menu_button(menu_button=MenuButtonWebApp(...)) sin chat_id.
+- Si la lectura no coincide, se usa setChatMenuButton con {"menu_button":{"type":"web_app","text":...,"web_app":{"url":...}}}, también sin chat_id.
+- Después getChatMenuButton con cuerpo vacío vuelve a devolver commands.
+- La estructura del payload corresponde al uso previsto de Bot API; el mensaje no identifica por sí solo por qué Telegram conserva commands.
+
+3) INVESTIGACIÓN PARA GEMINI ANTES DE CAMBIAR CÓDIGO
+a) Registrar resultados HTTP/JSON saneados de cada setChatMenuButton, tanto Hydrogram como fallback, indicando si devuelven ok=true.
+b) Registrar respuesta JSON saneada de getChatMenuButton inmediatamente después de cada setter.
+c) Revisar todos los puntos que configuran commands/default o web_app y detectar tareas concurrentes, reinicios o instancias duplicadas que puedan sobrescribir el botón.
+d) Confirmar que el token del proceso corresponde al bot esperado, sin imprimirlo ni almacenarlo en logs.
+e) Probar aisladamente setChatMenuButton sin chat_id y después getChatMenuButton sin chat_id con el token del proceso, guardando solo resultados saneados.
+f) Si la prueba aislada deja web_app pero el proceso lee commands, investigar sobrescritura posterior/otra instancia. Si la prueba aislada también lee commands, investigar el resultado efectivo del endpoint y la configuración del bot.
+
+4) NO HACER
+- No tocar frontend, URL HTTPS ni HMAC a ciegas.
+- No relajar ni silenciar la verificación.
+- No asumir que el override del owner es la causa: el mensaje señala el botón predeterminado.
+- No declarar éxito hasta confirmar type=web_app y la URL esperada.
+
+5) CRITERIO DE CIERRE
+Identificar causa con evidencia, añadir una prueba reproducible y confirmar el botón predeterminado y el chat del owner en Telegram real. El usuario todavía no ha confirmado que el botón aparezca.
+============================================================================================

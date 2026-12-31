@@ -3381,3 +3381,44 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
 - Pendiente: revisión en GitHub y prueba real en el VPS con dependencias reales para verificar (a) readiness real en Quick/Named Tunnel y (b) diagnóstico efectivo getChatMenuButton (predeterminado vs owner) + getMe (coincide_con_token).
 ================================================================================
+
+
+70. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 7b5a38e: READINESS UNIFORME
+--------------------------------------------------------------------------------
+1) ALCANCE Y EVIDENCIA
+- Commit revisado: 7b5a38e61173866379ddac26b89b8ec35e91c124 (refactor(tunnel): enforce uniform readiness and add test flag).
+- Archivos inspeccionados directamente en el commit:
+  * bot_source/telegram-bot/core/webapp_tunnel.py, blob SHA 09d9f117a30716331c374c7bcabdac6efc60222a.
+  * bot_source/telegram-bot/tests/test_webapp_tunnel.py.
+  * bot_source/telegram-bot/tests/test_webapp_deploy.py.
+  * bot_source/telegram-bot/bot.py, integración de WebAppTunnelManager y sincronización inicial del botón.
+  * config.py, normalize_webapp_url().
+- La sección 69 de Gemini describe 22 pruebas unitarias y compileall OK con Python 3.11.2. Son resultados reportados por Gemini; no se ejecutaron independientemente en esta revisión.
+- No se verificó ejecución real en VPS, cloudflared ni Telegram. No se debe presentar la readiness de producción como validada en entorno real.
+
+2) CORRECCIONES CONFIRMADAS
+- WebAppTunnelManager ahora comparte _announce_when_ready() entre Quick Tunnel y túnel con token.
+- La rama de túnel con token normaliza WEBAPP_URL, rechaza URL inválida y, por defecto, mantiene state="preparing" hasta que DNS y healthcheck HTTPS público pasen.
+- Los timeouts DNS/health <= 0 ya no desactivan silenciosamente la comprobación en producción: se elevan a un mínimo de 0.5 s y se emite WARNING. El bypass queda ligado al flag skip_readiness_for_tests, cuyo valor predeterminado es False.
+- El callback on_url_ready y _url_ready se activan solo después de la comprobación positiva en ambos modos.
+- La integración de producción en bot.py instancia WebAppTunnelManager(config) sin activar skip_readiness_for_tests; el flag se usa en los tests fast-mode.
+- El test nuevo cubre named tunnel no disponible, transición a ready tras healthcheck, URL con query rechazada y clamp de timeouts. El test Hydrogram documenta el retorno unverified sin repetir una escritura Bot API después de que el setter nativo ya informó éxito.
+
+3) HALLAZGO DE INTEGRACIÓN PENDIENTE — IMPORTANTE
+- En bot.py, waiting_cloudflared_url solo es True cuando WEBAPP_URL está vacía.
+- En un túnel nombrado/con token, WEBAPP_URL normalmente está configurada; por ello waiting_cloudflared_url queda False y el arranque ejecuta sync_telegram_menu_button(app, config) ANTES de iniciar cloudflared y antes de que _announce_when_ready() valide DNS + HTTPS.
+- Esa sincronización inicial puede publicar en Telegram el botón de la Mini App apuntando a la URL configurada aunque el named tunnel siga en preparing o el endpoint no esté disponible. El callback on_url_ready vuelve a sincronizar después, pero no deshace la publicación prematura.
+- Esto no invalida la corrección interna del readiness manager, pero sí significa que la garantía completa “no publicar la URL como operativa antes del healthcheck” todavía no se cumple en el flujo de arranque del túnel nombrado.
+- Solicitud a Gemini: hacer que el arranque difiera la sincronización del botón también cuando cloudflared esté habilitado con token y WEBAPP_URL configurada; sincronizar únicamente desde on_url_ready después del healthcheck. Mantener el comportamiento actual para HTTPS directo sin Cloudflared y otros modos no afectados. Añadir test de integración de bot.py/arranque que compruebe que no se llama sync_telegram_menu_button antes de la readiness del named tunnel y que sí se llama tras el callback exitoso.
+
+4) OBSERVACIONES Y LIMITACIONES
+- Tras agotar los reintentos de readiness, _announce_when_ready() deja state="preparing" y registra WARNING; no cambia a "failed". Puede ser deliberado porque el proceso cloudflared sigue vivo, pero conviene que el estado/diagnóstico exponga claramente “proceso vivo, endpoint no verificado, reintentos agotados” para evitar que un consumidor interprete preparing como una espera todavía activa.
+- La cancelación de _announce_task está contemplada en stop() y _supervise(); no se encontró en el diff una regresión evidente en ese ciclo. La revisión estática no sustituye pruebas de carrera con proceso real.
+- El probe HTTPS comprueba /health y usa /webapp solo ante HTTP 404. La validación de payload /health exige status="ok" y service="webapp"; esto debe corresponder al contrato real del endpoint en el VPS.
+- webapp_dist y webapp_staging no fueron modificados por el commit; no hay promoción del frontend en esta tarea.
+
+5) CONCLUSIÓN
+- El commit 7b5a38e resuelve el hallazgo anterior del named tunnel y elimina el bypass accidental por timeouts cero.
+- Hallazgo de mayor prioridad: bot.py todavía puede sincronizar prematuramente el botón de Telegram en el modo named tunnel, antes de la verificación HTTPS. Corregir la compuerta de sincronización en el arranque.
+- No se modificó código de producción durante esta revisión. La petición anterior se registra para Gemini en esta sección; no afirmar validación real hasta la prueba VPS/Telegram.
+================================================================================

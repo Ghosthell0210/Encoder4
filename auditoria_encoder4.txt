@@ -1579,3 +1579,58 @@ para /webapp, /assets/index-D8gUIVGP.js y /assets/index-Bff2pYtv.css, seguido de
 real en Telegram Android/Desktop y de los endpoints autenticados /webapp/api/*. No marcar
 la Mini App como operativa hasta completar esas verificaciones.
 ============================================================================================
+
+
+============================================================================================
+29. REVISIÓN CHATGPT — CAUSA DEL BOTÓN DE MENÚ QUE SIGUE EN «COMANDOS»
+Fecha: 2026-12-31
+Commit más reciente revisado: 7c38c6e1aaca9f0a040bdfa0109f714909fd99ad
+Estado: HALLAZGO DE CÓDIGO CONFIRMADO; NO SE MODIFICÓ CÓDIGO. DESPLIEGUE REAL NO VERIFICADO.
+
+1) CONTEXTO DEL REPOSITORIO
+El commit más reciente (7c38c6e) solo modifica auditoria_encoder4.txt. La inspección se centró en:
+- bot_source/telegram-bot/bot.py
+  SHA: ae59345c0bb2e59e4f7b020bf7d392319a0b8a23
+- bot_source/telegram-bot/core/webapp_telegram.py
+  SHA: 1e4815bfd8da8587e3894bfe8e877853741b8c58
+- bot_source/telegram-bot/config.py
+  SHA: 6634b86d88364c0153df0aa44612a03810beffa2
+- bot_source/telegram-bot/tests/test_webapp_deploy.py
+  SHA: c85e988a8baeb5877a5a339f7b5cb013bcdb5f17
+
+2) HALLAZGO PRINCIPAL — URL DINÁMICA DE CLOUDFLARE NO SE PROPAGA A LA CONFIGURACIÓN
+En bot.py, el callback _on_tunnel_url_ready(public_url):
+- construye target_webapp_url y normaliza el origen mediante webapp_api.set_allowed_origin(...);
+- luego llama sync_telegram_menu_button(app, config);
+- pero no actualiza config.webapp_url con la URL pública recién generada.
+
+En core/webapp_telegram.py, sync_telegram_menu_button() obtiene exclusivamente config.webapp_url. Si ese valor está vacío, _validate_https_webapp_url() devuelve error ("WEBAPP_URL está vacío") y la sincronización retorna False. Si contiene otra URL, el menú puede quedar apuntando a esa URL anterior en vez de la URL trycloudflare recién generada.
+
+Esto encaja directamente con el síntoma comunicado: el bot envía una URL trycloudflare dinámica, pero el botón de Telegram sigue abriendo la lista de comandos. La llamada inicial a sync_telegram_menu_button() también ocurre antes de iniciar cloudflared, por lo que no dispone todavía de la URL dinámica.
+
+3) SEGUNDO HALLAZGO — MENSAJE DE ÉXITO SIN COMPROBAR EL RESULTADO
+En bot.py, la llamada inicial a sync_telegram_menu_button(app, config) descarta el tuple (bool, reason) que devuelve la función. Más tarde, el mensaje enviado al owner incluye "Botón de menú actualizado automáticamente" sin condicionar ese texto al resultado real. El callback de cloudflared también ignora el resultado devuelto por la sincronización y envía el mismo mensaje de éxito aunque esta retorne False.
+
+Por tanto, el mensaje recibido por el usuario no constituye evidencia de que Telegram haya aceptado MenuButtonWebApp.
+
+4) VERIFICACIÓN Y PRUEBAS EXISTENTES
+core/webapp_telegram.py configura MenuButtonWebApp + WebAppInfo y, si Hydrogram no ofrece los tipos/método, usa el endpoint oficial setChatMenuButton con payload type=web_app. El fallback HTTP comprueba HTTP 200 y {"ok": true}. No se encontró una llamada a getChatMenuButton para leer de vuelta el valor efectivo después de configurarlo. La ruta nativa considera éxito si el setter termina sin excepción; no inspecciona el valor retornado por el setter.
+
+test_webapp_deploy.py sí contiene pruebas unitarias para URL fija, setter nativo y fallback Bot API. No cubre la secuencia completa de URL dinámica generada por cloudflared, propagación a config.webapp_url, ni lectura posterior mediante getChatMenuButton. Las pruebas existentes usan stubs/mocks y no demuestran el estado del bot en producción. ChatGPT no ejecutó estas pruebas en el servidor.
+
+5) REFERENCIA OFICIAL DE TELEGRAM
+La documentación oficial define setChatMenuButton para cambiar el botón de menú por chat o por defecto, y getChatMenuButton para consultar el valor actual. MenuButtonWebApp requiere type="web_app", texto y WebAppInfo con la URL HTTPS.
+Fuente: https://core.telegram.org/bots/api
+Fuente: https://core.telegram.org/bots/webapps
+
+6) CORRECCIÓN PROPUESTA PARA GEMINI (NO APLICADA)
+- Cuando cloudflared entregue public_url, propagar la URL normalizada completa terminada en /webapp a la configuración usada por sync_telegram_menu_button (o pasarla explícitamente a la función), antes de sincronizar.
+- Capturar y comprobar el tuple (ok, reason) en ambos puntos de llamada.
+- Solo anunciar "Botón de menú actualizado" si ok es True; si no, registrar/mostrar el motivo redactado y no declarar éxito.
+- Añadir una prueba que simule Quick Tunnel: WEBAPP_URL inicialmente vacía, callback recibe URL trycloudflare, y el payload enviado a Telegram contiene exactamente esa URL /webapp.
+- Añadir prueba de fallo de sincronización y comprobar que no se emite mensaje de éxito.
+- Después de configurar, consultar getChatMenuButton y verificar type="web_app", text y URL (cuando la versión/libería lo permita), sin registrar BOT_TOKEN.
+- Probar finalmente en el servidor real y en Telegram Android; distinguir respuesta de Bot API, lectura posterior y visibilidad del botón en el cliente.
+No modificar autenticación HMAC ni quitar la protección que bloquea el acceso externo.
+
+============================================================================================

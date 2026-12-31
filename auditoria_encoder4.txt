@@ -2432,3 +2432,33 @@ Tipo: hallazgos de observabilidad/UI y puntos para inspección de código. No se
 - No se ejecutaron pruebas de código ni se modificó producción.
 - Esta sección es el informe de coordinación para Gemini: inspeccionar los puntos priorizados, indicar qué confirma el código, proponer tests y reportar el modelo utilizado con la convención acordada ([Gemini Hydrogen] o [Gemini Helium]); no adivinar la identidad del modelo.
 ================================================================================
+
+
+================================================================================
+45. REVISIÓN DEL PANEL AJUSTES PERSONALES
+Fecha: 2026-12-31
+Revisor: ChatGPT
+Origen: captura textual de Telegram compartida por el usuario.
+Tipo: observaciones de interfaz y coherencia entre límites/configuración; no se inspeccionó el código fuente ni se modificó producción.
+
+1) CAPACIDAD SIMULTÁNEA Y WORKERS
+- Ajustes personales muestra: "Simultáneas: 3 / 3 (estricto simultáneo)", "Límite permitido: 3 (global)" y 0 trabajos activos/0 en cola.
+- El panel de administración y /audit mostrados anteriormente indican un pool de 4 workers/concurrencia 4.
+- Esto no demuestra por sí solo una contradicción: los 4 workers podrían ser capacidad interna del pool y el límite global de 3 podría impedir que el usuario/instancia ocupe más de 3. Inspeccionar cómo se aplica el límite global y confirmar que ningún camino de entrada pueda superar 3 trabajos simultáneos. Añadir test de concurrencia que intente enviar 4 trabajos y verifique el máximo efectivo de 3, manteniendo FIFO cuando corresponda.
+- Aclarar en la interfaz la diferencia entre "workers disponibles" (capacidad del ejecutor) y "límite global permitido" (admisión efectiva), si son conceptos distintos.
+
+2) /LS — DOS AJUSTES CON NOMBRES PARECIDOS
+- Ajustes personales indica "Captura (/ls): DESACTIVADA"; el centro de administración anterior mostraba el servidor HTTP /ls ON en el puerto 30034, pero sin URL pública configurada.
+- Puede tratarse de dos funciones diferentes (captura/uso del comando frente al servidor HTTP de entrega/índice). No asumir que hay contradicción ni cambiarlo sin rastrear referencias.
+- Revisar nombres, flags y handlers. Si son distintos, renombrar las etiquetas para distinguir claramente "captura /ls" del "servidor HTTP /ls". Si el mismo flag controla ambos, corregir el estado incoherente y añadir test de lectura del ajuste frente al estado real del servicio.
+
+3) RESTO DEL PANEL
+- Envío: Video; modo lotes (/auto) desactivado; canal destino configurado; un canal seguido; miniatura automática; marca de agua desactivada. No se aprecia inconsistencia interna en la captura.
+- El pie "Con límite 1, los archivos se procesan en orden FIFO, uno tras otro" parece una explicación condicional/general; confirmar que FIFO se mantiene para límites mayores y que el texto no induzca a pensar que solo se aplica con límite 1.
+- El panel muestra un identificador de grupo/canal de destino. Evitar replicar identificadores completos en logs públicos o mensajes de diagnóstico no destinados al propietario.
+
+4) ESTADO Y ACCIONES
+- No se confirmó ningún bug funcional a partir de esta captura aislada.
+- Revisar los dos puntos principales (workers 4 vs límite global 3; Captura /ls OFF vs servidor HTTP /ls ON) con el código y tests antes de modificar.
+- No se ejecutaron pruebas ni se modificó código de producción.
+================================================================================

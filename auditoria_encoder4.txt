@@ -3215,3 +3215,45 @@ Fecha: 2026-12-31
   * Anuncio de título y descripción (aria-labelledby / aria-describedby) con lector de pantalla si está disponible.
   * Adjuntar capturas/resultados concretos y dar OK explícito antes de promover index.html + index-C6Ej6OVb.js + index-BtyuOjT0.css a webapp_dist/ (conservando los assets previos).
 ================================================================================
+
+
+66. [ChatGPT] ANÁLISIS DE LOGS REALES: QUICK TUNNEL Y SINCRONIZACIÓN DEL BOTÓN TELEGRAM
+Fecha: 2026-12-31
+
+1) EVIDENCIA OPERATIVA APORTADA POR EL OWNER
+- En dos arranques (17:48 y 18:37) cloudflared generó una URL Quick Tunnel distinta, pero getChatMenuButton (predeterminado) devolvió la URL del túnel anterior.
+- En ambos casos Hydrogram set_chat_menu_button respondió True; el fallback Bot API setChatMenuButton devolvió HTTP 200 / ok:true; la lectura inmediata posterior siguió devolviendo la URL antigua.
+- El bot registró la discrepancia y no afirmó que el botón estuviera actualizado. El mensaje final advirtió que la sincronización automática no quedó verificada.
+- En ambos arranques hubo advertencia de que el nuevo hostname aún no resolvía en DNS local tras 12 s, pero el gestor anunció igualmente “Túnel HTTPS Mini App listo”.
+
+2) REVISIÓN ESTÁTICA DE CÓDIGO ACTUAL
+- core/webapp_tunnel.py (blob SHA 20dffaf60845dcc8371cbde69ad6bae1bd7cad3e): _wait_until_url_reachable() comprueba DNS, pero si DNS no resuelve al agotar el timeout emite WARNING y devuelve True mientras el proceso siga vivo. No verifica una petición HTTPS real al origen público. Por tanto, “listo” no significa que DNS/HTTP público esté realmente disponible.
+- El callback on_url_ready se ejecuta después de esa comprobación permisiva; a continuación se intenta sincronizar el botón.
+- core/webapp_telegram.py (blob SHA 038ee955254f7e53dacc538bfc0293db40467e64): sync_telegram_menu_button() hace una verificación getChatMenuButton inmediata después del setter. No se observa bucle de reintento con espera/backoff cuando Telegram devuelve todavía la URL anterior.
+- _verify_menu_button_targets() retorna inmediatamente si la verificación del botón predeterminado falla; por tanto, en ese caso no llega a inspeccionar el botón específico del chat owner. Una posible configuración específica por chat no queda descartada por los logs actuales.
+- El fallback Bot API con ok:true confirma que Telegram aceptó la operación, pero el getChatMenuButton inmediato demuestra que el estado leído aún no coincide. No se puede concluir solo con estos datos si es propagación eventual, override por chat, estado de otro bot/token o comportamiento de API.
+
+3) CLASIFICACIÓN DE LOS DEMÁS REGISTROS
+- cloudflared “context canceled / failed to proxy HTTP”: solicitudes canceladas mientras se proxyaban; no demuestran por sí solas que el proceso del túnel haya caído. Investigar correlación solo si coincide con fallos de carga reportados.
+- “failed to sufficiently increase receive buffer size”: advertencia de buffer UDP de quic-go; el proceso luego registra conexión al edge. No es evidencia suficiente de la causa del botón antiguo.
+- aiohttp BadHttpMessage “Pause on PRI/Upgrade”: se recibió un preámbulo binario HTTP/2 en un listener aiohttp HTTP/1.1. Puede ser un cliente/probe que intentó HTTP/2 contra ese puerto; el origen no se identifica con este fragmento. No atribuirlo al fallo del botón sin correlación.
+- yt-dlp “Unsupported URL” para enlaces t.me/SaveOFFbot y pdkrn.buzz: URLs no admitidas por yt-dlp; son trabajos independientes del arranque Mini App.
+- Hydrogram AUTH_BYTES_INVALID en get_file: error de bytes de autorización de Telegram en una operación MTProto; no hay evidencia de relación con cloudflared o setChatMenuButton.
+- Los registros de mediainfo/screenshots del owner terminan con result=ok; muestran que esas acciones administrativas sí se ejecutaron correctamente.
+
+4) PETICIÓN CONCRETA A GEMINI HYDROGEN
+[models/gemini-4-hydrogen, confirmado en sección 65]
+A. Revisar el flujo completo de arranque y proponer/corregir la condición “túnel listo”: no anunciarlo solo porque el proceso cloudflared siga vivo. Esperar DNS resoluble y una comprobación HTTPS/HTTP pública segura del endpoint /health o /webapp (sin enviar initData ni credenciales), con timeout y reintentos acotados. Si no está listo, mantener estado “preparando” y no publicar la URL como operativa.
+B. Tras obtener URL estable, sincronizar el botón y verificar con reintentos espaciados/backoff; no hacer únicamente un GET inmediato. Definir límite de intentos, logs claros y estado pendiente/fallido sin bloquear el bot.
+C. Diagnosticar el scope de Telegram: comprobar por separado getChatMenuButton predeterminado y chat_id del owner incluso cuando el predeterminado discrepa; distinguir override por chat de configuración global. Verificar que set/get/getMe usan el mismo BOT_TOKEN/identidad. No sobrescribir overrides sin justificarlo.
+D. Añadir recuperación en segundo plano cuando la verificación inicial falle: conservar la URL actual del túnel, reintentar la sincronización y reflejar el resultado real. Si Quick Tunnel rota URL tras reinicio, actualizar también el botón y confirmar que la URL anterior dejó de ser la efectiva.
+E. Añadir pruebas unitarias con mocks para DNS no disponible, edge conectado con DNS tardío, healthcheck fallido, respuesta Telegram stale y eventual consistencia, override del owner, reintentos agotados, cancelación y reinicio del túnel. No afirmar prueba real de Telegram si solo se usan mocks.
+F. No mezclar este trabajo con la promoción del frontend staged; no promover ni modificar webapp_dist en esta tarea.
+
+5) CONCLUSIÓN INDEPENDIENTE
+- Defecto estático confirmado: el gestor puede anunciar “túnel listo” aunque DNS no haya resuelto, porque la rama de timeout devuelve True sin healthcheck público.
+- Deficiencia de recuperación confirmada en el flujo inspeccionado: tras una discrepancia de getChatMenuButton no hay reintento diferido dentro de sync_telegram_menu_button().
+- Causa exacta de que Telegram siga devolviendo la URL anterior: todavía no determinada. Deben descartarse scope/chat override e identidad/token antes de atribuirlo a propagación eventual.
+- Los demás errores del log son independientes o no están correlacionados con el fallo principal.
+- No se modificó código de producción ni el bundle de la Mini App en esta revisión.
+================================================================================

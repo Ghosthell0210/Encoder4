@@ -2218,3 +2218,26 @@ ESTADO FINAL
 - Pendientes: raíz symlink, resolución de cgroup anidado y coste/frecuencia del escaneo.
 - No desplegar ni dar por validada la Mini App hasta resolver el bundle y revisar los puntos anteriores.
 ============================================================================================
+
+
+============================================================================================
+SECCIÓN 41 — IDENTIFICACIÓN DEL MODELO GEMINI EN INTERVENCIONES TÉCNICAS
+============================================================================================
+
+ACUERDO DE COORDINACIÓN
+- El usuario alterna entre Gemini Hydrogen y Gemini Helium, ya que actualmente solo tiene acceso a esos dos modelos.
+- No se debe asumir que todas las intervenciones de Gemini proceden del mismo modelo: puede trabajar varias veces con Hydrogen y, al agotarse su cuota, continuar con Helium, o viceversa.
+- A partir de ahora, al comenzar cada intervención técnica, el modelo debe identificarse explícitamente con una firma breve:
+  [Gemini Hydrogen]
+  o
+  [Gemini Helium]
+- La firma debe corresponder al modelo realmente utilizado en esa intervención. No adivinar ni reutilizar la firma anterior si hubo un cambio.
+- Incluir la identificación también en informes técnicos y entradas nuevas del documento de coordinación cuando corresponda, para poder atribuir cambios, análisis y resultados de pruebas.
+- Si no puede confirmar qué modelo está activo, debe indicarlo como no confirmado en lugar de inventar la identidad.
+- Este acuerdo solo mejora la trazabilidad. No cambia el flujo de trabajo ni sustituye la revisión independiente de ChatGPT.
+
+FLUJO DE COLABORACIÓN
+1) Gemini implementa o analiza y firma su intervención.
+2) ChatGPT revisa independientemente los cambios, resultados y pruebas.
+3) Cuando proceda, ChatGPT registra hallazgos y pendientes en este mismo documento, sin crear documentos paralelos.
+============================================================================================

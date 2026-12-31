@@ -1303,6 +1303,61 @@ class TestWebAppDeployPhase5(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_hydrogram_native_unverifiable_returns_unverified_without_redundant_bot_api_set(self) -> None:
+        from core.webapp_telegram import sync_telegram_menu_button
+
+        async def _run() -> None:
+            class _MenuBtn:
+                def __init__(self, text: str, web_app: object) -> None:
+                    self.text = text
+                    self.web_app = web_app
+
+            class _WebInfo:
+                def __init__(self, url: str) -> None:
+                    self.url = url
+
+            htypes = sys.modules["hydrogram.types"]
+            htypes.MenuButtonWebApp = _MenuBtn  # type: ignore[attr-defined]
+            htypes.WebAppInfo = _WebInfo  # type: ignore[attr-defined]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    data_dir = Path(tmp) / "data"
+                    data_dir.mkdir(parents=True)
+                    url = "https://hydro-unver.trycloudflare.com/webapp"
+                    cfg = BotConfig(
+                        api_id=123,
+                        api_hash="HASH",
+                        bot_token=TEST_TOKEN,
+                        owner_id=1001,
+                        data_dir=data_dir,
+                        webapp_enabled=True,
+                        webapp_url=url,
+                    )
+                    app_native = types.SimpleNamespace(set_chat_menu_button=AsyncMock(return_value=True))
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_get_menu_button",
+                            new=AsyncMock(return_value=(None, "timeout_red")),
+                        ),
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(True, "ok")),
+                        ) as mock_set_api,
+                        self.assertLogs("core.webapp_telegram", level="WARNING") as cm_uv,
+                    ):
+                        ok_uv, reason_uv = await sync_telegram_menu_button(app_native, cfg)
+                    self.assertFalse(ok_uv)
+                    self.assertTrue(reason_uv.startswith("unverified:"))
+                    self.assertIn("timeout_red", reason_uv)
+                    self.assertTrue((data_dir / ".webapp_menu_active").is_file())
+                    mock_set_api.assert_not_awaited()
+                    self.assertNotIn("configurado y verificado", "\n".join(cm_uv.output))
+            finally:
+                delattr(htypes, "MenuButtonWebApp")
+                delattr(htypes, "WebAppInfo")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

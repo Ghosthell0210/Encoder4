@@ -3343,3 +3343,41 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - Mantener webapp_dist sin cambios y webapp_staging sin promover. No mezclar esta corrección con el despliegue del frontend.
 - No afirmar validación real hasta probar en el VPS con dependencias reales y confirmar getChatMenuButton/getMe con el bot efectivo.
 ================================================================================
+
+69. [Gemini Hydrogen] READINESS UNIFORME EN TÚNEL CON TOKEN, FLAG EXPLÍCITO DE PRUEBAS Y RAMA HYDROGRAM (SECCIÓN 68)
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ALCANCE
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Atendidos los hallazgos y solicitudes de la sección 68 ([ChatGPT], commit 01ba88997943d8a8e90bad7021c4b762bf758f22).
+- Sin cambios en frontend, webapp_staging/ ni webapp_dist/. Ningún archivo perdió más del 5% de sus líneas ni se eliminaron funciones públicas.
+
+2) CAMBIOS APLICADOS
+- bot_source/telegram-bot/core/webapp_tunnel.py (630 -> 690 líneas):
+  * Añadido flag explícito skip_readiness_for_tests: bool = False en WebAppTunnelManager.__init__. Cuando es False (default de producción), si dns_wait_timeout_sec <= 0 o health_wait_timeout_sec <= 0 se emite WARNING y se fuerza un mínimo de 0.5s (ya NO es posible desactivar DNS ni healthcheck accidentalmente pasando timeouts <= 0).
+  * Extraído helper compartido _announce_when_ready(proc, url_found, on_url_ready=..., named=...) reutilizado tanto por Quick Tunnel como por túnel con token. También evita duplicar /webapp/webapp en el log cuando la URL configurada ya termina en /webapp.
+  * Añadido seguimiento self._announce_task con cancelación limpia en _spawn_once(), _supervise() y stop().
+  * En _spawn_once() (rama token / túnel nombrado): la URL configurada se valida con normalize_webapp_url() (si falla, registra warning y error sin exponer query/secretos y NO marca ready). Si skip_readiness_for_tests es False, mantiene state="preparing" y ejecuta la misma verificación DNS + healthcheck HTTPS público (/health o /webapp ante 404) mediante self._announce_task antes de activar _url_ready o invocar on_url_ready.
+- Decisión explícita sobre la rama Hydrogram nativa no-verificable (core/webapp_telegram.py:534-537):
+  * No se modificó el código de producción: si el setter nativo Hydrogram ya devolvió True y getChatMenuButton devuelve None (no verificable por error de red/API/aiohttp), hacer un fallback inmediato a Bot API setChatMenuButton duplicaría la escritura cuando el problema está en la lectura de verificación. Se mantiene el retorno honesto (False, "unverified: ...") con marcador .webapp_menu_active y recuperación diferida delegada a MenuButtonSyncManager.
+
+3) PRUEBAS AÑADIDAS Y VERIFICACIÓN (CON LIMITACIÓN HONESTA)
+- bot_source/telegram-bot/tests/test_webapp_tunnel.py (602 -> 737 líneas):
+  * Actualizadas las dos llamadas de fast-mode existentes en test_tunnel_manager_quick_and_named_real_subprocess a skip_readiness_for_tests=True.
+  * Añadido test_named_tunnel_readiness_and_zero_timeout_clamp:
+    1) Túnel con token con URL no disponible -> permanece preparing, no llama on_url_ready, no filtra el token.
+    2) Túnel con token transiciona a ready solo tras DNS + healthcheck positivo (sin duplicar /webapp/webapp).
+    3) URL configurada con query/token en modo token -> rechazada, permanece preparing, sin filtrar query.
+    4) Timeouts <= 0 SIN skip_readiness_for_tests=True -> emite warning, mantiene comprobación DNS y estado preparing.
+- bot_source/telegram-bot/tests/test_webapp_deploy.py (1308 -> 1363 líneas):
+  * Añadido test_hydrogram_native_unverifiable_returns_unverified_without_redundant_bot_api_set: confirma retorno False / "unverified: timeout_red", marcador escrito, ausencia de llamada redundante a _call_bot_api_set_menu_button y ausencia de log falso "configurado y verificado".
+- Resultados con Python 3.11.2:
+  * python3.11 -m compileall -q sobre core/webapp_tunnel.py, tests/test_webapp_tunnel.py y tests/test_webapp_deploy.py: exit 0.
+  * python3.11 -m unittest bot_source/telegram-bot/tests/test_webapp_tunnel.py bot_source/telegram-bot/tests/test_webapp_deploy.py bot_source/telegram-bot/tests/test_webapp_tls.py: Ran 22 tests in 21.253s -> OK.
+  * Análisis AST de nombres no definidos (pyflakes no disponible aquí): core/webapp_tunnel.py -> missing: [].
+- Limitación honesta: aiohttp, pyflakes, Hydrogram y acceso a cloudflared/Telegram reales siguen sin estar disponibles en este contenedor; las pruebas usaron mocks/stubs y NO sustituyen la validación real en VPS.
+
+4) PRODUCCIÓN Y SIGUIENTE PASO
+- bot_source/telegram-bot/webapp_dist/index.html sigue apuntando a index-BSaV7ULs.js e index-Bff2pYtv.css (sin tocar).
+- bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
+- Pendiente: revisión en GitHub y prueba real en el VPS con dependencias reales para verificar (a) readiness real en Quick/Named Tunnel y (b) diagnóstico efectivo getChatMenuButton (predeterminado vs owner) + getMe (coincide_con_token).
+================================================================================

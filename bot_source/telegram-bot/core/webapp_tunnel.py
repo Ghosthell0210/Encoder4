@@ -204,11 +204,13 @@ class WebAppTunnelManager:
         readiness_max_retries: int = 3,
         restart_backoff_base_sec: float = 5.0,
         restart_backoff_max_sec: float = 45.0,
+        skip_readiness_for_tests: bool = False,
     ) -> None:
         self.config = config
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._supervisor_task: asyncio.Task[None] | None = None
+        self._announce_task: asyncio.Task[None] | None = None
         self._url_ready = asyncio.Event()
         self._edge_connected = asyncio.Event()
         self._stopping = False
@@ -217,8 +219,18 @@ class WebAppTunnelManager:
         self._last_error: str = ""
         self._last_exit_code: int | None = None
         self._restart_count: int = 0
-        self._dns_wait_timeout_sec = max(0.0, float(dns_wait_timeout_sec))
-        self._health_wait_timeout_sec = max(0.0, float(health_wait_timeout_sec))
+        self._skip_readiness_for_tests = bool(skip_readiness_for_tests)
+        raw_dns = float(dns_wait_timeout_sec)
+        raw_health = float(health_wait_timeout_sec)
+        if not self._skip_readiness_for_tests:
+            if raw_dns <= 0:
+                logger.warning("dns_wait_timeout_sec<=0 ignorado sin skip_readiness_for_tests=True; usando 0.5s mínimo.")
+                raw_dns = 0.5
+            if raw_health <= 0:
+                logger.warning("health_wait_timeout_sec<=0 ignorado sin skip_readiness_for_tests=True; usando 0.5s mínimo.")
+                raw_health = 0.5
+        self._dns_wait_timeout_sec = max(0.0, raw_dns)
+        self._health_wait_timeout_sec = max(0.0, raw_health)
         self._health_probe_timeout_sec = max(0.5, float(health_probe_timeout_sec))
         self._probe_interval_sec = max(0.02, float(probe_interval_sec))
         self._readiness_retry_interval_sec = max(0.05, float(readiness_retry_interval_sec))
@@ -297,7 +309,7 @@ class WebAppTunnelManager:
 
     async def _wait_until_url_reachable(self, proc: asyncio.subprocess.Process, public_url: str) -> bool:
         """Exige DNS resoluble y comprobación HTTPS pública (/health o /webapp) antes de anunciar listo."""
-        if self._dns_wait_timeout_sec <= 0:
+        if self._skip_readiness_for_tests:
             return proc.returncode is None
         parsed = urlparse(public_url)
         hostname = str(parsed.hostname or "").strip()
@@ -325,9 +337,6 @@ class WebAppTunnelManager:
             )
             return False
 
-        if self._health_wait_timeout_sec <= 0:
-            return proc.returncode is None
-
         health_deadline = time.monotonic() + self._health_wait_timeout_sec
         last_reason = "timeout"
         while time.monotonic() < health_deadline:
@@ -350,6 +359,56 @@ class WebAppTunnelManager:
         )
         return False
 
+    async def _announce_when_ready(
+        self,
+        proc: asyncio.subprocess.Process,
+        url_found: str,
+        *,
+        on_url_ready: Callable[[str], Awaitable[None]] | None = None,
+        named: bool = False,
+    ) -> None:
+        max_attempts = 1 if self._skip_readiness_for_tests else (1 + self._readiness_max_retries)
+        display_url = url_found.rstrip("/")
+        if not display_url.endswith("/webapp"):
+            display_url = f"{display_url}/webapp"
+        mode_tag = "túnel con token" if named else "Quick Tunnel"
+        for attempt in range(1, max_attempts + 1):
+            if self._stopping or self._proc is not proc or proc.returncode is not None:
+                return
+            ok = await self._wait_until_url_reachable(proc, url_found)
+            if self._stopping or self._proc is not proc or proc.returncode is not None:
+                return
+            if ok:
+                self._state = "ready"
+                self._url_ready.set()
+                logger.info("Túnel HTTPS Mini App listo (%s): %s", mode_tag, display_url)
+                if on_url_ready is not None:
+                    try:
+                        await on_url_ready(url_found)
+                    except Exception as cb_exc:
+                        logger.warning("Error en callback on_url_ready (%s): %s", mode_tag, redact_secrets(str(cb_exc)))
+                return
+            self._state = "preparing"
+            self._last_error = f"disponibilidad pública no confirmada (intento {attempt}/{max_attempts})"
+            if attempt < max_attempts:
+                delay = min(self._readiness_retry_interval_sec * attempt, 30.0)
+                logger.warning(
+                    "Túnel %s (%s) permanece en 'preparando' (intento %d/%d); reintentando verificación en %.1fs.",
+                    url_found,
+                    mode_tag,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        logger.warning(
+            "Túnel %s (%s) no alcanzó disponibilidad pública verificada tras %d intentos; "
+            "no se publica como operativo.",
+            url_found,
+            mode_tag,
+            max_attempts,
+        )
+
     async def _spawn_once(
         self,
         bin_path: Path,
@@ -363,6 +422,10 @@ class WebAppTunnelManager:
         self._edge_connected = asyncio.Event()
         self._public_url = ""
         self._state = "preparing"
+        old_announce = self._announce_task
+        self._announce_task = None
+        if old_announce is not None and not old_announce.done():
+            old_announce.cancel()
 
         env = dict(os.environ)
         proto_args = ["--protocol", protocol] if protocol in {"http2", "quic"} else []
@@ -389,16 +452,27 @@ class WebAppTunnelManager:
 
         logger.info("cloudflared iniciado (pid=%s, %s -> %s).", getattr(self._proc, "pid", "?"), mode_label, target_url)
         if token:
-            configured_url = str(getattr(self.config, "webapp_url", "") or "").strip()
-            if configured_url:
-                self._public_url = configured_url
-                self._state = "ready"
-                self._url_ready.set()
-                if on_url_ready is not None:
-                    try:
-                        await on_url_ready(configured_url)
-                    except Exception as cb_exc:
-                        logger.warning("Error en callback on_url_ready (túnel con token): %s", redact_secrets(str(cb_exc)))
+            configured_url_raw = str(getattr(self.config, "webapp_url", "") or "").strip()
+            if configured_url_raw:
+                try:
+                    configured_url = normalize_webapp_url(configured_url_raw)
+                except ValueError as url_exc:
+                    self._last_error = redact_secrets(f"WEBAPP_URL inválida para túnel con token: {url_exc}")
+                    logger.warning("%s", self._last_error)
+                else:
+                    self._public_url = configured_url
+                    if self._skip_readiness_for_tests:
+                        self._state = "ready"
+                        self._url_ready.set()
+                        if on_url_ready is not None:
+                            try:
+                                await on_url_ready(configured_url)
+                            except Exception as cb_exc:
+                                logger.warning("Error en callback on_url_ready (túnel con token): %s", redact_secrets(str(cb_exc)))
+                    else:
+                        self._announce_task = asyncio.create_task(
+                            self._announce_when_ready(self._proc, configured_url, on_url_ready=on_url_ready, named=True)
+                        )
 
         self._reader_task = asyncio.create_task(self._read_output(self._proc, on_url_ready=on_url_ready, named=bool(token)))
         return True
@@ -457,6 +531,16 @@ class WebAppTunnelManager:
                         pass
                     except Exception as exc:
                         logger.warning("Error finalizando lector de cloudflared: %s", redact_secrets(str(exc)))
+                announce = self._announce_task
+                self._announce_task = None
+                if announce is not None and not announce.done():
+                    announce.cancel()
+                    try:
+                        await announce
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:
+                        logger.warning("Error finalizando verificación de disponibilidad: %s", redact_secrets(str(exc)))
                 self._proc = None
                 self._public_url = ""
                 self._state = "failed"
@@ -512,45 +596,10 @@ class WebAppTunnelManager:
                     detected = extract_trycloudflare_url(line)
                     if detected:
                         self._public_url = detected
-
-                        async def _announce_when_ready(url_found: str) -> None:
-                            max_attempts = 1 if self._dns_wait_timeout_sec <= 0 else (1 + self._readiness_max_retries)
-                            for attempt in range(1, max_attempts + 1):
-                                if self._stopping or self._proc is not proc or proc.returncode is not None:
-                                    return
-                                ok = await self._wait_until_url_reachable(proc, url_found)
-                                if self._stopping or self._proc is not proc or proc.returncode is not None:
-                                    return
-                                if ok:
-                                    self._state = "ready"
-                                    self._url_ready.set()
-                                    logger.info("Túnel HTTPS Mini App listo: %s/webapp", url_found)
-                                    if on_url_ready is not None:
-                                        try:
-                                            await on_url_ready(url_found)
-                                        except Exception as cb_exc:
-                                            logger.warning("Error en callback on_url_ready: %s", redact_secrets(str(cb_exc)))
-                                    return
-                                self._state = "preparing"
-                                self._last_error = f"disponibilidad pública no confirmada (intento {attempt}/{max_attempts})"
-                                if attempt < max_attempts:
-                                    delay = min(self._readiness_retry_interval_sec * attempt, 30.0)
-                                    logger.warning(
-                                        "Túnel %s permanece en 'preparando' (intento %d/%d); reintentando verificación en %.1fs.",
-                                        url_found,
-                                        attempt,
-                                        max_attempts,
-                                        delay,
-                                    )
-                                    await asyncio.sleep(delay)
-                            logger.warning(
-                                "Túnel %s no alcanzó disponibilidad pública verificada tras %d intentos; "
-                                "no se publica como operativo.",
-                                url_found,
-                                max_attempts,
-                            )
-
-                        pending_announce = asyncio.create_task(_announce_when_ready(detected))
+                        pending_announce = asyncio.create_task(
+                            self._announce_when_ready(proc, detected, on_url_ready=on_url_ready, named=False)
+                        )
+                        self._announce_task = pending_announce
                         continue
                 if any(tag in upper for tag in ("FTL ", "ERR ", "ERROR", "WRN ", "FAILED", "UNREGISTERED")):
                     logger.warning("cloudflared: %s", line[:240])
@@ -602,6 +651,17 @@ class WebAppTunnelManager:
                 pass
             except Exception as exc:
                 logger.warning("Error cerrando lector de cloudflared: %s", exc)
+
+        announce = self._announce_task
+        self._announce_task = None
+        if announce is not None and not announce.done():
+            announce.cancel()
+            try:
+                await announce
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("Error cerrando verificación de disponibilidad de cloudflared: %s", exc)
 
         proc = self._proc
         self._proc = None

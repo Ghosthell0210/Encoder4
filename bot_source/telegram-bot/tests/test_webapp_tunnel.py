@@ -330,7 +330,7 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                     webapp_cloudflared_protocol="http2",
                     webapp_url="",
                 )
-                mgr = WebAppTunnelManager(cfg_quick, dns_wait_timeout_sec=0.0)
+                mgr = WebAppTunnelManager(cfg_quick, skip_readiness_for_tests=True)
                 started = await mgr.start("http://127.0.0.1:30035", on_url_ready=_on_ready)
                 self.assertTrue(started)
                 url = await mgr.wait_for_url(timeout_sec=5.0)
@@ -352,7 +352,7 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                     webapp_cloudflared_protocol="http2",
                     webapp_url="https://mini.midominio.com/webapp",
                 )
-                mgr_n = WebAppTunnelManager(cfg_named, dns_wait_timeout_sec=0.0)
+                mgr_n = WebAppTunnelManager(cfg_named, skip_readiness_for_tests=True)
                 started_n = await mgr_n.start("http://127.0.0.1:30035")
                 self.assertTrue(started_n)
                 self.assertEqual(await mgr_n.wait_for_url(timeout_sec=5.0), "https://mini.midominio.com/webapp")
@@ -594,6 +594,141 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                 self.assertEqual(called_late, ["https://readiness-demo.trycloudflare.com"])
                 await mgr_late.stop()
                 self.assertEqual(mgr_late.state, "stopped")
+
+        asyncio.run(_run())
+
+    def test_named_tunnel_readiness_and_zero_timeout_clamp(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "cloudflared_named"
+                fake_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, time\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF Connected to named tunnel', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+                # 1) Túnel con token cuya URL configurada NO pasa DNS/healthcheck -> permanece preparing y NO invoca on_url_ready
+                cfg_down = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_token="SECRET_NAMED_TOK_1",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="https://named-down.example.com/webapp",
+                )
+                called_down: list[str] = []
+
+                async def _cb_down(u: str) -> None:
+                    called_down.append(u)
+
+                mgr_down = WebAppTunnelManager(
+                    cfg_down,
+                    dns_wait_timeout_sec=0.1,
+                    health_wait_timeout_sec=0.1,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=1,
+                )
+                with (
+                    patch.object(mgr_down, "_check_dns_ready", return_value=True),
+                    patch.object(mgr_down, "_check_public_health", return_value=(False, "health_http_502")),
+                    self.assertLogs("core.webapp_tunnel", level="WARNING") as cm_down,
+                ):
+                    self.assertTrue(await mgr_down.start("http://127.0.0.1:30035", on_url_ready=_cb_down))
+                    await asyncio.sleep(0.32)
+                self.assertEqual(called_down, [])
+                self.assertEqual(mgr_down.state, "preparing")
+                self.assertNotIn("Túnel HTTPS Mini App listo", "\n".join(cm_down.output))
+                self.assertNotIn("SECRET_NAMED_TOK_1", "\n".join(cm_down.output))
+                await mgr_down.stop()
+                self.assertEqual(mgr_down.state, "stopped")
+
+                # 2) Túnel con token transiciona a ready solo tras DNS + healthcheck positivo (sin duplicar /webapp)
+                hc_attempts = 0
+
+                async def _hc_flaky(_u: str) -> tuple[bool, str]:
+                    nonlocal hc_attempts
+                    hc_attempts += 1
+                    return (True, "ok_health") if hc_attempts >= 2 else (False, "health_http_530")
+
+                called_ok: list[str] = []
+
+                async def _cb_ok(u: str) -> None:
+                    called_ok.append(u)
+
+                mgr_ok = WebAppTunnelManager(
+                    cfg_down,
+                    dns_wait_timeout_sec=0.2,
+                    health_wait_timeout_sec=0.3,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=1,
+                )
+                with (
+                    patch.object(mgr_ok, "_check_dns_ready", return_value=True),
+                    patch.object(mgr_ok, "_check_public_health", side_effect=_hc_flaky),
+                    self.assertLogs("core.webapp_tunnel", level="INFO") as cm_ok,
+                ):
+                    self.assertTrue(await mgr_ok.start("http://127.0.0.1:30035", on_url_ready=_cb_ok))
+                    self.assertEqual(await mgr_ok.wait_for_url(timeout_sec=2.0), "https://named-down.example.com/webapp")
+                self.assertEqual(mgr_ok.state, "ready")
+                self.assertEqual(called_ok, ["https://named-down.example.com/webapp"])
+                ok_logs = "\n".join(cm_ok.output)
+                self.assertIn("https://named-down.example.com/webapp", ok_logs)
+                self.assertNotIn("/webapp/webapp", ok_logs)
+                await mgr_ok.stop()
+
+                # 3) URL no HTTPS / con query en modo token -> rechazada, permanece preparing
+                cfg_bad = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_token="SECRET_NAMED_TOK_2",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="https://named-bad.example.com/webapp?token=LEAK",
+                )
+                called_bad: list[str] = []
+
+                async def _cb_bad(u: str) -> None:
+                    called_bad.append(u)
+
+                mgr_bad = WebAppTunnelManager(cfg_bad)
+                with self.assertLogs("core.webapp_tunnel", level="WARNING") as cm_bad:
+                    self.assertTrue(await mgr_bad.start("http://127.0.0.1:30035", on_url_ready=_cb_bad))
+                    await asyncio.sleep(0.05)
+                self.assertEqual(mgr_bad.state, "preparing")
+                self.assertEqual(called_bad, [])
+                self.assertNotIn("LEAK", "\n".join(cm_bad.output))
+                await mgr_bad.stop()
+
+                # 4) Timeouts <= 0 SIN skip_readiness_for_tests=True NO desactivan DNS ni healthcheck
+                with self.assertLogs("core.webapp_tunnel", level="WARNING") as cm_clamp:
+                    mgr_clamp = WebAppTunnelManager(
+                        cfg_down,
+                        dns_wait_timeout_sec=0.0,
+                        health_wait_timeout_sec=0.0,
+                        probe_interval_sec=0.02,
+                        readiness_retry_interval_sec=0.05,
+                        readiness_max_retries=0,
+                    )
+                clamp_logs = "\n".join(cm_clamp.output)
+                self.assertIn("dns_wait_timeout_sec<=0 ignorado", clamp_logs)
+                self.assertIn("health_wait_timeout_sec<=0 ignorado", clamp_logs)
+                with (
+                    patch.object(mgr_clamp, "_check_dns_ready", return_value=False) as mock_dns_c,
+                    patch.object(mgr_clamp, "_check_public_health", return_value=(False, "health_http_502")),
+                    self.assertLogs("core.webapp_tunnel", level="WARNING"),
+                ):
+                    self.assertTrue(await mgr_clamp.start("http://127.0.0.1:30035"))
+                    await asyncio.sleep(0.6)
+                mock_dns_c.assert_awaited()
+                self.assertEqual(mgr_clamp.state, "preparing")
+                await mgr_clamp.stop()
 
         asyncio.run(_run())
 

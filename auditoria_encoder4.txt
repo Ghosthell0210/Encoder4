@@ -1291,3 +1291,86 @@ ESTADO CHATGPT
 • Causa exacta del filtro AI Studio: NO DEMOSTRADA.
 • Despliegue real/Telegram: NO VERIFICADO.
 ============================================================================================
+
+
+============================================================================================
+21. DECISIÓN ADOPTADA (OPCIÓN C) — MANIFIESTO EXACTO PARA SUBIDA DIRECTA A GITHUB
+Fecha: 2026-12-31
+Estado: DECISIÓN CONFIRMADA POR EL USUARIO (SIN CAMBIOS DE CÓDIGO); PENDIENTE SUBIDA MANUAL A GITHUB.
+
+1) DECISIÓN CONFIRMADA
+El usuario seleccionó la **Opción C** recomendada en la Sección 20: subir directamente a GitHub
+los 3 archivos ya compilados en `bot_source/telegram-bot/webapp_dist/` sin modificar código ni
+añadir workflows todavía.
+
+2) MANIFIESTO EXACTO A SUBIR EN GITHUB (RAMA DEL REPO DE `/update`)
+• `bot_source/telegram-bot/webapp_dist/index.html`
+  - Tamaño: `1481` bytes
+  - SHA-256: `5c3853f2c3d5526c343800e0f3e28a95e6bf8d2a1f5e64371c3d2c052650c52a`
+• `bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js`
+  - Tamaño: `809388` bytes
+  - SHA-256: `abe6036e6533cd2e4ec6d3eb2a8125bb96087f4eaf1da29c23634b3b4b7b8529`
+• `bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css`
+  - Tamaño: `49536` bytes
+  - SHA-256: `3f1e5fc17a119f6070fe4c4dde422227347d4313bf4c9360af220526f0c44127`
+
+3) VERIFICACIÓN INTEGRIDAD LOCAL
+• `bot_source/telegram-bot/webapp_dist/index.html:19-20` referencia exactamente
+  `/assets/index-D8gUIVGP.js` y `/assets/index-Bff2pYtv.css`.
+• Verificado que no existen `assets/aistudio/` ni archivos `*.map` dentro de `webapp_dist/`.
+• `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_webapp_deploy -v`: 5/5 OK
+  (usando stubs del test en este sandbox).
+
+4) VERIFICACIÓN PENDIENTE TRAS SUBIR A GITHUB
+1. Confirmar en GitHub remoto (y por ChatGPT) que los 3 archivos existen y coinciden con los SHA-256.
+2. Ejecutar `/update` (o actualización del servidor) para sincronizar `webapp_dist/` al bot real.
+3. Probar carga HTTP/HTTPS del `index.html`, assets JS/CSS, endpoints autenticados y apertura real
+   desde el botón de menú en Telegram Android/Desktop.
+============================================================================================
+
+
+============================================================================================
+22. COPIA EN RUTA ALTERNATIVA PARA SYNC DE AI STUDIO (`webapp_staging/`)
+Fecha: 2026-12-31
+Estado: COPIA VERIFICADA EN WORKSPACE LOCAL; PENDIENTE PUSH DESDE AI STUDIO Y MOVIMIENTO EN GITHUB.
+
+1) UBICACIÓN TEMPORAL CREADA EN EL WORKSPACE
+Para comprobar si el sincronizador de AI Studio permite subir el bundle cuando no está dentro de
+una carpeta con nombre `*dist*` ni mencionada en `.gitignore`, se copiaron de forma exacta los
+3 archivos compilados a `bot_source/telegram-bot/webapp_staging/`:
+
+• `bot_source/telegram-bot/webapp_staging/index.html`
+  - Tamaño: `1481` bytes
+  - SHA-256: `5c3853f2c3d5526c343800e0f3e28a95e6bf8d2a1f5e64371c3d2c052650c52a`
+• `bot_source/telegram-bot/webapp_staging/assets/index-D8gUIVGP.js`
+  - Tamaño: `809388` bytes
+  - SHA-256: `abe6036e6533cd2e4ec6d3eb2a8125bb96087f4eaf1da29c23634b3b4b7b8529`
+• `bot_source/telegram-bot/webapp_staging/assets/index-Bff2pYtv.css`
+  - Tamaño: `49536` bytes
+  - SHA-256: `3f1e5fc17a119f6070fe4c4dde422227347d4313bf4c9360af220526f0c44127`
+
+Los SHA-256 son idénticos byte a byte a los archivos de `bot_source/telegram-bot/webapp_dist/`
+descritos en la Sección 21 (`index.html:19-20` referencia `/assets/index-D8gUIVGP.js` y
+`/assets/index-Bff2pYtv.css`; no contiene `assets/aistudio/` ni `*.map`).
+
+2) INSTRUCCIÓN PARA QUIEN MUEVA LOS ARCHIVOS EN EL REPOSITORIO GITHUB
+Una vez que el próximo push desde AI Studio llegue a GitHub:
+1. Comprobar si los 3 archivos de `bot_source/telegram-bot/webapp_staging/` aparecieron en GitHub.
+2. Si están completos (incluido `assets/index-D8gUIVGP.js`), moverlos a su ubicación final:
+   - `bot_source/telegram-bot/webapp_staging/index.html`
+     -> `bot_source/telegram-bot/webapp_dist/index.html`
+   - `bot_source/telegram-bot/webapp_staging/assets/index-D8gUIVGP.js`
+     -> `bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js`
+   - `bot_source/telegram-bot/webapp_staging/assets/index-Bff2pYtv.css`
+     -> `bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css`
+3. Eliminar `bot_source/telegram-bot/webapp_staging/` tras moverlos para no duplicar el bundle.
+
+3) NOTA HONESTA DE DIAGNÓSTICO
+• Si AI Studio solo filtraba carpetas con `dist` o rutas citadas en `.gitignore`, `webapp_staging/`
+  sí aparecerá en GitHub y moverlos a `webapp_dist/` resolverá el bloqueo.
+• Si tras el push de AI Studio también falta `webapp_staging/` (o falta el `.js` de ~809 KB),
+  quedará demostrado que el exportador de AI Studio filtra bundles compilados/minificados por tamaño
+  o tipo, y la única vía será subida directa en GitHub o compilación automática en GitHub Actions.
+============================================================================================
+
+

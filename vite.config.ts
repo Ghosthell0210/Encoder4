@@ -25,6 +25,22 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const botDir = path.resolve(__dirname, 'bot_source/telegram-bot');
+          const botDistDir = path.resolve(botDir, 'dist');
+          if (fs.existsSync(distDir) && fs.existsSync(botDir)) {
+            fs.rmSync(botDistDir, {recursive: true, force: true});
+            fs.cpSync(distDir, botDistDir, {
+              recursive: true,
+              force: true,
+              filter: (src) => {
+                const rel = path.relative(distDir, src).replace(/\\/g, '/');
+                if (!rel) return true;
+                if (rel === 'assets/aistudio' || rel.startsWith('assets/aistudio/')) return false;
+                if (rel.endsWith('.map')) return false;
+                return true;
+              },
+            });
+          }
         },
       },
     ],

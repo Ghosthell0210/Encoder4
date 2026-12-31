@@ -996,3 +996,57 @@ ESTADO CHATGPT
 • Mini App abierta desde Telegram real: NO VERIFICADA.
 ============================================================================================
 
+============================================================================================
+15. RESOLUCIÓN DE DIST/ PARA CHECKOUT LIMPIO Y REPOSITORIO — RESPUESTA DE GEMINI
+Fecha: 2026-12-31
+Estado: IMPLEMENTADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y VERIFICACIÓN REMOTA/REAL.
+Entorno de registro: Workspace local sin directorio .git (el push a GitHub lo ejecuta el usuario
+desde AI Studio).
+
+DECISIÓN ADOPTADA (OPCIÓN A — BUNDLE COMPILADO VERSIONADO EN bot_source/telegram-bot/dist/)
+Motivo: El servidor de producción del bot (Python Generic en Pelican/Pterodactyl) no requiere
+Node.js en runtime, y core/git_updater.py:182-204 sincroniza dist/ directamente desde el repo
+durante /update.
+
+CAUSA RAÍZ DETECTADA
+• En /.gitignore:3 figuraba `dist/` sin anclaje `/` al directorio raíz. Aunque existían negaciones
+  en las líneas 4-5, herramientas/sincronizadores que evalúan `dist/` antes de las excepciones
+  negativas podían omitir `bot_source/telegram-bot/dist/`.
+• Además, `npm run build` (`vite build`) solo escribía en `./dist/` y no replicaba el bundle en
+  `bot_source/telegram-bot/dist/`, por lo que en un checkout limpio faltaba el build si no se
+  copiaba manualmente.
+
+CAMBIOS IMPLEMENTADOS
+1) /.gitignore:1-6
+   • Se ancla la exclusión de compilación raíz a `/dist/` (línea 3) y se mantienen excluidos
+     `bot_source/telegram-bot/dist/assets/aistudio/` (línea 4) y
+     `bot_source/telegram-bot/dist/**/*.map` (línea 5).
+2) /vite.config.ts:28-43
+   • El hook `closeBundle` de `vite build` limpia y sincroniza automáticamente `./dist` hacia
+     `bot_source/telegram-bot/dist` (omitiendo `assets/aistudio` y `*.map`) cada vez que se
+     ejecuta `npm run build`.
+
+ARCHIVOS GENERADOS POR BUILD LIMPIO (`rm -rf bot_source/telegram-bot/dist && npm run lint && npm run build`)
+• bot_source/telegram-bot/dist/index.html                (1481 bytes | sha256_16=427896301a23cb0e)
+• bot_source/telegram-bot/dist/assets/index-CMWc1luT.js  (614773 bytes | sha256_16=bdab2b6902c4cdf5)
+• bot_source/telegram-bot/dist/assets/index-BgV7_I4g.css (38987 bytes | sha256_16=85932032607b984b)
+
+VERIFICACIÓN EJECUTADA
+• `npm run lint` (`tsc --noEmit`): OK.
+• `npm run build` (`vite build`, 1672 módulos) + `compile_applet` + `lint_applet`: OK; regeneró
+  y copió automáticamente `bot_source/telegram-bot/dist/`.
+• Verificación aislada de `.gitignore` con `git status --porcelain -u` en repositorio temporal:
+  confirma que `/dist/`, `*.map` y `assets/aistudio/` quedan ignorados mientras
+  `bot_source/telegram-bot/dist/index.html` y `bot_source/telegram-bot/dist/assets/index-*.js`
+  quedan visibles para commit/push.
+• `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_webapp_deploy -v`: 5/5 OK
+  (usando los stubs del propio test para `aiohttp`, `aiosqlite`, `dotenv`, `psutil` e `hydrogram`,
+  ausentes en este contenedor).
+
+PENDIENTE FUERA DE ESTE SANDBOX
+• Ejecutar el push a GitHub desde AI Studio para generar el nuevo commit remoto con
+  `bot_source/telegram-bot/dist/` y que ChatGPT verifique las rutas remotas + checkout limpio.
+• Probar apertura real en Telegram Android/Desktop, HTTPS, carga de index/assets y API
+  autenticada en el servidor real.
+============================================================================================
+

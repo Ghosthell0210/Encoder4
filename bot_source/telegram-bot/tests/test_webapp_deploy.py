@@ -1119,6 +1119,190 @@ class TestWebAppDeployPhase5(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_menu_retry_backoff_owner_diagnostic_and_background_recovery(self) -> None:
+        import core.webapp_telegram as wt
+        from core.webapp_telegram import MenuButtonSyncManager, apply_tunnel_webapp_url_and_sync_menu, sync_telegram_menu_button
+
+        async def _run() -> None:
+            url_old = "https://old-quick.trycloudflare.com/webapp"
+            url_new = "https://new-quick.trycloudflare.com/webapp"
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                data_dir.mkdir(parents=True)
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url=url_new,
+                )
+
+                # 1) Respuesta Telegram stale seguida de consistencia eventual -> éxito tras reintento
+                def_calls = 0
+
+                async def _eventual_get(token: str, *, chat_id: int | None = None, **_kw: object) -> tuple[bool | None, dict[str, object] | str]:
+                    nonlocal def_calls
+                    if chat_id is None:
+                        def_calls += 1
+                        if def_calls < 3:
+                            return True, {"type": "web_app", "text": "HydroCompress", "web_app": {"url": url_old}}
+                    return True, {"type": "web_app", "text": "HydroCompress", "web_app": {"url": url_new}}
+
+                with (
+                    patch("core.webapp_telegram._call_bot_api_set_menu_button", new=AsyncMock(return_value=(True, "ok"))) as mock_set,
+                    patch("core.webapp_telegram._call_bot_api_get_menu_button", side_effect=_eventual_get) as mock_get,
+                    self.assertLogs("core.webapp_telegram", level="INFO") as cm_ev,
+                ):
+                    ok_ev, reason_ev = await sync_telegram_menu_button(
+                        types.SimpleNamespace(),
+                        cfg,
+                        webapp_url=url_new,
+                        verify_retry_delays=(0.01, 0.01, 0.01),
+                    )
+                self.assertTrue(ok_ev)
+                self.assertEqual(reason_ev, "enabled_bot_api")
+                mock_set.assert_awaited_once()
+                # Debe haber consultado también chat_id=1001 incluso cuando el predeterminado discrepaba
+                self.assertIn(call(TEST_TOKEN, chat_id=1001), mock_get.await_args_list)
+                ev_logs = "\n".join(cm_ev.output)
+                self.assertIn("owner chat_id=1001 ya coincide (predeterminado discrepa)", ev_logs)
+                self.assertIn("tras reintento 3/4", ev_logs)
+
+                # 2) Diagnóstico getMe indica si bot_id coincide con el prefijo numérico de BOT_TOKEN (sin filtrar el token)
+                class _GetMeResp:
+                    status = 200
+
+                    def __init__(self, body: dict[str, object]) -> None:
+                        self._body = body
+
+                    async def __aenter__(self) -> "_GetMeResp":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    async def json(self, **_kw: object) -> dict[str, object]:
+                        return dict(self._body)
+
+                class _GetMeSession:
+                    def __init__(self, **_kw: object) -> None:
+                        pass
+
+                    async def __aenter__(self) -> "_GetMeSession":
+                        return self
+
+                    async def __aexit__(self, *_a: object) -> None:
+                        return None
+
+                    def post(self, req_url: str, **_kw: object) -> _GetMeResp:
+                        if req_url.endswith("/getMe"):
+                            return _GetMeResp({"ok": True, "result": {"id": 999999, "username": "OtherBot"}})
+                        return _GetMeResp({"ok": True, "result": {"type": "commands"}})
+
+                fake_aio_me = types.SimpleNamespace(
+                    ClientSession=_GetMeSession,
+                    ClientTimeout=lambda total=5.0: total,
+                )
+                with (
+                    patch.object(wt, "aiohttp", fake_aio_me),
+                    self.assertLogs("core.webapp_telegram", level="WARNING") as cm_me,
+                ):
+                    await wt._log_bot_identity_diagnostic("12345:SECRET_NEVER_LOG")
+                me_logs = "\n".join(cm_me.output)
+                self.assertIn("coincide_con_token=no", me_logs)
+                self.assertNotIn("SECRET_NEVER_LOG", me_logs)
+
+                # 3) Recuperación en segundo plano: falla inicialmente y se recupera luego
+                mgr_ok = MenuButtonSyncManager(recovery_retry_delays=(0.02, 0.02))
+                attempts_bg = 0
+                bg_events: list[tuple[str, bool, str]] = []
+
+                async def _flaky_sync(*_a: object, **_kw: object) -> tuple[bool, str]:
+                    nonlocal attempts_bg
+                    attempts_bg += 1
+                    if attempts_bg == 1:
+                        return False, "discrepancy: stale url"
+                    return True, "enabled_bot_api"
+
+                async def _on_bg(u: str, ok: bool, r: str) -> None:
+                    bg_events.append((u, ok, r))
+
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_flaky_sync):
+                    ok_init, reason_init = await mgr_ok.sync_or_schedule_recovery(
+                        types.SimpleNamespace(),
+                        cfg,
+                        webapp_url=url_new,
+                        verify_retry_delays=(),
+                        on_result=_on_bg,
+                    )
+                    self.assertFalse(ok_init)
+                    self.assertTrue(reason_init.startswith("discrepancy:"))
+                    await asyncio.sleep(0.12)
+                self.assertEqual(mgr_ok.last_result, (True, "enabled_bot_api"))
+                self.assertEqual(bg_events, [(url_new, True, "enabled_bot_api")])
+                await mgr_ok.cancel()
+
+                # 4) Reintentos agotados -> mantiene estado fallido honesto
+                mgr_exhaust = MenuButtonSyncManager(recovery_retry_delays=(0.01, 0.01))
+                with (
+                    patch("core.webapp_telegram.sync_telegram_menu_button", new=AsyncMock(return_value=(False, "discrepancy: stuck"))),
+                    self.assertLogs("core.webapp_telegram", level="WARNING") as cm_ex,
+                ):
+                    await mgr_exhaust.sync_or_schedule_recovery(
+                        types.SimpleNamespace(),
+                        cfg,
+                        webapp_url=url_new,
+                        verify_retry_delays=(),
+                    )
+                    await asyncio.sleep(0.1)
+                self.assertFalse(mgr_exhaust.last_result[0])
+                self.assertIn("agotados (2)", "\n".join(cm_ex.output))
+                await mgr_exhaust.cancel()
+
+                # 5) Rotación de URL en Quick Tunnel cancela el reintento obsoleto y sincroniza la nueva URL
+                class _FakeAPI:
+                    def set_allowed_origin(self, u: str) -> str:
+                        return u
+
+                mgr_rot = MenuButtonSyncManager(recovery_retry_delays=(0.5, 0.5))
+                seen_urls: list[str] = []
+
+                async def _sync_rot(_app: object, _cfg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
+                    seen_urls.append(str(webapp_url or ""))
+                    if webapp_url == url_old:
+                        return False, "discrepancy: old stale"
+                    return True, "enabled_bot_api"
+
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_sync_rot):
+                    await apply_tunnel_webapp_url_and_sync_menu(
+                        types.SimpleNamespace(),
+                        cfg,
+                        _FakeAPI(),
+                        "https://old-quick.trycloudflare.com",
+                        recovery_manager=mgr_rot,
+                        verify_retry_delays=(),
+                    )
+                    self.assertTrue(mgr_rot.has_pending_retry)
+                    ok_u, norm_u, ok_m, _ = await apply_tunnel_webapp_url_and_sync_menu(
+                        types.SimpleNamespace(),
+                        cfg,
+                        _FakeAPI(),
+                        "https://new-quick.trycloudflare.com",
+                        recovery_manager=mgr_rot,
+                        verify_retry_delays=(),
+                    )
+                    await asyncio.sleep(0.05)
+                self.assertTrue(ok_u)
+                self.assertEqual(norm_u, url_new)
+                self.assertTrue(ok_m)
+                self.assertFalse(mgr_rot.has_pending_retry)
+                self.assertEqual(seen_urls, [url_old, url_new])
+                await mgr_rot.cancel()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

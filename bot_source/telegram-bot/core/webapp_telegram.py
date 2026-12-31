@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 _MENU_MARKER_FILENAME = ".webapp_menu_active"
 _DEFAULT_MENU_TEXT = "HydroCompress"
+_DEFAULT_VERIFY_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.5, 3.0)
+_DEFAULT_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (10.0, 20.0, 40.0)
 
 
 def _sanitize_error_text(raw: str, bot_token: str) -> str:
@@ -215,10 +218,13 @@ async def _log_bot_identity_diagnostic(bot_token: str, *, timeout_sec: float = 5
                     info = data["result"]
                     bot_id = info.get("id")
                     uname = str(info.get("username") or "").strip()
+                    token_prefix = token.split(":", 1)[0] if ":" in token else ""
+                    id_matches_token = (str(bot_id) == token_prefix) if (token_prefix.isdigit() and bot_id is not None) else None
                     logger.warning(
-                        "Diagnóstico getMe tras discrepancia de botón: bot_id=%s username=%s",
+                        "Diagnóstico getMe tras discrepancia de botón: bot_id=%s username=%s coincide_con_token=%s",
                         bot_id,
                         f"@{uname}" if uname else "(sin username)",
+                        "si" if id_matches_token is True else ("no" if id_matches_token is False else "desconocido"),
                     )
                 else:
                     logger.warning("Diagnóstico getMe -> HTTP %d %s", status, _sanitize_menu_api_result(data, token))
@@ -288,6 +294,22 @@ async def _verify_menu_button_targets(
         expected_url=expected_url,
     )
     if def_ok is not True:
+        # Diagnóstico adicional: inspeccionar también el botón específico del chat owner sin sobrescribirlo.
+        if int(owner_id or 0) > 0:
+            own_diag_ok, own_diag_msg = await _verify_menu_button_via_bot_api(
+                bot_token,
+                chat_id=int(owner_id),
+                expected_enabled=expected_enabled,
+                expected_text=expected_text,
+                expected_url=expected_url,
+            )
+            if own_diag_ok is True:
+                scope_note = f"owner chat_id={int(owner_id)} ya coincide (predeterminado discrepa)"
+            elif own_diag_ok is False:
+                scope_note = f"owner chat_id={int(owner_id)} también discrepa ({own_diag_msg})"
+            else:
+                scope_note = f"owner chat_id={int(owner_id)} no verificable ({own_diag_msg})"
+            logger.warning("Diagnóstico de scope Telegram: %s | %s", def_msg, scope_note)
         return def_ok, def_msg
 
     if int(owner_id or 0) <= 0:
@@ -342,11 +364,61 @@ async def _verify_menu_button_targets(
     )
 
 
+async def _verify_menu_button_targets_with_retries(
+    bot_token: str,
+    *,
+    owner_id: int,
+    expected_enabled: bool,
+    expected_text: str = "",
+    expected_url: str = "",
+    repair_owner_override: bool = False,
+    retry_delays: tuple[float, ...] = _DEFAULT_VERIFY_RETRY_DELAYS,
+) -> tuple[bool | None, str, int]:
+    """Reintenta getChatMenuButton con espera/backoff solo ante discrepancias (posible propagación eventual)."""
+    delays = tuple(max(0.0, float(d)) for d in retry_delays)
+    total_attempts = 1 + len(delays)
+    allow_repair = repair_owner_override
+    last_ok: bool | None = None
+    last_msg = ""
+    for idx in range(total_attempts):
+        ver_ok, ver_msg = await _verify_menu_button_targets(
+            bot_token,
+            owner_id=owner_id,
+            expected_enabled=expected_enabled,
+            expected_text=expected_text,
+            expected_url=expected_url,
+            repair_owner_override=allow_repair,
+        )
+        # Si la reparación del override se ejecutó (def_ok True y discrepancia owner), evitar repetir SET en reintentos.
+        if allow_repair and ver_ok is False:
+            allow_repair = False
+        last_ok, last_msg = ver_ok, ver_msg
+        if ver_ok is True:
+            if idx > 0:
+                logger.info("Botón de menú confirmado por getChatMenuButton tras reintento %d/%d.", idx + 1, total_attempts)
+            return True, ver_msg, idx + 1
+        if ver_ok is None:
+            return None, ver_msg, idx + 1
+        if idx < len(delays):
+            wait_s = delays[idx]
+            logger.warning(
+                "getChatMenuButton aún devuelve discrepancia (intento %d/%d: %s); reintentando en %.1fs.",
+                idx + 1,
+                total_attempts,
+                ver_msg,
+                wait_s,
+            )
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+    return last_ok, last_msg, total_attempts
+
+
 async def sync_telegram_menu_button(
     app: Any,
     config: Any,
     *,
     webapp_url: str | None = None,
+    verify_retry_delays: tuple[float, ...] = _DEFAULT_VERIFY_RETRY_DELAYS,
 ) -> tuple[bool, str]:
     """Sincroniza el botón de menú de la Mini App en Telegram según WEBAPP_ENABLED y WEBAPP_URL.
 
@@ -393,11 +465,12 @@ async def sync_telegram_menu_button(
                 {"menu_button": {"type": "commands"}},
             )
             if api_ok:
-                ver_ok, ver_msg = await _verify_menu_button_targets(
+                ver_ok, ver_msg, attempts = await _verify_menu_button_targets_with_retries(
                     bot_token,
                     owner_id=owner_id,
                     expected_enabled=False,
                     repair_owner_override=True,
+                    retry_delays=verify_retry_delays,
                 )
                 if ver_ok is True:
                     marker_path.unlink(missing_ok=True)
@@ -405,7 +478,11 @@ async def sync_telegram_menu_button(
                     return True, "reset_bot_api"
                 if ver_ok is None:
                     return False, f"unverified: {ver_msg}"
-                logger.warning("Telegram mantuvo botón inesperado tras Bot API reset: %s", ver_msg)
+                logger.warning(
+                    "Telegram mantuvo botón inesperado tras Bot API reset (%d intentos): %s",
+                    attempts,
+                    ver_msg,
+                )
                 return False, f"discrepancy: {ver_msg}"
 
             logger.warning("No se pudo restaurar el botón de menú al desactivar Mini App: %s", api_msg)
@@ -469,13 +546,14 @@ async def sync_telegram_menu_button(
         }
         api_ok, api_msg = await _call_bot_api_set_menu_button(bot_token, payload)
         if api_ok:
-            ver_ok, ver_msg = await _verify_menu_button_targets(
+            ver_ok, ver_msg, attempts = await _verify_menu_button_targets_with_retries(
                 bot_token,
                 owner_id=owner_id,
                 expected_enabled=True,
                 expected_text=menu_text,
                 expected_url=resolved_webapp_url,
                 repair_owner_override=True,
+                retry_delays=verify_retry_delays,
             )
             if ver_ok is True:
                 data_dir.mkdir(parents=True, exist_ok=True)
@@ -490,7 +568,11 @@ async def sync_telegram_menu_button(
                 data_dir.mkdir(parents=True, exist_ok=True)
                 marker_path.write_text("active\n", encoding="utf-8")
                 return False, f"unverified: {ver_msg}"
-            logger.warning("Bot API setChatMenuButton respondió ok pero getChatMenuButton falló verificación: %s", ver_msg)
+            logger.warning(
+                "Bot API setChatMenuButton respondió ok pero getChatMenuButton falló verificación tras %d intentos: %s",
+                attempts,
+                ver_msg,
+            )
             await _log_bot_identity_diagnostic(bot_token)
             return False, f"discrepancy: {ver_msg}"
 
@@ -551,11 +633,140 @@ def log_webapp_ready_status(
     return msg
 
 
+class MenuButtonSyncManager:
+    """Gestiona reintentos en segundo plano del botón de menú y cancela tareas obsoletas al rotar la URL."""
+
+    def __init__(self, *, recovery_retry_delays: tuple[float, ...] = _DEFAULT_RECOVERY_RETRY_DELAYS) -> None:
+        self._recovery_retry_delays = tuple(max(0.0, float(d)) for d in recovery_retry_delays)
+        self._task: asyncio.Task[None] | None = None
+        self._generation: int = 0
+        self._active_url: str = ""
+        self._last_ok: bool = False
+        self._last_reason: str = ""
+
+    @property
+    def active_url(self) -> str:
+        return self._active_url
+
+    @property
+    def last_result(self) -> tuple[bool, str]:
+        return self._last_ok, self._last_reason
+
+    @property
+    def has_pending_retry(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def cancel(self) -> None:
+        self._generation += 1
+        task = self._task
+        self._task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("Error cancelando reintento de botón de menú: %s", redact_secrets(str(exc)))
+
+    async def sync_or_schedule_recovery(
+        self,
+        app: Any,
+        config: Any,
+        *,
+        webapp_url: str,
+        verify_retry_delays: tuple[float, ...] = _DEFAULT_VERIFY_RETRY_DELAYS,
+        on_result: Callable[[str, bool, str], Awaitable[None]] | None = None,
+    ) -> tuple[bool, str]:
+        await self.cancel()
+        gen = self._generation
+        self._active_url = webapp_url
+
+        menu_ok, menu_reason = await sync_telegram_menu_button(
+            app,
+            config,
+            webapp_url=webapp_url,
+            verify_retry_delays=verify_retry_delays,
+        )
+        self._last_ok, self._last_reason = menu_ok, menu_reason
+        if menu_ok or not self._recovery_retry_delays:
+            return menu_ok, menu_reason
+
+        delays = self._recovery_retry_delays
+
+        async def _retry_loop() -> None:
+            try:
+                for idx, wait_s in enumerate(delays, start=1):
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                    if gen != self._generation:
+                        return
+                    current_cfg_url = str(getattr(config, "webapp_url", "") or "").strip()
+                    if current_cfg_url and current_cfg_url != webapp_url:
+                        logger.info(
+                            "Reintento en segundo plano cancelado para URL anterior %s (URL activa: %s).",
+                            webapp_url,
+                            current_cfg_url,
+                        )
+                        return
+                    logger.info(
+                        "Reintento en segundo plano (%d/%d) de sincronización de botón Telegram para %s.",
+                        idx,
+                        len(delays),
+                        webapp_url,
+                    )
+                    retry_ok, retry_reason = await sync_telegram_menu_button(
+                        app,
+                        config,
+                        webapp_url=webapp_url,
+                        verify_retry_delays=verify_retry_delays,
+                    )
+                    if gen != self._generation:
+                        return
+                    self._last_ok, self._last_reason = retry_ok, retry_reason
+                    if on_result is not None:
+                        try:
+                            await on_result(webapp_url, retry_ok, retry_reason)
+                        except Exception as cb_exc:
+                            logger.warning("Error en callback on_result de recuperación de botón: %s", redact_secrets(str(cb_exc)))
+                    if retry_ok:
+                        logger.info(
+                            "Sincronización del botón Telegram recuperada en segundo plano (intento %d/%d) -> %s",
+                            idx,
+                            len(delays),
+                            webapp_url,
+                        )
+                        return
+                logger.warning(
+                    "Reintentos en segundo plano agotados (%d) para sincronizar botón Telegram con %s (último estado: %s).",
+                    len(delays),
+                    webapp_url,
+                    self._last_reason,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe = _sanitize_error_text(str(exc), str(getattr(config, "bot_token", "") or ""))
+                logger.warning("Error en recuperación en segundo plano de botón Telegram: %s", safe)
+
+        self._task = asyncio.create_task(_retry_loop())
+        logger.warning(
+            "Sincronización inicial del botón Telegram pendiente (%s); recuperación en segundo plano programada (%d reintentos).",
+            menu_reason,
+            len(delays),
+        )
+        return menu_ok, menu_reason
+
+
 async def apply_tunnel_webapp_url_and_sync_menu(
     app: Any,
     config: Any,
     webapp_api: Any,
     public_url: str,
+    *,
+    recovery_manager: MenuButtonSyncManager | None = None,
+    verify_retry_delays: tuple[float, ...] = _DEFAULT_VERIFY_RETRY_DELAYS,
 ) -> tuple[bool, str, bool, str]:
     """Propaga la URL pública del túnel a config/CORS, sincroniza el botón y registra el estado en logs."""
     base_or_full = str(public_url or "").strip().rstrip("/")
@@ -574,7 +785,20 @@ async def apply_tunnel_webapp_url_and_sync_menu(
     menu_ok = False
     menu_reason = ""
     try:
-        menu_ok, menu_reason = await sync_telegram_menu_button(app, config, webapp_url=normalized)
+        if recovery_manager is not None:
+            menu_ok, menu_reason = await recovery_manager.sync_or_schedule_recovery(
+                app,
+                config,
+                webapp_url=normalized,
+                verify_retry_delays=verify_retry_delays,
+            )
+        else:
+            menu_ok, menu_reason = await sync_telegram_menu_button(
+                app,
+                config,
+                webapp_url=normalized,
+                verify_retry_delays=verify_retry_delays,
+            )
     except asyncio.CancelledError:
         raise
     except Exception as btn_exc:
@@ -589,4 +813,5 @@ async def apply_tunnel_webapp_url_and_sync_menu(
     )
 
     return True, normalized, menu_ok, menu_reason
+
 

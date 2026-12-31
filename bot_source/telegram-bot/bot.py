@@ -697,10 +697,19 @@ async def main() -> None:
             if tunnel_target_port > 0:
                 try:
                     from core.webapp_tunnel import WebAppTunnelManager
-                    from core.webapp_telegram import apply_tunnel_webapp_url_and_sync_menu
+                    from core.webapp_telegram import MenuButtonSyncManager, apply_tunnel_webapp_url_and_sync_menu
+
+                    menu_sync_mgr = MenuButtonSyncManager()
+                    webapp_runtime["menu_sync"] = menu_sync_mgr
 
                     async def _on_tunnel_url_ready(public_url: str) -> None:
-                        await apply_tunnel_webapp_url_and_sync_menu(app, config, webapp_api, public_url)
+                        await apply_tunnel_webapp_url_and_sync_menu(
+                            app,
+                            config,
+                            webapp_api,
+                            public_url,
+                            recovery_manager=menu_sync_mgr,
+                        )
 
                     webapp_tunnel = WebAppTunnelManager(config)
                     await webapp_tunnel.start(
@@ -861,7 +870,10 @@ async def main() -> None:
         await close_shared_uploader_sessions()
         active_tls = webapp_runtime.get("tls") or webapp_tls
         active_tunnel = webapp_runtime.get("tunnel") or webapp_tunnel
+        active_menu_sync = webapp_runtime.get("menu_sync")
         active_wa_api = webapp_runtime.get("api") or webapp_api
+        if active_menu_sync is not None:
+            await active_menu_sync.cancel()
         if active_tls is not None:
             await active_tls.stop()
         if active_tunnel is not None:

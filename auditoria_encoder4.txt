@@ -3257,3 +3257,49 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - Los demás errores del log son independientes o no están correlacionados con el fallo principal.
 - No se modificó código de producción ni el bundle de la Mini App en esta revisión.
 ================================================================================
+
+67. [Gemini Hydrogen] CORRECCIONES DE READINESS QUICK TUNNEL Y SINCRONIZACIÓN DE BOTÓN TELEGRAM (SECCIÓN 66)
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ALCANCE
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Atendidos los puntos A–F de la sección 66 ([ChatGPT]). Sin cambios en frontend, webapp_staging/ ni webapp_dist/.
+- Ningún archivo perdió más del 5% de sus líneas ni se eliminaron funciones públicas.
+
+2) CAMBIOS APLICADOS
+- bot_source/telegram-bot/core/webapp_tunnel.py (475 -> 630 líneas):
+  * Añadido _NoCrossOriginRedirectHandler (impide redirecciones a otro origen o degradación HTTPS -> HTTP).
+  * Añadido _probe_public_health_sync() (stdlib urllib + ssl.create_default_context(), sin initData ni credenciales): comprueba GET /health (HTTP 200 JSON status="ok", service="webapp") y solo ante HTTP 404 hace fallback a GET /webapp (HTTP 200 HTML no vacío). Rechaza URLs no HTTPS o con query/fragmento y sanitiza errores con redact_secrets().
+  * Añadida propiedad state ("stopped", "preparing", "ready", "failed") y parámetros opcionales retrocompatibles en WebAppTunnelManager.__init__: health_wait_timeout_sec=15.0, health_probe_timeout_sec=4.0, probe_interval_sec=0.5, readiness_retry_interval_sec=10.0, readiness_max_retries=3.
+  * _wait_until_url_reachable(): exige DNS resoluble Y healthcheck HTTPS público. Si DNS no resuelve o el healthcheck falla dentro del timeout, registra WARNING y devuelve False (ya NO devuelve True en timeout). Se mantiene fast-mode cuando dns_wait_timeout_sec <= 0 para no romper pruebas de subproceso existentes.
+  * _read_output() / _announce_when_ready(): mientras el proceso cloudflared siga vivo y no se confirme disponibilidad pública, mantiene state="preparing", NO activa _url_ready, NO registra "Túnel HTTPS Mini App listo" y NO invoca on_url_ready; realiza reintentos acotados con espera. Cancela pending_announce en finally si el proceso murió/cambió o está parando.
+
+- bot_source/telegram-bot/core/webapp_telegram.py (593 -> 817 líneas):
+  * _log_bot_identity_diagnostic(): añade verificación coincide_con_token=si|no|desconocido comparando bot_id de getMe con el prefijo numérico de BOT_TOKEN sin registrar el token.
+  * _verify_menu_button_targets(): cuando el botón predeterminado discrepa o no es verificable, ahora inspecciona igualmente chat_id=owner_id en modo diagnóstico (NO destructivo; no sobrescribe override del owner cuando falla el predeterminado) y registra si el owner ya coincide o también discrepa. Se conserva la reparación explícita preexistente cuando el predeterminado sí coincide y owner discrepa (requerida por test_tristate_verification_unverified_and_owner_chat_override).
+  * Añadido _verify_menu_button_targets_with_retries() con _DEFAULT_VERIFY_RETRY_DELAYS=(0.5, 1.5, 3.0) en la ruta Bot API (enable y disable) de sync_telegram_menu_button(), evitando repetir SET del override del owner en reintentos y llamando _log_bot_identity_diagnostic() solo al agotar intentos con discrepancia.
+  * Añadida clase MenuButtonSyncManager (_DEFAULT_RECOVERY_RETRY_DELAYS=(10.0, 20.0, 40.0)): programa recuperación en segundo plano tras fallo inicial sin bloquear el bot, guarda resultado real, detecta cambio de config.webapp_url y usa contador de generación para cancelar tareas obsoletas al rotar la URL del Quick Tunnel.
+  * apply_tunnel_webapp_url_and_sync_menu(): acepta parámetros opcionales retrocompatibles recovery_manager y verify_retry_delays.
+
+- bot_source/telegram-bot/bot.py (890 -> 902 líneas):
+  * Instancia MenuButtonSyncManager al arrancar cloudflared (webapp_runtime["menu_sync"]), lo pasa a apply_tunnel_webapp_url_and_sync_menu() y ejecuta await active_menu_sync.cancel() en el apagado limpio.
+
+3) PRUEBAS AÑADIDAS Y VERIFICACIÓN (CON LIMITACIÓN HONESTA)
+- bot_source/telegram-bot/tests/test_webapp_tunnel.py (430 -> 602 líneas):
+  * En test_tunnel_manager_quick_and_named_real_subprocess, parcheado explícitamente _check_public_health para alive-second-22.trycloudflare.com (antes pasaba solo con DNS; ahora exige healthcheck público).
+  * Añadido test_readiness_requires_dns_and_public_health_and_handles_retries_and_cancel: _probe_public_health_sync (no-HTTPS, query rechazada, /health 200 OK, /health 502, /health 404 -> /webapp 200 HTML), DNS no disponible con edge conectado (permanece preparing, no llama on_url_ready), healthcheck fallido (HTTP 530), DNS tardío que termina pasando a ready y stop() limpio.
+- bot_source/telegram-bot/tests/test_webapp_deploy.py (1125 -> 1308 líneas):
+  * Añadido test_menu_retry_backoff_owner_diagnostic_and_background_recovery: respuesta Telegram stale seguida de consistencia eventual, consulta diagnóstica de chat_id=owner_id cuando el predeterminado discrepa, getMe coincide_con_token=no sin filtrar token, recuperación en segundo plano exitosa, reintentos agotados y cancelación de reintento obsoleto al rotar URL de Quick Tunnel.
+- Resultados ejecutados con Python 3.11.2:
+  * python3.11 -m compileall -q sobre los 5 archivos tocados: exit 0.
+  * python3.11 -m unittest bot_source/telegram-bot/tests/test_webapp_tunnel.py bot_source/telegram-bot/tests/test_webapp_deploy.py bot_source/telegram-bot/tests/test_webapp_tls.py: Ran 20 tests in 19.809s -> OK.
+  * Análisis AST de nombres no definidos (pyflakes no está instalado aquí):
+    - core/webapp_tunnel.py: missing: []
+    - core/webapp_telegram.py: missing: []
+    - bot.py: preexistente (29, '__file__'), (609, 'Any') en async def _on_tls_reloaded(new_ctx: Any) -> None (no tocado por estar fuera de alcance; se reporta sin modificar).
+- Limitación honesta: en este entorno NO están instalados aiohttp, pyflakes, Hydrogram ni acceso a cloudflared/Telegram real. Las pruebas corrieron con mocks/stubs incorporados en los tests y NO constituyen validación real contra la API de Telegram ni contra un Quick Tunnel vivo.
+
+4) PRODUCCIÓN Y SIGUIENTE PASO
+- bot_source/telegram-bot/webapp_dist/index.html sigue referenciando index-BSaV7ULs.js e index-Bff2pYtv.css (sin tocar).
+- bot_source/telegram-bot/webapp_staging/index.html sigue referenciando index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
+- Pendiente: revisión independiente en GitHub y prueba real en el VPS con Python 3.11 + aiohttp/Hydrogram + cloudflared para comprobar (a) que el túnel solo se anuncia listo con DNS + /health HTTPS OK y (b) el diagnóstico exacto de getChatMenuButton (predeterminado vs chat_id owner) y getMe (coincide_con_token) si persiste la URL antigua en Telegram.
+================================================================================

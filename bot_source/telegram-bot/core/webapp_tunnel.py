@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import platform
 import re
 import shutil
 import socket
+import ssl
 import tempfile
 import time
 import urllib.error
@@ -114,6 +116,79 @@ def _resolve_hostname_sync(hostname: str) -> bool:
         return False
 
 
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Evita seguir redirecciones hacia otro origen o degradar HTTPS -> HTTP."""
+
+    def __init__(self, expected_scheme: str, expected_netloc: str) -> None:
+        self._expected_scheme = expected_scheme.lower()
+        self._expected_netloc = expected_netloc.lower()
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        parsed = urlparse(newurl)
+        if parsed.scheme.lower() != self._expected_scheme or parsed.netloc.lower() != self._expected_netloc:
+            raise urllib.error.HTTPError(newurl, code, "redirect_blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _probe_public_health_sync(public_url: str, *, timeout_sec: float = 4.0) -> tuple[bool, str]:
+    """Verifica disponibilidad HTTPS pública de /health (o /webapp ante 404) sin credenciales ni initData."""
+    raw = str(public_url or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False, "url_no_https"
+    if parsed.query or parsed.fragment:
+        return False, "url_con_query_o_fragmento"
+    base = f"https://{parsed.netloc}"
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _NoCrossOriginRedirectHandler("https", parsed.netloc),
+    )
+
+    health_url = f"{base}/health"
+    req_health = urllib.request.Request(
+        health_url,
+        method="GET",
+        headers={"User-Agent": "HydroCompress-TunnelProbe/1.0", "Accept": "application/json"},
+    )
+    try:
+        with opener.open(req_health, timeout=max(0.5, float(timeout_sec))) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            body = resp.read(4096)
+        if status == 200:
+            try:
+                data = json.loads(body.decode("utf-8", errors="replace"))
+            except ValueError:
+                return False, "health_no_json"
+            if isinstance(data, dict) and data.get("status") == "ok" and data.get("service") == "webapp":
+                return True, "ok_health"
+            return False, "health_payload_inesperado"
+        return False, f"health_http_{status}"
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            return False, f"health_http_{exc.code}"
+    except (urllib.error.URLError, OSError, ssl.SSLError, TimeoutError) as exc:
+        return False, redact_secrets(f"{type(exc).__name__}: {exc}")[:160]
+
+    webapp_url = f"{base}/webapp"
+    req_app = urllib.request.Request(
+        webapp_url,
+        method="GET",
+        headers={"User-Agent": "HydroCompress-TunnelProbe/1.0", "Accept": "text/html"},
+    )
+    try:
+        with opener.open(req_app, timeout=max(0.5, float(timeout_sec))) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            sample = resp.read(512)
+        if status == 200 and "html" in ctype and sample:
+            return True, "ok_webapp"
+        return False, f"webapp_http_{status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"webapp_http_{exc.code}"
+    except (urllib.error.URLError, OSError, ssl.SSLError, TimeoutError) as exc:
+        return False, redact_secrets(f"{type(exc).__name__}: {exc}")[:160]
+
+
 class WebAppTunnelManager:
     """Administra y supervisa un proceso cloudflared (Quick Tunnel o túnel con token) sin root."""
 
@@ -122,6 +197,11 @@ class WebAppTunnelManager:
         config: Any,
         *,
         dns_wait_timeout_sec: float = 12.0,
+        health_wait_timeout_sec: float = 15.0,
+        health_probe_timeout_sec: float = 4.0,
+        probe_interval_sec: float = 0.5,
+        readiness_retry_interval_sec: float = 10.0,
+        readiness_max_retries: int = 3,
         restart_backoff_base_sec: float = 5.0,
         restart_backoff_max_sec: float = 45.0,
     ) -> None:
@@ -133,16 +213,26 @@ class WebAppTunnelManager:
         self._edge_connected = asyncio.Event()
         self._stopping = False
         self._public_url: str = ""
+        self._state: str = "stopped"
         self._last_error: str = ""
         self._last_exit_code: int | None = None
         self._restart_count: int = 0
         self._dns_wait_timeout_sec = max(0.0, float(dns_wait_timeout_sec))
+        self._health_wait_timeout_sec = max(0.0, float(health_wait_timeout_sec))
+        self._health_probe_timeout_sec = max(0.5, float(health_probe_timeout_sec))
+        self._probe_interval_sec = max(0.02, float(probe_interval_sec))
+        self._readiness_retry_interval_sec = max(0.05, float(readiness_retry_interval_sec))
+        self._readiness_max_retries = max(0, int(readiness_max_retries))
         self._restart_backoff_base_sec = max(0.05, float(restart_backoff_base_sec))
         self._restart_backoff_max_sec = max(self._restart_backoff_base_sec, float(restart_backoff_max_sec))
 
     @property
     def public_url(self) -> str:
         return self._public_url
+
+    @property
+    def state(self) -> str:
+        return self._state
 
     @property
     def last_error(self) -> str:
@@ -198,37 +288,67 @@ class WebAppTunnelManager:
     async def _check_dns_ready(self, hostname: str) -> bool:
         return await asyncio.to_thread(_resolve_hostname_sync, hostname)
 
+    async def _check_public_health(self, public_url: str) -> tuple[bool, str]:
+        return await asyncio.to_thread(
+            _probe_public_health_sync,
+            public_url,
+            timeout_sec=self._health_probe_timeout_sec,
+        )
+
     async def _wait_until_url_reachable(self, proc: asyncio.subprocess.Process, public_url: str) -> bool:
-        """Espera brevemente conexión edge o propagación DNS antes de anunciar el túnel Quick."""
+        """Exige DNS resoluble y comprobación HTTPS pública (/health o /webapp) antes de anunciar listo."""
         if self._dns_wait_timeout_sec <= 0:
             return proc.returncode is None
         parsed = urlparse(public_url)
         hostname = str(parsed.hostname or "").strip()
-        deadline = time.monotonic() + self._dns_wait_timeout_sec
+        if not hostname:
+            return False
+
+        dns_deadline = time.monotonic() + self._dns_wait_timeout_sec
         dns_ok = False
-        while time.monotonic() < deadline:
+        while time.monotonic() < dns_deadline:
             if self._stopping or proc.returncode is not None:
                 return False
-            if hostname and await self._check_dns_ready(hostname):
+            if await self._check_dns_ready(hostname):
                 dns_ok = True
                 break
-            if self._edge_connected.is_set() and (deadline - time.monotonic()) <= max(0.0, self._dns_wait_timeout_sec - 2.0):
-                # Si la conexión edge está registrada pero el resolver local tarda, dejamos margen de 2s.
-                await asyncio.sleep(0.5)
-                if hostname and await self._check_dns_ready(hostname):
-                    dns_ok = True
-                break
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(self._probe_interval_sec)
+
         if proc.returncode is not None or self._stopping:
             return False
-        if not dns_ok and hostname:
+        if not dns_ok:
             logger.warning(
-                "El subdominio %s aún no resuelve en DNS local tras %.0fs; "
-                "si persiste NXDOMAIN revisa la conexión edge de cloudflared.",
+                "Túnel %s sigue en estado 'preparando': el subdominio aún no resuelve en DNS local tras %.1fs%s.",
                 hostname,
                 self._dns_wait_timeout_sec,
+                " (edge conectado, posible propagación tardía)" if self._edge_connected.is_set() else "",
             )
-        return True
+            return False
+
+        if self._health_wait_timeout_sec <= 0:
+            return proc.returncode is None
+
+        health_deadline = time.monotonic() + self._health_wait_timeout_sec
+        last_reason = "timeout"
+        while time.monotonic() < health_deadline:
+            if self._stopping or proc.returncode is not None:
+                return False
+            ok, reason = await self._check_public_health(public_url)
+            if ok:
+                logger.info("Healthcheck HTTPS público confirmado para %s (%s).", hostname, reason)
+                return True
+            last_reason = reason or "error"
+            await asyncio.sleep(self._probe_interval_sec)
+
+        if proc.returncode is not None or self._stopping:
+            return False
+        logger.warning(
+            "Túnel %s sigue en estado 'preparando': DNS resuelve pero el healthcheck HTTPS público falló tras %.1fs (%s).",
+            hostname,
+            self._health_wait_timeout_sec,
+            redact_secrets(last_reason)[:160],
+        )
+        return False
 
     async def _spawn_once(
         self,
@@ -242,6 +362,7 @@ class WebAppTunnelManager:
         self._url_ready = asyncio.Event()
         self._edge_connected = asyncio.Event()
         self._public_url = ""
+        self._state = "preparing"
 
         env = dict(os.environ)
         proto_args = ["--protocol", protocol] if protocol in {"http2", "quic"} else []
@@ -271,6 +392,7 @@ class WebAppTunnelManager:
             configured_url = str(getattr(self.config, "webapp_url", "") or "").strip()
             if configured_url:
                 self._public_url = configured_url
+                self._state = "ready"
                 self._url_ready.set()
                 if on_url_ready is not None:
                     try:
@@ -337,6 +459,7 @@ class WebAppTunnelManager:
                         logger.warning("Error finalizando lector de cloudflared: %s", redact_secrets(str(exc)))
                 self._proc = None
                 self._public_url = ""
+                self._state = "failed"
                 self._url_ready.clear()
                 self._edge_connected.clear()
                 self._last_error = f"cloudflared finalizó inesperadamente (código={rc})"
@@ -391,16 +514,41 @@ class WebAppTunnelManager:
                         self._public_url = detected
 
                         async def _announce_when_ready(url_found: str) -> None:
-                            ok = await self._wait_until_url_reachable(proc, url_found)
-                            if not ok or self._stopping or self._proc is not proc:
-                                return
-                            self._url_ready.set()
-                            logger.info("Túnel HTTPS Mini App listo: %s/webapp", url_found)
-                            if on_url_ready is not None:
-                                try:
-                                    await on_url_ready(url_found)
-                                except Exception as cb_exc:
-                                    logger.warning("Error en callback on_url_ready: %s", redact_secrets(str(cb_exc)))
+                            max_attempts = 1 if self._dns_wait_timeout_sec <= 0 else (1 + self._readiness_max_retries)
+                            for attempt in range(1, max_attempts + 1):
+                                if self._stopping or self._proc is not proc or proc.returncode is not None:
+                                    return
+                                ok = await self._wait_until_url_reachable(proc, url_found)
+                                if self._stopping or self._proc is not proc or proc.returncode is not None:
+                                    return
+                                if ok:
+                                    self._state = "ready"
+                                    self._url_ready.set()
+                                    logger.info("Túnel HTTPS Mini App listo: %s/webapp", url_found)
+                                    if on_url_ready is not None:
+                                        try:
+                                            await on_url_ready(url_found)
+                                        except Exception as cb_exc:
+                                            logger.warning("Error en callback on_url_ready: %s", redact_secrets(str(cb_exc)))
+                                    return
+                                self._state = "preparing"
+                                self._last_error = f"disponibilidad pública no confirmada (intento {attempt}/{max_attempts})"
+                                if attempt < max_attempts:
+                                    delay = min(self._readiness_retry_interval_sec * attempt, 30.0)
+                                    logger.warning(
+                                        "Túnel %s permanece en 'preparando' (intento %d/%d); reintentando verificación en %.1fs.",
+                                        url_found,
+                                        attempt,
+                                        max_attempts,
+                                        delay,
+                                    )
+                                    await asyncio.sleep(delay)
+                            logger.warning(
+                                "Túnel %s no alcanzó disponibilidad pública verificada tras %d intentos; "
+                                "no se publica como operativo.",
+                                url_found,
+                                max_attempts,
+                            )
 
                         pending_announce = asyncio.create_task(_announce_when_ready(detected))
                         continue
@@ -413,6 +561,13 @@ class WebAppTunnelManager:
         except Exception as exc:
             self._last_error = redact_secrets(str(exc))
             logger.warning("Error leyendo salida de cloudflared: %s", self._last_error)
+        finally:
+            if (
+                pending_announce is not None
+                and not pending_announce.done()
+                and (self._stopping or self._proc is not proc or proc.returncode is not None)
+            ):
+                pending_announce.cancel()
 
     async def wait_for_url(self, timeout_sec: float = 30.0) -> str:
         if self._url_ready.is_set() and self._public_url:
@@ -451,6 +606,7 @@ class WebAppTunnelManager:
         proc = self._proc
         self._proc = None
         self._public_url = ""
+        self._state = "stopped"
         if proc is None or proc.returncode is not None:
             return
         try:

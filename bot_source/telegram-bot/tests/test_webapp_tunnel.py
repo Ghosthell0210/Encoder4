@@ -410,17 +410,190 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
                 async def _fake_dns(hostname: str) -> bool:
                     return hostname == "alive-second-22.trycloudflare.com"
 
-                with patch.object(mgr_sup, "_check_dns_ready", side_effect=_fake_dns):
+                async def _fake_health(url: str) -> tuple[bool, str]:
+                    if url == "https://alive-second-22.trycloudflare.com":
+                        return True, "ok_health"
+                    return False, "health_http_502"
+
+                with (
+                    patch.object(mgr_sup, "_check_dns_ready", side_effect=_fake_dns),
+                    patch.object(mgr_sup, "_check_public_health", side_effect=_fake_health),
+                ):
                     self.assertTrue(await mgr_sup.start("http://127.0.0.1:30035", on_url_ready=_on_restarted))
                     deadline = asyncio.get_running_loop().time() + 6.0
                     while "https://alive-second-22.trycloudflare.com" not in urls_seen and asyncio.get_running_loop().time() < deadline:
                         await asyncio.sleep(0.05)
 
                 self.assertEqual(urls_seen, ["https://alive-second-22.trycloudflare.com"])
+                self.assertEqual(mgr_sup.state, "ready")
                 self.assertGreaterEqual(mgr_sup.restart_count, 1)
                 self.assertEqual(mgr_sup.last_exit_code, 1)
                 await mgr_sup.stop()
                 self.assertFalse(mgr_sup.is_running)
+                self.assertEqual(mgr_sup.state, "stopped")
+
+        asyncio.run(_run())
+
+    def test_readiness_requires_dns_and_public_health_and_handles_retries_and_cancel(self) -> None:
+        from core.webapp_tunnel import _probe_public_health_sync
+
+        # 1) Validación directa del helper _probe_public_health_sync (sin red real ni credenciales)
+        self.assertEqual(_probe_public_health_sync("http://insecure.trycloudflare.com"), (False, "url_no_https"))
+        self.assertEqual(
+            _probe_public_health_sync("https://demo.trycloudflare.com?token=LEAK"),
+            (False, "url_con_query_o_fragmento"),
+        )
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        import urllib.error
+
+        class _FakeOpenerHealthOk:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                return _FakeResp(200, b'{"status":"ok","service":"webapp","port":30035}')
+
+        class _FakeOpenerHealth502:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                raise urllib.error.HTTPError("https://x.trycloudflare.com/health", 502, "Bad Gateway", {}, None)  # type: ignore[arg-type]
+
+        class _FakeOpener404ThenWebapp:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                url = getattr(req, "full_url", "")
+                if url.endswith("/health"):
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+                return _FakeResp(200, b"<!doctype html><html><body>MiniApp</body></html>", {"Content-Type": "text/html"})
+
+        with patch("core.webapp_tunnel.urllib.request.build_opener", return_value=_FakeOpenerHealthOk()):
+            self.assertEqual(_probe_public_health_sync("https://ok.trycloudflare.com"), (True, "ok_health"))
+        with patch("core.webapp_tunnel.urllib.request.build_opener", return_value=_FakeOpenerHealth502()):
+            self.assertEqual(_probe_public_health_sync("https://bad.trycloudflare.com"), (False, "health_http_502"))
+        with patch("core.webapp_tunnel.urllib.request.build_opener", return_value=_FakeOpener404ThenWebapp()):
+            self.assertEqual(_probe_public_health_sync("https://fallback.trycloudflare.com"), (True, "ok_webapp"))
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "cloudflared_readiness"
+                fake_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, time\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF | https://readiness-demo.trycloudflare.com |', flush=True)\n"
+                    "print('INF Registered tunnel connection connIndex=0', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+                cfg = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_token="",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="",
+                )
+
+                # 2) DNS no disponible aunque edge esté conectado -> NO anuncia listo ni llama on_url_ready
+                called_dns_fail: list[str] = []
+
+                async def _cb_dns_fail(u: str) -> None:
+                    called_dns_fail.append(u)
+
+                mgr_dns_fail = WebAppTunnelManager(
+                    cfg,
+                    dns_wait_timeout_sec=0.08,
+                    health_wait_timeout_sec=0.08,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=1,
+                )
+                with (
+                    patch.object(mgr_dns_fail, "_check_dns_ready", return_value=False),
+                    patch.object(mgr_dns_fail, "_check_public_health", return_value=(True, "ok_health")) as mock_hp,
+                    self.assertLogs("core.webapp_tunnel", level="WARNING") as cm_dns,
+                ):
+                    self.assertTrue(await mgr_dns_fail.start("http://127.0.0.1:30035", on_url_ready=_cb_dns_fail))
+                    self.assertEqual(await mgr_dns_fail.wait_for_url(timeout_sec=0.5), "")
+                    await asyncio.sleep(0.15)
+                self.assertEqual(called_dns_fail, [])
+                self.assertEqual(mgr_dns_fail.state, "preparing")
+                mock_hp.assert_not_awaited()
+                self.assertNotIn("Túnel HTTPS Mini App listo", "\n".join(cm_dns.output))
+                await mgr_dns_fail.stop()
+                self.assertEqual(mgr_dns_fail.state, "stopped")
+
+                # 3) DNS resuelve pero healthcheck HTTPS falla -> NO anuncia listo ni llama on_url_ready
+                called_hc_fail: list[str] = []
+
+                async def _cb_hc_fail(u: str) -> None:
+                    called_hc_fail.append(u)
+
+                mgr_hc_fail = WebAppTunnelManager(
+                    cfg,
+                    dns_wait_timeout_sec=0.2,
+                    health_wait_timeout_sec=0.08,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=1,
+                )
+                with (
+                    patch.object(mgr_hc_fail, "_check_dns_ready", return_value=True),
+                    patch.object(mgr_hc_fail, "_check_public_health", return_value=(False, "health_http_530")),
+                    self.assertLogs("core.webapp_tunnel", level="WARNING") as cm_hc,
+                ):
+                    self.assertTrue(await mgr_hc_fail.start("http://127.0.0.1:30035", on_url_ready=_cb_hc_fail))
+                    await asyncio.sleep(0.3)
+                self.assertEqual(called_hc_fail, [])
+                self.assertEqual(mgr_hc_fail.state, "preparing")
+                self.assertIn("health_http_530", "\n".join(cm_hc.output))
+                self.assertNotIn("Túnel HTTPS Mini App listo", "\n".join(cm_hc.output))
+                await mgr_hc_fail.stop()
+
+                # 4) Edge conectado + DNS tardío -> permanece en preparando y pasa a ready cuando resuelve + health OK
+                dns_calls = 0
+
+                async def _late_dns(_hostname: str) -> bool:
+                    nonlocal dns_calls
+                    dns_calls += 1
+                    return dns_calls >= 5
+
+                called_late: list[str] = []
+
+                async def _cb_late(u: str) -> None:
+                    called_late.append(u)
+
+                mgr_late = WebAppTunnelManager(
+                    cfg,
+                    dns_wait_timeout_sec=0.06,
+                    health_wait_timeout_sec=0.2,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=3,
+                )
+                with (
+                    patch.object(mgr_late, "_check_dns_ready", side_effect=_late_dns),
+                    patch.object(mgr_late, "_check_public_health", return_value=(True, "ok_health")),
+                ):
+                    self.assertTrue(await mgr_late.start("http://127.0.0.1:30035", on_url_ready=_cb_late))
+                    self.assertEqual(await mgr_late.wait_for_url(timeout_sec=2.0), "https://readiness-demo.trycloudflare.com")
+                self.assertEqual(mgr_late.state, "ready")
+                self.assertEqual(called_late, ["https://readiness-demo.trycloudflare.com"])
+                await mgr_late.stop()
+                self.assertEqual(mgr_late.state, "stopped")
 
         asyncio.run(_run())
 

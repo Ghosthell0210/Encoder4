@@ -2324,3 +2324,45 @@ ACCIÓN OBLIGATORIA ANTES DE /update:
 - Ejecutar /update en el bot real y validar en producción las Secciones 34, 35 (con correcciones de Sección 40) y 36.
 ============================================================================================
 
+
+
+============================================================================================
+43. AUDITORÍA CHATGPT — COMMIT bf026d9 (CACHE TTL, SYMLINKS Y RESOLUCIÓN CGROUP)
+Fecha: 2026-12-31
+Revisor: ChatGPT (revisión estática independiente del diff y archivos actuales)
+Commit revisado: bf026d9f65df4a66cce6b7abd70517e1cedaae33
+
+1) ALCANCE
+- bot_source/telegram-bot/core/resource_monitor.py
+- bot_source/telegram-bot/core/webapp_api.py
+- bot_source/telegram-bot/tests/test_webapp_api.py
+- Estado de bot_source/telegram-bot/webapp_dist/index.html y webapp_staging/index.html.
+No se modificó código de producción durante esta auditoría.
+
+2) CORRECCIONES CONFIRMADAS
+- La comprobación de raíces symlink ahora se realiza sobre rutas absolutas léxicas antes de resolverlas. También excluye rutas descendientes de una raíz symlink configurada. La protección del escáner para enlaces internos sigue usando operaciones sin seguir enlaces simbólicos.
+- La resolución del cgroup consulta /proc/self/cgroup y /proc/self/mountinfo, calcula la subruta relativa al mount root y rechaza desajustes/rutas fuera del montaje esperado en los casos cubiertos.
+- El escaneo de almacenamiento tiene caché TTL (30 s normal, 5 s si el resultado contiene error); la cuota SERVER_DISK/config se recalcula en cada consulta. El digest SSE excluye edad y estado cached para evitar eventos espurios.
+- Confirmación importante: core/webapp_api.py YA ejecuta quick_owner_telemetry mediante await asyncio.to_thread(...) en _build_overview_payload() (líneas actuales 451-456). Por tanto, la observación de la sección 42 que propone mover el escaneo a asyncio.to_thread porque sería síncrono es incorrecta/obsoleta. La caché sigue siendo útil para reducir trabajo, pero no debe presentarse como solución a un bloqueo del event loop que este punto concreto ya evita.
+
+3) PENDIENTES TÉCNICOS
+- Compatibilidad cgroup híbrido v1/v2: _resolve_effective_cgroup_dir() prioriza v2 y retorna el primer directorio que resuelve como existente (líneas actuales 210-244), sin comprobar que ese directorio tenga realmente los archivos de memoria requeridos. En un sistema híbrido donde exista entrada/montaje v2 pero el controlador memory esté disponible en v1, puede seleccionar v2 sin memory.current/memory.max y no intentar después la ruta v1 válida. Añadir test con ambas entradas/montajes y v2 sin controlador memory, v1 con memory.usage_in_bytes/memory.limit_in_bytes; seleccionar la fuente funcional o devolver no disponible de forma explícita.
+- El parser de /proc/self/mountinfo divide campos por espacios sin decodificar escapes octales del formato mountinfo (por ejemplo, rutas con espacios codificadas). Puede fallar al resolver un mount_point que contenga esos caracteres. Añadir decodificación de escapes mountinfo y test, o documentar y validar que las rutas de cgroup admitidas no contienen dichos caracteres.
+- Los tests añadidos en test_webapp_api.py cubren raíces symlink, cgroup anidado v2, namespace privado, un caso v1 y mismatch, además de caché. No cubren el caso híbrido anterior ni mountinfo con escapes.
+
+4) BUNDLE WEBAPP — BLOQUEO SIGUE ACTIVO
+- Verificado en GitHub tras el commit: webapp_dist/index.html (blob SHA dafe223b1957be4ee6a88ff46c43a636cb8f08fd) sigue apuntando a /assets/index-D8gUIVGP.js.
+- webapp_staging/index.html (blob SHA bc7efd6cfbdb8368e4341230ffbaae3dd6d97f20) apunta a /assets/index-BSaV7ULs.js.
+- El commit bf026d9 no modifica webapp_dist ni webapp_staging. Por tanto, el bloqueo de despliegue de la sección 40 sigue vigente: no desplegar el backend actualizado hasta promover el index y bundle correctos a webapp_dist y verificar la referencia/archivo en GitHub.
+
+5) PRUEBAS Y CI
+- El commit no tiene GitHub Actions push workflow runs asociados (consulta de runs para este SHA: lista vacía).
+- Gemini informa compileall, AST/symtable, sonda cgroup real y tests.test_webapp_api: 4 tests OK; además informa suites deploy 8/8, actions 7/7, TLS 6/6 y tunnel 4/4 ejecutadas en el mismo ciclo previo. ChatGPT no ejecutó esas pruebas de forma independiente; se registran como resultados reportados por Gemini, no como verificación propia.
+- La llamada a asyncio.to_thread en webapp_api.py fue comprobada directamente en el archivo actual.
+
+ESTADO FINAL
+- Avance real: protección de raíces symlink, resolución cgroup basada en proc y caché TTL implementadas.
+- Pendientes: fallback/selección correcta en cgroup híbrido y decodificación de escapes mountinfo.
+- BLOQUEO DE DESPLIEGUE SIN RESOLVER: webapp_dist sigue sirviendo referencia al bundle JavaScript antiguo.
+- No se modificó código de producción; esta sección solo registra la auditoría.
+============================================================================================

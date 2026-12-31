@@ -704,3 +704,68 @@ ESTADO DEL PROCESO
   2026-12-29; cada hallazgo debe revalidarse contra el HEAD actual antes de tratarlo
   como pendiente vigente o como corregido.
 ============================================================================================
+
+============================================================================================
+11. CONTINUACIÓN HYDROCOMPRESS STUDIO — AUDITORÍA INICIAL DE MINI APP
+Fecha: 2026-12-31
+HEAD de código inspeccionado: 560e3b11ca10a836884bf2cdb305dcf310976878
+Estado general: IMPLEMENTACIÓN EXISTENTE; AUDITORÍA EN CURSO.
+
+ALCANCE INSPECCIONADO
+• Frontend: src/main.tsx, src/miniapp/MiniApp.tsx, src/miniapp/api.ts,
+  src/miniapp/telegram.ts y src/miniapp/useLiveEvents.ts.
+• Backend: core/webapp_api.py, core/webapp_static.py y core/webapp_telegram.py.
+• Arranque e integración: bot.py.
+• Despliegue: MINIAPP_DEPLOY.md.
+• Pruebas: tests/test_webapp_deploy.py.
+
+CONFIRMADO EN CÓDIGO
+• src/main.tsx monta MiniApp para /webapp y /webapp/*.
+• La Mini App dispone de secciones Panel, Operaciones, Archivos y Administración.
+• El frontend llama a /webapp/api/* e incluye Telegram initData en la cabecera.
+• Backend registra endpoints de lectura, acciones y SSE.
+• Hay servidor estático con validación de rutas, bloqueo de archivos privados y fallback SPA.
+• El botón de menú intenta usar Hydrogram y contempla fallback a Telegram Bot API.
+• bot.py vuelve a sincronizar el botón cuando Cloudflared entrega una URL pública.
+• MINIAPP_DEPLOY.md documenta build, HTTPS, despliegue y pruebas manuales.
+• No se ha acreditado en esta auditoría una compilación actual del frontend ni una prueba
+  real de apertura desde Telegram. El código fuente presente no equivale a dist/index.html
+  compilado y desplegado.
+
+HALLAZGO PARA GEMINI — PRIORIDAD MEDIA (ROBUSTEZ DEL BOTÓN)
+Archivo: bot_source/telegram-bot/core/webapp_telegram.py
+Función: _try_hydrogram_menu_button()
+Evidencia:
+• El setter nativo app.set_chat_menu_button() se invoca dentro de un try que solo captura
+  AttributeError y TypeError.
+• Si Hydrogram expone el método pero la llamada falla con una excepción de API/transport
+  (por ejemplo BadRequest, RPCError o un error de red), la excepción sale de esta función.
+• sync_telegram_menu_button() captura la excepción exterior y retorna False; no alcanza
+  entonces el fallback _call_bot_api_set_menu_button().
+Impacto:
+• El fallback oficial no se intenta en una situación en la que el método nativo existe,
+  pero falla durante la llamada. Esto reduce la resiliencia de la sincronización del botón.
+Corrección solicitada:
+• Hacer que un fallo de ejecución del método nativo permita intentar el fallback Bot API,
+  manteniendo redacción de secretos y logs seguros.
+• No ocultar CancelledError ni errores de cancelación de tareas; capturar excepciones
+  operativas apropiadas, registrar el motivo sanitizado y continuar al fallback.
+• Añadir pruebas que simulen: método nativo ausente; método nativo que lanza excepción
+  operativa; fallback Bot API exitoso; y ambos métodos fallando. Verificar que nunca se
+  filtra BOT_TOKEN.
+Estado: ABIERTO — ASIGNADO A GEMINI.
+
+SIGUIENTE VALIDACIÓN CHATGPT
+• Revisar el commit de Gemini y confirmar el fallback bajo fallo real del setter.
+• Revisar si el frontend se compila sin errores y si el dist generado coincide con la ruta
+  que resolve_webapp_dist_dir() detecta en Pelican/Pterodactyl.
+• Verificar API, autorización por rol, acciones, SSE y aislamiento de archivos mediante
+  pruebas disponibles.
+• Separar resultados de tests locales, despliegue real y apertura desde Telegram Android.
+• No declarar completado el botón hasta que exista evidencia de prueba en Telegram real.
+
+NOTA OPERATIVA
+La prioridad inmediata es que HydroCompress Studio abra desde el botón de Telegram y cargue
+sus datos reales. No añadir nuevas secciones ni rehacer la interfaz antes de cerrar esa ruta
+principal. Preservar el backend y la UI existente; corregir solo lo que la auditoría demuestre.
+============================================================================================

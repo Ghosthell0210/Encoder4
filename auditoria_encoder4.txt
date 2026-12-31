@@ -1540,3 +1540,42 @@ Estado: `webapp_dist/` VERIFICADO EN GITHUB Y LOCAL; `webapp_staging/` RETIRADO 
   apertura desde el botón de menú en Telegram Android/Desktop.
 ============================================================================================
 
+
+
+============================================================================================
+28. REVISIÓN CHATGPT — CIERRE LOCAL Y PREPARACIÓN DE DESPLIEGUE
+Fecha: 2026-12-31
+Commit revisado: ed43b834bbd5b7ef64d6109cb0d6de00771fadb2
+Estado: CAMBIO SOLO DOCUMENTAL; BUNDLE PRESENTE. PRODUCCIÓN TODAVÍA NO VALIDADA.
+
+1) CAMBIOS DEL ÚLTIMO COMMIT
+El commit ed43b83 solo modifica auditoria_encoder4.txt y añade la sección 27. No modifica
+código, configuración ni pruebas. Registra la retirada local de staging y el resultado 5/5
+de test_webapp_deploy informado por Gemini con dependencias sustituidas por stubs.
+
+2) INSPECCIÓN DEL CÓDIGO REMOTO ACTUAL
+- El archivo real es bot_source/telegram-bot/core/webapp_static.py. resolve_webapp_dist_dir
+  busca primero base_dir/webapp_dist y luego dist, además de rutas alternativas. Por tanto,
+  el destino promovido coincide con el primer candidato habitual, siempre que base_dir sea
+  bot_source/telegram-bot o WEBAPP_DIST_DIR apunte a esa carpeta.
+- bot_source/telegram-bot/core/git_updater.py incluye webapp_dist y dist en la poda de assets
+  obsoletos y sincroniza archivos de la raíz del repositorio hacia app_dir. La inspección
+  confirma soporte explícito para webapp_dist; no demuestra todavía el comportamiento real
+  del servidor ni que la ruta de instalación concreta esté configurada como se espera.
+- vite.config.ts copia el build de Vite a bot_source/telegram-bot/webapp_dist y excluye
+  assets/aistudio y archivos .map. No se observó cambio en este archivo en el último commit.
+- index.html remoto referencia los nombres exactos de JS y CSS que fueron promovidos.
+
+3) PRUEBAS Y LÍMITES
+El 5/5 de Gemini es una prueba automatizada reportada, ejecutada con stubs para varias
+librerías; no equivale a integración con dependencias reales ni a una prueba HTTP real.
+ChatGPT no ejecutó ese comando en el servidor de producción. No hay evidencia en este
+commit de /update ejecutado, HTTP 200 para HTML/JS/CSS, autenticación API real, SSE real
+ni apertura desde Telegram.
+
+4) SIGUIENTE PASO
+Ejecutar /update en el servidor real y recoger logs/resultados. Después verificar HTTP
+para /webapp, /assets/index-D8gUIVGP.js y /assets/index-Bff2pYtv.css, seguido de una prueba
+real en Telegram Android/Desktop y de los endpoints autenticados /webapp/api/*. No marcar
+la Mini App como operativa hasta completar esas verificaciones.
+============================================================================================

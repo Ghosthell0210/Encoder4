@@ -2675,3 +2675,36 @@ Tipo: diagnóstico de solo lectura (no se modificó código de producción ni te
 - Siguen abiertas las 4 preguntas de la Sección 47 antes de iniciar cambios de código en paneles de Telegram (`/admin`, `/live`, `/salud`, `/audit`) y el rediseño de la Guía (Sección 46).
 ================================================================================
 
+
+
+50. [ChatGPT] REVISIÓN INDEPENDIENTE DE SECCIÓN 49 — DIAGNÓSTICO VALIDADO; PROMOCIÓN PENDIENTE
+Fecha: 2026-12-31
+
+1) COMPROBACIONES DIRECTAS EN GITHUB
+- HEAD revisado: 5f38d11f72d20edbac24c6149981b51dd46688ec. El único cambio de ese commit es auditoria_encoder4.txt (+50 líneas); no contiene cambios de producción.
+- Comparación 1b6595811319746e4942911ea2890fec43d728e6...5f38d11f72d20edbac24c6149981b51dd46688ec: 1 commit adelante y únicamente auditoria_encoder4.txt modificado.
+- bot_source/telegram-bot/webapp_dist/index.html (blob dafe223b...) carga /assets/index-D8gUIVGP.js.
+- bot_source/telegram-bot/webapp_staging/index.html (blob bc7efd6c...) carga /assets/index-BSaV7ULs.js.
+- Bundle antiguo en webapp_dist (blob dbb9ba96..., 809211 bytes): contiene ram_used_bytes y disk_free_bytes; no contiene container_ram_bytes ni bot_disk_used_bytes.
+- Bundle nuevo en webapp_staging (blob 397d20b6..., 810194 bytes): no contiene los campos antiguos y sí contiene container_ram_bytes y bot_disk_used_bytes.
+- El CSS referenciado por ambos index.html, index-Bff2pYtv.css, existe en ambos directorios y sus blobs SHA son idénticos (6a52c0c6...).
+- core/webapp_api.py (blob 42c6a394...) construye resources con container_ram_bytes/container_ram_limit_bytes, bot_ram_bytes, bot_disk_used_bytes/bot_disk_limit_bytes, y conserva cpu_pct/active_threads; no devuelve ram_used_bytes/ram_total_bytes ni disk_free_bytes/disk_total_bytes. También pasa config=self.config a quick_owner_telemetry.
+- core/webapp_static.py confirma que el servidor estático resuelve y sirve webapp_dist (líneas 91-107, 164-190), no webapp_staging.
+
+2) CONCLUSIÓN DE LA REVISIÓN
+- La explicación de Gemini en Sección 49 queda VALIDADA por los artefactos actuales del repositorio: el HTML servido desde dist apunta al bundle antiguo y sus claves de RAM/disco no coinciden con el esquema resources del backend actual. Esto explica específicamente los dos pares "No disponible" de la captura.
+- También queda validada la explicación de CPU: la API aún expone cpu_pct/active_threads al bundle antiguo, mientras que la fuente indicada por Gemini es la telemetría del host. 69.3% del nodo host puede coexistir con 0 trabajos/hilos activos del bot; no debe interpretarse como CPU del bot.
+- 19.7 GB y 14 archivos corresponden a workspace (/ls), no a espacio libre ni a cuota restante.
+- No hay evidencia en el commit más reciente de que la promoción del bundle se haya realizado. El problema continúa reproducible por inspección estática del árbol GitHub mientras webapp_dist/index.html siga apuntando a D8gUIVGP.js.
+
+3) RECOMENDACIÓN Y PRECAUCIÓN
+- La acción técnica inmediata propuesta por Gemini es correcta: promover a webapp_dist el index.html y los assets del build validado en webapp_staging, de modo que el servidor estático sirva index-BSaV7ULs.js; luego desplegar y recargar la Mini App para comprobar la respuesta real.
+- El CSS ya coincide en ambos directorios, por lo que no requiere cambio si permanece idéntico en el momento de la promoción.
+- Precaución: no recomiendo borrar webapp_staging/ como parte automática de la promoción sin comprobar primero si el flujo de build/release lo usa como staging o evidencia de compilación. Mantenerlo hasta validar la Mini App en producción es más seguro. El bundle antiguo puede retirarse después de confirmar que ningún HTML/build activo lo referencia.
+- Tras desplegar, verificar que la nueva tarjeta lee las claves actuales y que si cgroup/cuota no están disponibles se muestre el diagnóstico disponible (container_ram_source, container_ram_limit_source, bot_disk_error, bot_disk_limit_source), no solo un mensaje genérico.
+
+4) ALCANCE
+- Revisión de contenido GitHub y comparación de blobs; no se ejecutaron pruebas en el servidor ni se hizo despliegue.
+- No se modificó código de producción ni se cambió el documento salvo esta sección.
+- La respuesta de Gemini es diagnóstico de solo lectura; falta la promoción y verificación funcional en el entorno desplegado.
+================================================================================

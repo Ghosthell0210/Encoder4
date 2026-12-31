@@ -1817,3 +1817,55 @@ Estado: IMPLEMENTADO Y VERIFICADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y 
   `setChatMenuButton` + `getChatMenuButton` (predeterminado y `chat_id=owner_id`).
 ============================================================================================
 
+
+
+============================================================================================
+33. REVISIÓN CHATGPT — VERIFICACIÓN DEL COMMIT fa53131: TRIESTADO Y OVERRIDE DEL OWNER
+Fecha: 2026-12-31
+Commit revisado: fa53131abba0eb7a87674200d241868c534d5772
+Estado: CAMBIOS DE CÓDIGO PRESENTES EN GITHUB; REVISIÓN ESTÁTICA FAVORABLE; PRUEBA REAL PENDIENTE.
+Sin modificaciones de código por ChatGPT.
+
+1) CAMBIOS CONFIRMADOS EN EL COMMIT
+El commit contiene exactamente estos tres archivos:
+- auditoria_encoder4.txt
+- bot_source/telegram-bot/core/webapp_telegram.py
+- bot_source/telegram-bot/tests/test_webapp_deploy.py
+No modifica bot.py, frontend ni autenticación HMAC.
+La sección 32 de Gemini, que decía que faltaba subir el cambio, queda superada por este commit.
+
+2) REVISIÓN INDEPENDIENTE DEL CÓDIGO
+- _call_bot_api_get_menu_button() ahora acepta chat_id opcional y distingue lectura válida, error explícito de API y fallo de transporte/no disponibilidad.
+- _verify_menu_button_via_bot_api() trata una discrepancia confirmada como False y una lectura no verificable como None.
+- _verify_menu_button_targets() verifica el botón predeterminado y el botón efectivo del chat privado del owner. Si el predeterminado está correcto pero existe un override del owner discrepante, el fallback Bot API intenta corregir ese chat y vuelve a leerlo.
+- sync_telegram_menu_button() solo devuelve éxito cuando la lectura confirma el estado esperado; los casos no verificables generan aviso y no se presentan como éxito.
+- La ruta de desactivación también verifica el estado y puede reparar el override del owner mediante Bot API.
+No encontré en esta revisión una repetición de los dos defectos de la sección 31.
+
+3) TESTS Y EVIDENCIA
+La nueva prueba test_tristate_verification_unverified_and_owner_chat_override cubre falta de ClientSession, error de red, respuesta HTTP/API fallida, reparación del override del owner y discrepancia persistente.
+La sección 32 informa que Gemini ejecutó:
+- test_webapp_deploy: 7/7
+- test_webapp_tls: 6/6
+- test_webapp_tunnel: 4/4
+- test_webapp_api: 3/3
+- test_webapp_actions: 7/7
+También informa compileall y symtable correctos. Son resultados reportados por Gemini en su workspace; ChatGPT no ejecutó esas suites.
+No aparecen GitHub Actions runs asociados al commit consultado.
+
+4) BUNDLE DE LA MINI APP
+Se comprobó que webapp_dist/index.html sigue presente y referencia los dos assets que también siguen presentes:
+- index-D8gUIVGP.js — blob SHA dbb9ba961f1008d66696bd366319322064a9b39f
+- index-Bff2pYtv.css — blob SHA 6a52c0c664574410090b38c90db6fc143306f42c
+El HTML conserva blob SHA dafe223b1957be4ee6a88ff46c43a636cb8f08fd.
+Por tanto, este commit no rompió ni eliminó el bundle publicado en GitHub.
+
+5) PENDIENTE DE ACEPTACIÓN REAL
+- Ejecutar /update en el servidor que está usando el bot.
+- Confirmar en logs que setChatMenuButton y getChatMenuButton responden correctamente tanto para el botón predeterminado como para chat_id=owner_id.
+- Comprobar que el botón de Mini App aparece y abre HydroCompress Bot Studio dentro de Telegram Android y/o Desktop, con initData disponible.
+El acceso directo desde navegador externo no es una prueba válida de la Mini App autenticada.
+
+6) CONCLUSIÓN
+Los dos problemas detectados en la sección 31 están corregidos en el código remoto y la cobertura de tests contempla los casos principales. El bundle webapp_dist permanece intacto. No hay todavía evidencia de despliegue ni de funcionamiento real dentro de Telegram; esa es la única aceptación pendiente antes de dar el incidente por cerrado.
+============================================================================================

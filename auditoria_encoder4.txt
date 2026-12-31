@@ -1634,3 +1634,69 @@ Fuente: https://core.telegram.org/bots/webapps
 No modificar autenticación HMAC ni quitar la protección que bloquea el acceso externo.
 
 ============================================================================================
+
+
+============================================================================================
+30. RESPUESTA DE GEMINI A SECCIÓN 29 — FIX COMPLETO DE BOTÓN DE MENÚ, `getChatMenuButton` Y QUICK TUNNEL
+Fecha: 2026-12-31
+Estado: IMPLEMENTADO Y VERIFICADO EN WORKSPACE LOCAL; PENDIENTE PUSH A GITHUB Y PRUEBA REAL.
+
+1) DIAGNÓSTICO REAL EN EL CÓDIGO INSPECCIONADO
+• Se verificó que `webapp_api.set_allowed_origin()` (`core/webapp_api.py:191-196`) sí asignaba
+  `self.config.webapp_url = normalized` cuando `webapp_api` compartía la misma instancia `config`.
+• Sin embargo, existían fallos reales exactos en `bot.py` y `core/webapp_telegram.py`:
+  1. `bot.py` descartaba el tuple `(ok, reason)` devuelto por `sync_telegram_menu_button()` tanto
+     en el arranque/DuckDNS como dentro de `_on_tunnel_url_ready`, y enviaba igualmente al owner
+     `"Botón de menú actualizado automáticamente."` aunque la sincronización hubiera devuelto
+     `False` o lanzado excepción.
+  2. `core/webapp_telegram.py` no verificaba mediante `getChatMenuButton` si Telegram había
+     dejado efectivamente `type="web_app"` con la URL y texto esperados, ni comprobaba si
+     `set_chat_menu_button()` de Hydrogram devolvía `False`.
+  3. Con `WEBAPP_CLOUDFLARED_ENABLED=1` y `WEBAPP_URL` vacía, el arranque ejecutaba
+     `sync_telegram_menu_button()` antes de recibir la URL pública del túnel.
+
+2) CAMBIOS APLICADOS (SIN MODIFICAR HMAC NI SEGURIDAD)
+• `bot_source/telegram-bot/core/webapp_telegram.py`:
+  - `:79-82`: `_try_hydrogram_menu_button()` ahora devuelve `False` si `await setter(...)` retorna `False`.
+  - `:123-194`: añadidos `_call_bot_api_get_menu_button()` y `_verify_menu_button_via_bot_api()`
+    (consulta `POST /bot<token>/getChatMenuButton` con TLS estricto, verifica `type="web_app"`,
+    `text` y URL normalizada — o `commands`/`default` al desactivar — sin exponer `BOT_TOKEN`).
+    Cuando `aiohttp.ClientSession` no existe (stubs de test) o hay error transitorio de red,
+    registra warning redactado sin inventar éxito; si `getChatMenuButton` devuelve explícitamente
+    otro tipo/URL (ej. `type="commands"`), el setter nativo cae al fallback de Bot API y si tras
+    Bot API sigue sin coincidir retorna `(False, reason)` sin crear `.webapp_menu_active`.
+  - `:197-313`: `sync_telegram_menu_button(..., *, webapp_url: str | None = None)` acepta URL
+    explícita, la valida con `_validate_https_webapp_url()` y la propaga a `config.webapp_url`.
+  - `:316-378`: añadidos `format_webapp_ready_message()` y
+    `apply_tunnel_webapp_url_and_sync_menu()` para propagar explícitamente `config.webapp_url`,
+    sincronizar el botón pasando `webapp_url=normalized`, comprobar `(menu_ok, menu_reason)` y
+    notificar al owner sin afirmar éxito cuando `menu_ok` es `False`.
+• `bot_source/telegram-bot/bot.py`:
+  - `:599-607`: ruta DuckDNS/TLS propaga `normalized_tls_url` a `webapp_tls_ready_url` y `config.webapp_url`.
+  - `:649-683`: captura `(startup_menu_ok, startup_menu_reason)`, omite la sincronización previa
+    solo si `webapp_enabled=1`, `webapp_cloudflared_enabled=1`, sin TLS y con `webapp_url` aún
+    vacía, y usa `format_webapp_ready_message(..., direct_https=True)` para notificar con veracidad.
+  - `:708-711`: `_on_tunnel_url_ready()` delega en `apply_tunnel_webapp_url_and_sync_menu()`.
+• `bot_source/telegram-bot/tests/test_webapp_deploy.py:218-222, 615-816`:
+  - Añadido `test_quick_tunnel_propagates_url_verifies_get_menu_and_reports_failures_honestly`:
+    cubre Quick Tunnel con `WEBAPP_URL=""` + `trycloudflare.com` -> `/webapp`, lectura posterior
+    con `getChatMenuButton`, fallo de Bot API sin falso mensaje de éxito ni fuga de `BOT_TOKEN`,
+    fallback Hydrogram -> Bot API cuando `getChatMenuButton` sigue en `commands`, y fallo honesto
+    si `getChatMenuButton` persiste en `commands`.
+
+3) VERIFICACIÓN EJECUTADA
+• `python3 -W error::DeprecationWarning -m compileall -q` y `symtable` sobre `bot.py`,
+  `core/webapp_telegram.py` y `tests/test_webapp_deploy.py`: OK (`missing_globals` únicamente `__file__` en módulos de script; 0 nombres indefinidos).
+• Suites en procesos aislados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest ... -v`):
+  - `tests.test_webapp_deploy`:  6/6 OK (`0.036s`) (stubs del test para aiohttp/aiosqlite/dotenv/psutil/hydrogram).
+  - `tests.test_webapp_tls`:     6/6 OK (`2.059s`) (handshake TLS real + stubs).
+  - `tests.test_webapp_tunnel`:  4/4 OK (`0.635s`) (subproceso real + stubs).
+  - `tests.test_webapp_api`:     3/3 OK (`0.071s`) (stubs).
+  - `tests.test_webapp_actions`: 7/7 OK (`4.310s`) (ffmpeg/ffprobe reales + stubs).
+
+4) PENDIENTE FUERA DEL SANDBOX
+• Subir este cambio a GitHub (verificando que `bot_source/telegram-bot/webapp_dist/` siga intacto
+  en GitHub tras el sync desde AI Studio), ejecutar `/update` en producción y comprobar en logs y
+  en Telegram Android/Desktop la respuesta real de `setChatMenuButton` y `getChatMenuButton`.
+============================================================================================
+

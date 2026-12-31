@@ -215,7 +215,11 @@ from config import BotConfig, normalize_webapp_url  # noqa: E402
 from core.direct_link_store import DirectLinkStore  # noqa: E402
 from core.webapp_api import WebAppAPI  # noqa: E402
 from core.webapp_static import WebAppStaticServer, resolve_webapp_dist_dir  # noqa: E402
-from core.webapp_telegram import sync_telegram_menu_button  # noqa: E402
+from core.webapp_telegram import (  # noqa: E402
+    apply_tunnel_webapp_url_and_sync_menu,
+    format_webapp_ready_message,
+    sync_telegram_menu_button,
+)
 
 TEST_TOKEN = "111222333:TEST_PHASE5_SECRET_TOKEN_DO_NOT_LOG"
 
@@ -612,6 +616,210 @@ class TestWebAppDeployPhase5(unittest.TestCase):
             self.assertIn("webapp_dist/assets/index-OLD111.js", changed)
             self.assertEqual((app_dir / ".env").read_text(encoding="utf-8"), "WEBAPP_TLS_ENABLED=1\n")
             self.assertTrue((app_dir / "data" / "bot.db").is_file())
+
+    def test_quick_tunnel_propagates_url_verifies_get_menu_and_reports_failures_honestly(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                data_dir.mkdir(parents=True)
+
+                # Caso 1: Quick Tunnel con WEBAPP_URL inicialmente vacía y set_allowed_origin aislado
+                cfg = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir,
+                    webapp_enabled=True,
+                    webapp_url="",
+                    webapp_menu_button_text="HydroCompress",
+                    webapp_cloudflared_enabled=True,
+                )
+
+                class _IsolatingAPI:
+                    def __init__(self) -> None:
+                        self.last_origin = ""
+
+                    def set_allowed_origin(self, webapp_url: str) -> str:
+                        norm = normalize_webapp_url(webapp_url)
+                        self.last_origin = norm
+                        return norm
+
+                fake_api = _IsolatingAPI()
+                app_ok = types.SimpleNamespace(send_message=AsyncMock())
+                expected_url = "https://quick-demo.trycloudflare.com/webapp"
+
+                with (
+                    patch(
+                        "core.webapp_telegram._call_bot_api_set_menu_button",
+                        new=AsyncMock(return_value=(True, "ok")),
+                    ) as mock_set,
+                    patch(
+                        "core.webapp_telegram._call_bot_api_get_menu_button",
+                        new=AsyncMock(
+                            return_value=(
+                                True,
+                                {
+                                    "type": "web_app",
+                                    "text": "HydroCompress",
+                                    "web_app": {"url": expected_url},
+                                },
+                            )
+                        ),
+                    ) as mock_get,
+                ):
+                    ok_url, norm_url, menu_ok, _ = await apply_tunnel_webapp_url_and_sync_menu(
+                        app_ok,
+                        cfg,
+                        fake_api,
+                        "https://quick-demo.trycloudflare.com/",
+                    )
+
+                self.assertTrue(ok_url)
+                self.assertEqual(norm_url, expected_url)
+                self.assertEqual(cfg.webapp_url, expected_url)
+                self.assertEqual(fake_api.last_origin, expected_url)
+                self.assertTrue(menu_ok)
+                mock_set.assert_awaited_once()
+                sent_payload = mock_set.call_args.args[1]
+                self.assertEqual(sent_payload["menu_button"]["type"], "web_app")
+                self.assertEqual(sent_payload["menu_button"]["web_app"]["url"], expected_url)
+                mock_get.assert_awaited_once_with(TEST_TOKEN)
+                app_ok.send_message.assert_awaited_once()
+                sent_msg = app_ok.send_message.call_args.args[1]
+                self.assertIn(expected_url, sent_msg)
+                self.assertIn("Botón de menú actualizado automáticamente", sent_msg)
+
+                # Caso 2: Fallo de sincronización NO debe emitir mensaje de éxito ni revelar BOT_TOKEN
+                data_dir_fail = Path(tmp) / "data_fail"
+                data_dir_fail.mkdir(parents=True)
+                cfg_fail = BotConfig(
+                    api_id=123,
+                    api_hash="HASH",
+                    bot_token=TEST_TOKEN,
+                    owner_id=1001,
+                    data_dir=data_dir_fail,
+                    webapp_enabled=True,
+                    webapp_url="",
+                    webapp_menu_button_text="HydroCompress",
+                    webapp_cloudflared_enabled=True,
+                )
+                app_fail = types.SimpleNamespace(send_message=AsyncMock())
+                with (
+                    patch(
+                        "core.webapp_telegram._call_bot_api_set_menu_button",
+                        new=AsyncMock(return_value=(False, "HTTP 502 [REDACTED]")),
+                    ),
+                    self.assertLogs("core.webapp_telegram", level="WARNING"),
+                ):
+                    ok_url_f, _, menu_ok_f, reason_f = await apply_tunnel_webapp_url_and_sync_menu(
+                        app_fail,
+                        cfg_fail,
+                        fake_api,
+                        "https://quick-fail.trycloudflare.com",
+                    )
+
+                self.assertTrue(ok_url_f)
+                self.assertFalse(menu_ok_f)
+                self.assertIn("502", reason_f)
+                self.assertNotIn(TEST_TOKEN, reason_f)
+                self.assertFalse((data_dir_fail / ".webapp_menu_active").exists())
+                app_fail.send_message.assert_awaited_once()
+                fail_msg = app_fail.send_message.call_args.args[1]
+                self.assertNotIn("Botón de menú actualizado automáticamente", fail_msg)
+                self.assertIn("no se pudo actualizar el botón de menú", fail_msg)
+                self.assertNotIn(TEST_TOKEN, fail_msg)
+
+                # Caso 3: Hydrogram nativo no refleja cambio en getChatMenuButton -> fallback Bot API,
+                # y si getChatMenuButton sigue devolviendo commands tras Bot API -> falla honestamente
+                class _MenuBtn:
+                    def __init__(self, text: str, web_app: object) -> None:
+                        self.text = text
+                        self.web_app = web_app
+
+                class _WebInfo:
+                    def __init__(self, url: str) -> None:
+                        self.url = url
+
+                htypes = sys.modules["hydrogram.types"]
+                htypes.MenuButtonWebApp = _MenuBtn  # type: ignore[attr-defined]
+                htypes.WebAppInfo = _WebInfo  # type: ignore[attr-defined]
+                try:
+                    app_native = types.SimpleNamespace(set_chat_menu_button=AsyncMock(return_value=True))
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_get_menu_button",
+                            new=AsyncMock(
+                                side_effect=[
+                                    (True, {"type": "commands"}),
+                                    (
+                                        True,
+                                        {
+                                            "type": "web_app",
+                                            "text": "HydroCompress",
+                                            "web_app": {"url": expected_url},
+                                        },
+                                    ),
+                                ]
+                            ),
+                        ) as mock_get_fb,
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(True, "ok")),
+                        ) as mock_set_fb,
+                        self.assertLogs("core.webapp_telegram", level="WARNING"),
+                    ):
+                        ok_fb, reason_fb = await sync_telegram_menu_button(
+                            app_native,
+                            cfg,
+                            webapp_url=expected_url,
+                        )
+                    self.assertTrue(ok_fb)
+                    self.assertEqual(reason_fb, "enabled_bot_api")
+                    self.assertEqual(mock_get_fb.await_count, 2)
+                    mock_set_fb.assert_awaited_once()
+
+                    # Ahora incluso Bot API deja type="commands" según getChatMenuButton -> debe fallar
+                    data_dir_stale = Path(tmp) / "data_stale"
+                    data_dir_stale.mkdir(parents=True)
+                    cfg_stale = BotConfig(
+                        api_id=123,
+                        api_hash="HASH",
+                        bot_token=TEST_TOKEN,
+                        owner_id=1001,
+                        data_dir=data_dir_stale,
+                        webapp_enabled=True,
+                        webapp_url=expected_url,
+                    )
+                    with (
+                        patch(
+                            "core.webapp_telegram._call_bot_api_get_menu_button",
+                            new=AsyncMock(return_value=(True, {"type": "commands"})),
+                        ),
+                        patch(
+                            "core.webapp_telegram._call_bot_api_set_menu_button",
+                            new=AsyncMock(return_value=(True, "ok")),
+                        ),
+                        self.assertLogs("core.webapp_telegram", level="WARNING"),
+                    ):
+                        ok_stale, msg_stale = await sync_telegram_menu_button(app_native, cfg_stale)
+                    self.assertFalse(ok_stale)
+                    self.assertIn("commands", msg_stale)
+                    self.assertFalse((data_dir_stale / ".webapp_menu_active").exists())
+
+                    tls_fail_msg = format_webapp_ready_message(
+                        "https://demo.duckdns.org:30035/webapp",
+                        menu_ok=False,
+                        menu_reason="getChatMenuButton devolvió type=commands",
+                        direct_https=True,
+                    )
+                    self.assertNotIn("Botón de menú actualizado automáticamente", tls_fail_msg)
+                    self.assertIn("no se pudo actualizar el botón de menú", tls_fail_msg)
+                finally:
+                    delattr(htypes, "MenuButtonWebApp")
+                    delattr(htypes, "WebAppInfo")
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

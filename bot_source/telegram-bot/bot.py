@@ -596,14 +596,15 @@ async def main() -> None:
 
                 webapp_tls = WebAppTLSManager(config)
                 target_https_url, ssl_ctx = await webapp_tls.prepare(direct_store=direct_store)
-                webapp_api.set_allowed_origin(target_https_url)
+                normalized_tls_url = webapp_api.set_allowed_origin(target_https_url)
                 webapp_standalone_ok = await webapp_api.start_standalone_server(
                     webapp_bind_host,
                     webapp_port_cfg,
                     ssl_context=ssl_ctx,
                 )
                 if webapp_standalone_ok:
-                    webapp_tls_ready_url = target_https_url
+                    webapp_tls_ready_url = normalized_tls_url
+                    config.webapp_url = normalized_tls_url
 
                     async def _on_tls_reloaded(new_ctx: Any) -> None:
                         await webapp_api.reload_standalone_ssl(webapp_bind_host, webapp_port_cfg, new_ctx)
@@ -645,21 +646,40 @@ async def main() -> None:
         except Exception as exc:
             logger.debug("No se pudo precargar grupo destino %s: %s", config.default_output_channel_id, exc)
     await _sync_bot_commands(app, config.owner_id)
-    try:
-        from core.webapp_telegram import sync_telegram_menu_button
+    startup_menu_ok = False
+    startup_menu_reason = ""
+    waiting_cloudflared_url = (
+        webapp_api is not None
+        and bool(getattr(config, "webapp_enabled", False))
+        and bool(getattr(config, "webapp_cloudflared_enabled", False))
+        and not webapp_tls_enabled
+        and not str(getattr(config, "webapp_url", "") or "").strip()
+    )
+    if not waiting_cloudflared_url:
+        try:
+            from core.webapp_telegram import _sanitize_error_text, sync_telegram_menu_button
 
-        await sync_telegram_menu_button(app, config)
-    except Exception as menu_exc:
-        logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", menu_exc)
+            startup_menu_ok, startup_menu_reason = await sync_telegram_menu_button(app, config)
+        except Exception as menu_exc:
+            from core.webapp_telegram import _sanitize_error_text
+
+            startup_menu_reason = _sanitize_error_text(str(menu_exc), str(getattr(config, "bot_token", "") or ""))
+            logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", startup_menu_reason)
 
     if webapp_tls_ready_url:
         owner_id = int(getattr(config, "owner_id", 0) or 0)
         if owner_id > 0:
             try:
+                from core.webapp_telegram import format_webapp_ready_message
+
                 await app.send_message(
                     owner_id,
-                    f"Mini App lista (HTTPS directo): {webapp_tls_ready_url}\n"
-                    f"Botón de menú actualizado automáticamente.",
+                    format_webapp_ready_message(
+                        webapp_tls_ready_url,
+                        menu_ok=startup_menu_ok,
+                        menu_reason=startup_menu_reason,
+                        direct_https=True,
+                    ),
                 )
             except Exception as notify_exc:
                 logger.warning("No se pudo notificar URL HTTPS de Mini App al owner: %s", notify_exc)
@@ -685,30 +705,10 @@ async def main() -> None:
             if tunnel_target_port > 0:
                 try:
                     from core.webapp_tunnel import WebAppTunnelManager
-                    from core.webapp_telegram import sync_telegram_menu_button as _sync_menu_btn
+                    from core.webapp_telegram import apply_tunnel_webapp_url_and_sync_menu
 
                     async def _on_tunnel_url_ready(public_url: str) -> None:
-                        base_or_full = public_url.rstrip("/")
-                        target_webapp_url = base_or_full if base_or_full.endswith("/webapp") else f"{base_or_full}/webapp"
-                        try:
-                            normalized = webapp_api.set_allowed_origin(target_webapp_url)
-                        except ValueError as url_exc:
-                            logger.warning("URL del túnel rechazada por validación: %s", url_exc)
-                            return
-                        try:
-                            await _sync_menu_btn(app, config)
-                        except Exception as btn_exc:
-                            logger.warning("No se pudo actualizar botón de menú tras iniciar cloudflared: %s", btn_exc)
-                        owner_id = int(getattr(config, "owner_id", 0) or 0)
-                        if owner_id > 0:
-                            try:
-                                await app.send_message(
-                                    owner_id,
-                                    f"Mini App lista (HTTPS): {normalized}\n"
-                                    f"Botón de menú actualizado automáticamente.",
-                                )
-                            except Exception as notify_exc:
-                                logger.warning("No se pudo notificar URL de Mini App al owner: %s", notify_exc)
+                        await apply_tunnel_webapp_url_and_sync_menu(app, config, webapp_api, public_url)
 
                     webapp_tunnel = WebAppTunnelManager(config)
                     await webapp_tunnel.start(

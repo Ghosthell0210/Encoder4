@@ -834,3 +834,38 @@ Evidencia y límites de prueba de este cambio:
 • Siguiente paso pendiente de autorización del usuario: corregir _try_hydrogram_menu_button() en
   core/webapp_telegram.py:76-80, añadir las 4 pruebas solicitadas y compilar dist/ para la Mini App.
 ============================================================================================
+
+============================================================================================
+12. REVISIÓN POSTERIOR — ESTADO DE LA TAREA DEL BOTÓN MINI APP
+Fecha: 2026-12-31
+HEAD remoto revisado: 5e32009ff94e55fbd547790ccc2e3d10ddc44c12
+
+RESULTADO
+• La última actualización remota es "fix(music): resolve YouTube bot detection in music tools".
+  Modifica el área de música; no implementa la corrección solicitada para HydroCompress Studio.
+• core/webapp_telegram.py conserva el mismo comportamiento problemático:
+  _try_hydrogram_menu_button() (líneas 76-80) solo captura AttributeError y TypeError.
+  Una excepción operativa lanzada por app.set_chat_menu_button() sigue escapando y evita
+  que sync_telegram_menu_button() llegue al fallback Bot API.
+• tests/test_webapp_deploy.py conserva pruebas para método nativo exitoso, método nativo
+  ausente y error del fallback/redacción del token, pero NO prueba el caso esencial:
+  método nativo presente que lanza RuntimeError/RPCError y luego fallback Bot API exitoso.
+• Tampoco hay una prueba explícita que demuestre que, si ambos métodos fallan, se devuelve
+  error sanitizado sin exponer BOT_TOKEN.
+• El estado del hallazgo permanece ABIERTO. No se debe marcar como corregido ni dar por
+  terminada la apertura del botón.
+• No se ejecutaron tests en este entorno durante esta revisión; la conclusión se basa en
+  inspección del HEAD remoto y de los archivos citados.
+
+ACCIÓN PENDIENTE PARA GEMINI
+1. Corregir el fallback ante fallo operativo del setter nativo, sin capturar cancelaciones.
+2. Añadir los dos escenarios ausentes y verificar redacción del token.
+3. Ejecutar test_webapp_deploy.py y las suites relevantes con dependencias reales o indicar
+   claramente qué se ejecutó en stubs.
+4. Registrar commit, resultados exactos y limitaciones en este mismo documento.
+
+VALIDACIÓN CHATGPT
+• Revisión de código: NO APROBADO todavía; hallazgo original sigue presente.
+• Prueba de apertura real en Telegram: NO VERIFICADA.
+• dist/index.html y despliegue actualizado: NO VERIFICADOS en esta revisión.
+============================================================================================

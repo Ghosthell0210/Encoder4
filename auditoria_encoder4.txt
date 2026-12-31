@@ -2840,3 +2840,28 @@ Fecha: 2026-12-31
 - Verificados HEAD, HTML servido, existencia/tamaño del JS nuevo, SHA del CSS, conservación del bundle antiguo y conservación de staging.
 - No se ejecutaron tests automatizados ni se accedió al VPS o a Telegram; no se afirma validación funcional de producción.
 ================================================================================
+
+================================================================================
+56. [Gemini Hydrogen] VERIFICACIÓN POST-PROMOCIÓN (COMMIT 5050140F) — BLOQUEO DESPEJADO
+Fecha: 2026-12-31
+Modelo activo: [Gemini Hydrogen]
+
+1) VERIFICACIÓN LOCAL BYTE A BYTE TRAS SINCRONIZACIÓN
+- `webapp_dist/index.html` == `webapp_staging/index.html`
+  * SHA-1: `7ba21e8eac6e814e2e3c54282b7cbf91f2ee8948` (1481 B)
+  * Línea 19 referencia `/assets/index-BSaV7ULs.js`; línea 20 referencia `/assets/index-Bff2pYtv.css`; sin referencia a `index-D8gUIVGP.js`.
+- `webapp_dist/assets/index-BSaV7ULs.js` == `webapp_staging/assets/index-BSaV7ULs.js`
+  * SHA-1: `1700ab2417704b74eef57c3c93b2e86590932675` (810377 B)
+- `webapp_dist/assets/index-Bff2pYtv.css` == `webapp_staging/assets/index-Bff2pYtv.css`
+  * SHA-1: `f716424315e6b3fd724a442d401062fd9dadbeba` (49536 B)
+- `index-D8gUIVGP.js` (809388 B, `da103e64ff247c8e40fbe31390a4411f35734b8f`) y `webapp_staging/` siguen conservados hasta validar producción.
+- Comprobación Python de referencias HTML/archivos: `BUNDLE_CHECK_OK`.
+
+2) ESTADO Y SIGUIENTE PASO
+- **Bloqueo de despliegue de la Mini App RESUELTO en `main` (`5050140f5306d2786b6672b6aff04ed1ab8b0afd`).**
+- Siguiente paso del usuario: ejecutar `/update` en el bot real, cerrar y reabrir la Mini App en Telegram, y validar:
+  1. Tarjetas nuevas de **RAM del contenedor**, **RAM del bot (procesos)**, **Almacenamiento del bot** y **Ejecución del bot** (sin `"No disponible"` por claves antiguas ni `"CPU del servidor"` del host).
+  2. Secciones 34 (`getChatMenuButton` / `getMe` logs) y 36 (ausencia del mensaje `"Mini App lista (HTTPS)"` al arrancar).
+- Cuando el usuario valide en producción (o quiera empezar en paralelo), siguen disponibles las 4 decisiones de la Sección 47 para los paneles de Telegram (Secciones 44–45) y el rediseño de la Guía de 6 páginas (Sección 46).
+================================================================================
+

@@ -34,7 +34,7 @@ import type {
   FsSort,
   MediaInfoResponse,
 } from '../types';
-import { ActionNotice, ConfirmDialog } from '../components/ConfirmDialog';
+import { ActionNotice, ConfirmDialog, ModalSheet } from '../components/ConfirmDialog';
 import { EmptyState, ErrorBanner, LoadingRows } from '../components/StateViews';
 
 interface FilesScreenProps {
@@ -568,14 +568,14 @@ export function FilesScreen({ currentPath, onNavigatePath, onAuthError }: FilesS
       {/* Enlaces temporales activos */}
       {linksOpen && (
         <section className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--tg-hint)]">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-[var(--tg-hint)] tabular-nums">
               Enlaces /dl/ activos ({links.length})
             </h3>
             <button
               type="button"
               onClick={loadLinks}
-              className="text-xs text-[var(--tg-accent)] cursor-pointer"
+              className="min-h-[32px] px-2 text-xs font-medium text-[var(--tg-accent)] hover:underline cursor-pointer"
             >
               Recargar
             </button>
@@ -777,117 +777,123 @@ export function FilesScreen({ currentPath, onNavigatePath, onAuthError }: FilesS
                 </div>
 
                 {isExpanded && (
-                  <div className="border-t border-[var(--tg-border)] bg-[var(--tg-surface-2)]/55 px-4 py-3 space-y-2.5">
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRenameTarget(entry);
-                          setRenameValue(entry.name);
-                        }}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] cursor-pointer"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                        <span>Renombrar</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openMoveDialog(entry)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] cursor-pointer"
-                      >
-                        <FolderInput className="h-3.5 w-3.5" />
-                        <span>Mover</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyKey === `pin:${entry.rel_path}`}
-                        onClick={() => handleTogglePin(entry)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                      >
-                        {entry.is_pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
-                        <span>{entry.is_pinned ? 'Desfijar' : 'Fijar'}</span>
-                      </button>
-                      {!entry.is_dir && (
+                  <div className="border-t border-[var(--tg-border)] bg-[var(--tg-surface-2)]/50 px-4 py-3.5 space-y-3">
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-medium text-[var(--tg-hint)]">Gestión</p>
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          disabled={busyKey === `link:${entry.rel_path}`}
-                          onClick={() => handleCreateLink(entry)}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-accent)] disabled:opacity-45 cursor-pointer"
+                          onClick={() => {
+                            setRenameTarget(entry);
+                            setRenameValue(entry.name);
+                          }}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] cursor-pointer"
                         >
-                          <Link2 className="h-3.5 w-3.5" />
-                          <span>Enlace /dl/</span>
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Renombrar</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(entry)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 text-xs font-medium text-rose-200 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Eliminar</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => openMoveDialog(entry)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] cursor-pointer"
+                        >
+                          <FolderInput className="h-3.5 w-3.5" />
+                          <span>Mover</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyKey === `pin:${entry.rel_path}`}
+                          onClick={() => handleTogglePin(entry)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                        >
+                          {entry.is_pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+                          <span>{entry.is_pinned ? 'Desfijar' : 'Fijar'}</span>
+                        </button>
+                        {!entry.is_dir && (
+                          <button
+                            type="button"
+                            disabled={busyKey === `link:${entry.rel_path}`}
+                            onClick={() => handleCreateLink(entry)}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-accent)]/30 bg-[var(--tg-surface)] px-3 text-xs font-medium text-[var(--tg-accent)] transition-colors hover:bg-[var(--tg-accent)]/10 disabled:opacity-45 cursor-pointer"
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
+                            <span>Enlace /dl/</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(entry)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/45 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Eliminar</span>
+                        </button>
+                      </div>
                     </div>
 
                     {!entry.is_dir && (
-                      <div className="flex flex-wrap gap-2 border-t border-[var(--tg-border)] pt-2.5">
-                        <button
-                          type="button"
-                          disabled={busyKey === `mi:${entry.rel_path}`}
-                          onClick={() => handleMediaInfo(entry)}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                        >
-                          <Info className="h-3.5 w-3.5 text-sky-300" />
-                          <span>{busyKey === `mi:${entry.rel_path}` ? 'Analizando...' : 'MediaInfo'}</span>
-                        </button>
-                        {entry.is_video && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={busyKey === `ss:${entry.rel_path}`}
-                              onClick={() => handleScreenshots(entry)}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                            >
-                              <Camera className="h-3.5 w-3.5 text-sky-300" />
-                              <span>{busyKey === `ss:${entry.rel_path}` ? 'Generando...' : 'Capturas 3×3'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyKey !== null}
-                              onClick={() => handleRemux(entry, 'mp4')}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                            >
-                              <Film className="h-3.5 w-3.5 text-emerald-300" />
-                              <span>Remux MP4</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyKey !== null}
-                              onClick={() => handleRemux(entry, 'mkv')}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                            >
-                              <Film className="h-3.5 w-3.5 text-emerald-300" />
-                              <span>Remux MKV</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyKey !== null}
-                              onClick={() => handleAudio(entry, 'opus')}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                            >
-                              <Music className="h-3.5 w-3.5 text-amber-300" />
-                              <span>Audio OPUS</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyKey !== null}
-                              onClick={() => handleAudio(entry, 'mp3')}
-                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--tg-surface)] border border-[var(--tg-border)] px-3 text-xs text-[var(--tg-text)] disabled:opacity-45 cursor-pointer"
-                            >
-                              <Music className="h-3.5 w-3.5 text-amber-300" />
-                              <span>Audio MP3</span>
-                            </button>
-                          </>
-                        )}
+                      <div className="space-y-1.5 border-t border-[var(--tg-border)] pt-3">
+                        <p className="text-[11px] font-medium text-[var(--tg-hint)]">Herramientas multimedia</p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busyKey === `mi:${entry.rel_path}`}
+                            onClick={() => handleMediaInfo(entry)}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                          >
+                            <Info className="h-3.5 w-3.5 text-sky-300" />
+                            <span>{busyKey === `mi:${entry.rel_path}` ? 'Analizando...' : 'MediaInfo'}</span>
+                          </button>
+                          {entry.is_video && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyKey === `ss:${entry.rel_path}`}
+                                onClick={() => handleScreenshots(entry)}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Camera className="h-3.5 w-3.5 text-sky-300" />
+                                <span>{busyKey === `ss:${entry.rel_path}` ? 'Generando...' : 'Capturas 3×3'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => handleRemux(entry, 'mp4')}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Film className="h-3.5 w-3.5 text-emerald-300" />
+                                <span>Remux MP4</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => handleRemux(entry, 'mkv')}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Film className="h-3.5 w-3.5 text-emerald-300" />
+                                <span>Remux MKV</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => handleAudio(entry, 'opus')}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Music className="h-3.5 w-3.5 text-amber-300" />
+                                <span>Audio OPUS</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => handleAudio(entry, 'mp3')}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] px-3 text-xs text-[var(--tg-text)] transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Music className="h-3.5 w-3.5 text-amber-300" />
+                                <span>Audio MP3</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -933,167 +939,152 @@ export function FilesScreen({ currentPath, onNavigatePath, onAuthError }: FilesS
 
       {/* Modal: Renombrar */}
       {renameTarget && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-4 backdrop-blur-sm sm:items-center">
-          <div className="w-full max-w-sm rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-5 space-y-4">
-            <h2 className="text-sm font-semibold text-[var(--tg-text)]">Renombrar elemento</h2>
-            <input
-              type="text"
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
-            />
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setRenameTarget(null)}
-                className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={!renameValue.trim() || busyKey === 'rename'}
-                onClick={handleRenameSubmit}
-                className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
-              >
-                {busyKey === 'rename' ? 'Guardando...' : 'Renombrar'}
-              </button>
-            </div>
+        <ModalSheet
+          title="Renombrar elemento"
+          subtitle={renameTarget.name}
+          disableClose={busyKey === 'rename'}
+          onClose={() => setRenameTarget(null)}
+        >
+          <input
+            type="text"
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && renameValue.trim() && busyKey !== 'rename') {
+                handleRenameSubmit();
+              }
+            }}
+            className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
+          />
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={busyKey === 'rename'}
+              onClick={() => setRenameTarget(null)}
+              className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={!renameValue.trim() || busyKey === 'rename'}
+              onClick={handleRenameSubmit}
+              className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
+            >
+              {busyKey === 'rename' ? 'Guardando...' : 'Renombrar'}
+            </button>
           </div>
-        </div>
+        </ModalSheet>
       )}
 
       {/* Modal: Mover */}
       {moveTarget && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-4 backdrop-blur-sm sm:items-center">
-          <div className="w-full max-w-sm rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--tg-text)]">Mover "{moveTarget.name}"</h2>
-              <p className="mt-1 text-xs text-[var(--tg-hint)]">Selecciona la carpeta destino:</p>
-            </div>
-            <select
-              value={moveDest}
-              onChange={(e) => setMoveDest(e.target.value)}
-              className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
+        <ModalSheet
+          title={`Mover "${moveTarget.name}"`}
+          subtitle="Selecciona la carpeta destino:"
+          disableClose={busyKey === 'move'}
+          onClose={() => setMoveTarget(null)}
+        >
+          <select
+            value={moveDest}
+            onChange={(e) => setMoveDest(e.target.value)}
+            className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
+          >
+            {moveDirs.map((d) => (
+              <option key={d || '__root__'} value={d}>
+                {d ? `/${d}` : '/ (Raíz)'}
+              </option>
+            ))}
+          </select>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={busyKey === 'move'}
+              onClick={() => setMoveTarget(null)}
+              className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
             >
-              {moveDirs.map((d) => (
-                <option key={d || '__root__'} value={d}>
-                  {d ? `/${d}` : '/ (Raíz)'}
-                </option>
-              ))}
-            </select>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setMoveTarget(null)}
-                className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={busyKey === 'move'}
-                onClick={handleMoveSubmit}
-                className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
-              >
-                {busyKey === 'move' ? 'Moviendo...' : 'Mover aquí'}
-              </button>
-            </div>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={busyKey === 'move'}
+              onClick={handleMoveSubmit}
+              className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
+            >
+              {busyKey === 'move' ? 'Moviendo...' : 'Mover aquí'}
+            </button>
           </div>
-        </div>
+        </ModalSheet>
       )}
 
       {/* Modal: Enlace creado */}
       {createdLink && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-4 backdrop-blur-sm sm:items-center">
-          <div className="w-full max-w-sm rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-5 space-y-3.5">
-            <h2 className="text-sm font-semibold text-[var(--tg-text)] truncate">Enlace generado: {createdLink.name}</h2>
-            <p className="rounded-xl bg-[var(--tg-bg)] p-3 font-mono text-[11px] text-[var(--tg-text)] break-all">
-              {createdLink.download_url || createdLink.stream_url || 'URL pública no configurada en el servidor.'}
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={!createdLink.download_url && !createdLink.stream_url}
-                onClick={() => copyText(createdLink.download_url || createdLink.stream_url, 'Enlace')}
-                className="min-h-[42px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
-              >
-                Copiar enlace
-              </button>
-              <button
-                type="button"
-                onClick={() => handleRevokeLink(createdLink.token)}
-                className="min-h-[42px] rounded-xl border border-rose-500/35 bg-rose-950/35 text-xs font-semibold text-rose-200 cursor-pointer"
-              >
-                Revocar
-              </button>
-            </div>
+        <ModalSheet
+          title="Enlace temporal generado"
+          subtitle={createdLink.name}
+          onClose={() => setCreatedLink(null)}
+        >
+          <p className="rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--tg-text)] break-all">
+            {createdLink.download_url || createdLink.stream_url || 'URL pública no configurada en el servidor.'}
+          </p>
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => setCreatedLink(null)}
-              className="min-h-[40px] w-full rounded-xl border border-[var(--tg-border)] text-xs text-[var(--tg-hint)] cursor-pointer"
+              disabled={!createdLink.download_url && !createdLink.stream_url}
+              onClick={() => copyText(createdLink.download_url || createdLink.stream_url, 'Enlace')}
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] disabled:opacity-45 cursor-pointer"
             >
-              Cerrar
+              <Copy className="h-3.5 w-3.5" />
+              <span>Copiar enlace</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRevokeLink(createdLink.token)}
+              className="min-h-[44px] rounded-xl border border-rose-500/35 bg-rose-950/35 text-xs font-semibold text-rose-200 cursor-pointer"
+            >
+              Revocar
             </button>
           </div>
-        </div>
+        </ModalSheet>
       )}
 
       {/* Modal: MediaInfo */}
       {mediaInfoModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-4 backdrop-blur-sm sm:items-center">
-          <div className="w-full max-w-lg rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-5 space-y-3">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="text-sm font-semibold text-[var(--tg-text)] truncate">{mediaInfoModal.filename}</h2>
-                <p className="text-xs text-[var(--tg-hint)] tabular-nums">
-                  {formatBytes(mediaInfoModal.file_size)} · {mediaInfoModal.video_count}V / {mediaInfoModal.audio_count}A / {mediaInfoModal.subtitle_count}S
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMediaInfoModal(null)}
-                aria-label="Cerrar MediaInfo"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--tg-surface-2)] text-[var(--tg-text)] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <pre className="max-h-[55vh] overflow-auto rounded-2xl bg-[var(--tg-bg)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--tg-text)] whitespace-pre-wrap break-words">
-              {mediaInfoModal.full_txt || mediaInfoModal.report}
-            </pre>
-            <button
-              type="button"
-              onClick={() => copyText(mediaInfoModal.full_txt || mediaInfoModal.report, 'Informe MediaInfo')}
-              className="min-h-[42px] w-full rounded-xl bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
-            >
-              Copiar informe
-            </button>
-          </div>
-        </div>
+        <ModalSheet
+          title={mediaInfoModal.filename}
+          subtitle={`${formatBytes(mediaInfoModal.file_size)} · ${mediaInfoModal.video_count}V / ${mediaInfoModal.audio_count}A / ${mediaInfoModal.subtitle_count}S`}
+          maxWidth="max-w-lg"
+          closeLabel="Cerrar MediaInfo"
+          onClose={() => setMediaInfoModal(null)}
+        >
+          <pre className="max-h-[55vh] overflow-auto rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-bg)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--tg-text)] whitespace-pre-wrap break-words">
+            {mediaInfoModal.full_txt || mediaInfoModal.report}
+          </pre>
+          <button
+            type="button"
+            onClick={() => copyText(mediaInfoModal.full_txt || mediaInfoModal.report, 'Informe MediaInfo')}
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            <span>Copiar informe</span>
+          </button>
+        </ModalSheet>
       )}
 
       {/* Modal: Capturas 3x3 */}
       {screenshotModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[var(--tg-text)] truncate">Capturas 3×3: {screenshotModal.name}</h2>
-              <button
-                type="button"
-                onClick={() => setScreenshotModal(null)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--tg-surface-2)] text-[var(--tg-text)] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <img
-              src={screenshotModal.blobUrl}
-              alt={`Mosaico de capturas de ${screenshotModal.name}`}
-              className="w-full rounded-2xl border border-[var(--tg-border)]"
-            />
-          </div>
-        </div>
+        <ModalSheet
+          title={`Capturas 3×3: ${screenshotModal.name}`}
+          maxWidth="max-w-lg"
+          closeLabel="Cerrar capturas"
+          onClose={() => setScreenshotModal(null)}
+        >
+          <img
+            src={screenshotModal.blobUrl}
+            alt={`Mosaico de capturas de ${screenshotModal.name}`}
+            className="w-full rounded-2xl border border-[var(--tg-border)]"
+          />
+        </ModalSheet>
       )}
 
       {/* Confirmación de borrado */}

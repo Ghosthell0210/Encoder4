@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, StopCircle, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Clock,
+  Film,
+  History,
+  Play,
+  RefreshCw,
+  Search,
+  StopCircle,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { ApiError, miniAppApi } from '../api';
 import { actionKindLabel, formatBytes, formatDateTime, formatDuration } from '../format';
 import { hapticImpact, hapticSelect } from '../telegram';
@@ -25,6 +35,17 @@ interface OperationsScreenProps {
   onAuthError: (err: ApiError) => void;
 }
 
+function mediaTaskStatusLabel(status: string): { label: string; color: string } {
+  const s = (status || '').toLowerCase();
+  if (s === 'done' || s === 'completed') return { label: 'Completada', color: 'text-emerald-300' };
+  if (s === 'running') return { label: 'En ejecución', color: 'text-[var(--tg-accent)]' };
+  if (s === 'queued') return { label: 'En espera', color: 'text-amber-300' };
+  if (s === 'cancelling') return { label: 'Cancelando', color: 'text-amber-300' };
+  if (s === 'cancelled' || s === 'canceled') return { label: 'Cancelada', color: 'text-[var(--tg-hint)]' };
+  if (s === 'failed' || s === 'error') return { label: 'Error', color: 'text-rose-300' };
+  return { label: status || 'Desconocido', color: 'text-[var(--tg-hint)]' };
+}
+
 function OperationCard({
   item,
   isOwner,
@@ -39,34 +60,48 @@ function OperationCard({
   const hasPct = item.progress_pct !== null && Number.isFinite(item.progress_pct);
   const pct = hasPct ? Math.max(0, Math.min(100, item.progress_pct as number)) : 0;
   const canCancel = item.is_mine || isOwner;
+  const isActive = item.status === 'active';
 
   return (
-    <article className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4">
+    <article className="flex flex-col justify-between rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 transition-colors hover:border-[var(--tg-border-strong,var(--tg-border))]">
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-[var(--tg-text)] break-words">
-            {item.filename || 'Tarea sin nombre'}
-          </h3>
-          <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--tg-hint)]">
-            <span>{actionKindLabel(item.action_kind)}</span>
-            <span aria-hidden="true">·</span>
-            <span>{item.status === 'active' ? 'En proceso' : 'En espera'}</span>
-            {item.expected_size > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{formatBytes(item.expected_size)}</span>
-              </>
-            )}
-          </p>
+        <div className="flex min-w-0 items-start gap-3">
+          <div
+            className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+              isActive
+                ? 'bg-[var(--tg-accent)]/12 text-[var(--tg-accent)]'
+                : 'bg-[var(--tg-surface-2)] text-[var(--tg-hint)]'
+            }`}
+          >
+            {isActive ? <Play className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold leading-snug text-[var(--tg-text)] break-words">
+              {item.filename || 'Tarea sin nombre'}
+            </h3>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--tg-hint)]">
+              <span>{actionKindLabel(item.action_kind)}</span>
+              <span aria-hidden="true">·</span>
+              <span className={isActive ? 'text-[var(--tg-accent)] font-medium' : ''}>
+                {isActive ? 'En proceso' : 'En espera'}
+              </span>
+              {item.expected_size > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">{formatBytes(item.expected_size)}</span>
+                </>
+              )}
+            </p>
+          </div>
         </div>
-        <span className="shrink-0 text-xs font-medium text-[var(--tg-hint)] tabular-nums">
+        <span className="shrink-0 font-mono text-xs font-medium text-[var(--tg-hint)] tabular-nums">
           {formatDuration(item.elapsed_sec)}
         </span>
       </div>
 
-      <div className="mt-3 border-t border-[var(--tg-border)] pt-3">
+      <div className="mt-3.5 border-t border-[var(--tg-border)] pt-3">
         <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-[var(--tg-text)] truncate">{item.stage || 'Sin etapa informada'}</span>
+          <span className="truncate text-[var(--tg-text)]/90">{item.stage || 'Sin etapa informada'}</span>
           {hasPct && (
             <span className="shrink-0 font-semibold text-[var(--tg-accent)] tabular-nums">
               {pct.toFixed(1)}%
@@ -74,8 +109,18 @@ function OperationCard({
           )}
         </div>
         {hasPct && (
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--tg-surface-2)]">
-            <div className="h-full rounded-full bg-[var(--tg-accent)]" style={{ width: `${pct}%` }} />
+          <div
+            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--tg-surface-2)]"
+            role="progressbar"
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`Progreso de ${item.filename || 'tarea'}`}
+          >
+            <div
+              className="h-full rounded-full bg-[var(--tg-accent)] transition-[width] duration-300 ease-out"
+              style={{ width: `${pct}%` }}
+            />
           </div>
         )}
         <div className="mt-3 flex items-center justify-between gap-2">
@@ -92,7 +137,7 @@ function OperationCard({
               type="button"
               disabled={busy}
               onClick={() => onRequestCancel(item)}
-              className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 text-xs font-medium text-rose-200 active:opacity-75 disabled:opacity-45 cursor-pointer"
+              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/45 active:opacity-75 disabled:opacity-45 cursor-pointer"
             >
               <StopCircle className="h-3.5 w-3.5" />
               <span>Cancelar</span>
@@ -115,6 +160,7 @@ export function OperationsScreen({
 }: OperationsScreenProps) {
   const [subTab, setSubTab] = useState<OpsSubTab>('active');
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyFilter, setHistoryFilter] = useState('');
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [mediaTasks, setMediaTasks] = useState<MediaTaskItem[]>([]);
@@ -186,6 +232,16 @@ export function OperationsScreen({
   const pendingItems = operations?.pending ?? [];
   const totalVisible = activeItems.length + pendingItems.length;
   const myVisible = [...activeItems, ...pendingItems].filter((j) => j.is_mine).length;
+
+  const filteredHistory = useMemo(() => {
+    const q = historyFilter.trim().toLowerCase();
+    if (!q) return history;
+    return history.filter((h) =>
+      [h.title, h.item_key, h.action_kind, h.category, h.source_site]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q))
+    );
+  }, [history, historyFilter]);
 
   const executeConfirm = async () => {
     if (!confirmState) return;
@@ -364,31 +420,45 @@ export function OperationsScreen({
 
           {mediaTasks.length > 0 && (
             <section className="space-y-2.5 pt-1">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--tg-hint)]">
-                Herramientas multimedia recientes
-              </h3>
+              <div className="flex items-center gap-2">
+                <Film className="h-3.5 w-3.5 text-[var(--tg-hint)]" />
+                <h3 className="text-xs font-semibold text-[var(--tg-hint)]">
+                  Herramientas multimedia recientes
+                </h3>
+              </div>
               <div className="divide-y divide-[var(--tg-border)] overflow-hidden rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)]">
-                {mediaTasks.slice(0, 8).map((mt) => (
-                  <div key={mt.task_id} className="flex items-start justify-between gap-3 p-3.5 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-medium text-[var(--tg-text)] truncate">{mt.source_path}</p>
-                      <p className="mt-0.5 text-[var(--tg-hint)]">
-                        {actionKindLabel(mt.kind)} · {mt.status} · {mt.message}
-                      </p>
+                {mediaTasks.slice(0, 8).map((mt) => {
+                  const st = mediaTaskStatusLabel(mt.status);
+                  return (
+                    <div key={mt.task_id} className="flex items-start justify-between gap-3 p-4 text-xs">
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-[var(--tg-text)]">{mt.source_path}</p>
+                        <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[var(--tg-hint)]">
+                          <span>{actionKindLabel(mt.kind)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className={`font-medium ${st.color}`}>{st.label}</span>
+                          {mt.message && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{mt.message}</span>
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      {(mt.status === 'queued' || mt.status === 'running') &&
+                        (mt.kind.startsWith('remux_') || mt.kind.startsWith('audio_')) && (
+                        <button
+                          type="button"
+                          disabled={busyKey === `mt:${mt.task_id}`}
+                          onClick={() => handleCancelMediaTask(mt.task_id)}
+                          className="min-h-[38px] shrink-0 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 font-medium text-rose-200 disabled:opacity-45 cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      )}
                     </div>
-                    {(mt.status === 'queued' || mt.status === 'running') &&
-                      (mt.kind.startsWith('remux_') || mt.kind.startsWith('audio_')) && (
-                      <button
-                        type="button"
-                        disabled={busyKey === `mt:${mt.task_id}`}
-                        onClick={() => handleCancelMediaTask(mt.task_id)}
-                        className="min-h-[34px] shrink-0 rounded-lg border border-rose-500/35 px-2.5 text-rose-200 disabled:opacity-45 cursor-pointer"
-                      >
-                        Cancelar
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
@@ -400,6 +470,7 @@ export function OperationsScreen({
           <LoadingRows count={3} />
         ) : pendingItems.length === 0 ? (
           <EmptyState
+            icon={<Clock className="h-5 w-5" strokeWidth={1.75} />}
             title="Cola vacía"
             description="No hay tareas esperando turno en este momento."
           />
@@ -419,20 +490,48 @@ export function OperationsScreen({
 
       {isOwner && subTab === 'history' && (
         <div className="space-y-3">
+          {history.length > 0 && (
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--tg-hint)]" />
+              <input
+                type="search"
+                value={historyFilter}
+                onChange={(e) => setHistoryFilter(e.target.value)}
+                placeholder="Buscar en el historial..."
+                aria-label="Buscar en el historial"
+                className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] pl-10 pr-11 text-sm text-[var(--tg-text)] placeholder:text-[var(--tg-hint)] focus:border-[var(--tg-accent)] focus:outline-none"
+              />
+              {historyFilter && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter('')}
+                  aria-label="Limpiar búsqueda"
+                  className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--tg-hint)] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          )}
           {historyError && <ErrorBanner message={historyError} onRetry={loadHistory} />}
           {historyLoading && history.length === 0 ? (
             <LoadingRows count={4} />
-          ) : history.length === 0 ? (
+          ) : filteredHistory.length === 0 ? (
             <EmptyState
-              title="Historial sin registros"
-              description="Las tareas completadas por HydroCompress aparecerán en esta lista."
-              actionLabel="Recargar"
-              onAction={loadHistory}
+              icon={<History className="h-5 w-5" strokeWidth={1.75} />}
+              title={historyFilter.trim() ? 'Sin coincidencias en el historial' : 'Historial sin registros'}
+              description={
+                historyFilter.trim()
+                  ? 'Prueba con otro término de búsqueda.'
+                  : 'Las tareas completadas por HydroCompress aparecerán en esta lista.'
+              }
+              actionLabel={historyFilter.trim() ? 'Limpiar búsqueda' : 'Recargar'}
+              onAction={historyFilter.trim() ? () => setHistoryFilter('') : loadHistory}
             />
           ) : (
             <div className="divide-y divide-[var(--tg-border)] overflow-hidden rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)]">
-              {history.map((h) => (
-                <div key={`${h.item_key}-${h.created_at}`} className="p-4">
+              {filteredHistory.map((h) => (
+                <div key={`${h.item_key}-${h.created_at}`} className="p-4 transition-colors hover:bg-[var(--tg-surface-2)]/35">
                   <p className="text-sm font-medium text-[var(--tg-text)] break-words">
                     {h.title || h.item_key}
                   </p>

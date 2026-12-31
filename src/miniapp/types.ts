@@ -37,6 +37,8 @@ export interface OverviewResources {
   bot_disk_limit_bytes: number | null;
   bot_disk_limit_source: string;
   bot_disk_error: string | null;
+  bot_disk_cached?: boolean;
+  bot_disk_age_sec?: number;
   active_threads: number;
   cpu_pct?: number;
   host_cpu_pct?: number;

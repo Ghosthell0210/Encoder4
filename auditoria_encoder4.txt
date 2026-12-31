@@ -2949,3 +2949,49 @@ Actualizar HydroCompress Studio para que se sienta como una aplicación moderna 
 - Se inspeccionaron el historial reciente de commits, auditoria_encoder4.txt, HTML servido y bundles JS/CSS actuales.
 - No se modificó código de producción ni se ejecutaron pruebas; esta sección es el brief de coordinación para Gemini.
 ================================================================================
+
+59. [Gemini Hydrogen] REDISEÑO IMPLEMENTADO — HYDROCOMPRESS STUDIO (MINI APP)
+--------------------------------------------------------------------------------
+1) ORIGEN EDITABLE Y PIPELINE DE BUILD CONFIRMADOS
+- Entrada SPA: src/main.tsx:3,6-16 importa MiniApp desde ./miniapp/MiniApp.tsx cuando la ruta es /webapp o /webapp/ o ?mode=webapp (en el resto de rutas monta src/App.tsx).
+- Fuente editable: src/index.css y src/miniapp/ (MiniApp.tsx, api.ts, format.ts, telegram.ts, types.ts, useLiveEvents.ts, components/, screens/). No se editó ningún bundle minificado.
+- Pipeline: package.json:8 ("build": "vite build") y package.json:12 ("lint": "tsc --noEmit").
+- Salida automática: vite.config.ts:28-45 copia dist/ a bot_source/telegram-bot/webapp_dist/ (excluyendo assets/aistudio y .map).
+- Nota sobre sincronización: vite.config.ts:33 ejecuta rmSync sobre webapp_dist/ en cada build; para cumplir la regla 58.5 se respaldaron los assets previos antes de compilar y se restauraron en webapp_dist/assets/, además de copiar el nuevo build de forma aditiva en bot_source/telegram-bot/webapp_staging/.
+
+2) MAPA DE PANTALLAS Y COMPONENTES MEJORADOS
+- src/index.css (45 -> 93 líneas): paleta oscura con capas (--tg-bg #070b14, --tg-surface #0e1525, --tg-surface-2 #151f34, --tg-surface-3 #1c2942, --tg-border-strong), radial ambiental sutil en html.dark, focus-visible, scrollbars discretas y transiciones hc-fade-in/hc-sheet-in respetando prefers-reduced-motion.
+- src/miniapp/types.ts (400/401 -> 402 líneas): tipado opcional bot_disk_cached y bot_disk_age_sec en OverviewResources (ya expuestos por backend).
+- src/miniapp/telegram.ts (134 -> 137 líneas): fallback oscuro alineado con CSS y exportación de --tg-surface-3 / --tg-border-strong manteniendo respeto a themeParams de Telegram.
+- src/miniapp/components/StateViews.tsx (153 -> 172 líneas): LoadingRows con silueta de icono+líneas+acción, EmptyState con soporte de icono contextual, ErrorBanner más legible y AccessGate refinado con tonos por tipo de bloqueo.
+- src/miniapp/components/ConfirmDialog.tsx (108 -> 193 líneas): nuevo ModalSheet reutilizable (cabecera, botón cerrar X, cierre con Escape y clic en backdrop, safe-area padding) y ConfirmDialog actualizado con Escape/backdrop (bloqueado cuando busy=true) y X.
+- src/miniapp/components/BottomNav.tsx (66 -> 74 líneas): barra superior activa de 2px y badge numérico no superpuesto para operaciones activas.
+- src/miniapp/MiniApp.tsx (293 -> 345 líneas): cabecera sticky con marca geométrica SVG de HydroCompress, indicador real del estado liveState (SSE/polling/reconectando/pausa), contenedor max-w-6xl y prop onNavigateTab hacia PanelScreen.
+- src/miniapp/screens/PanelScreen.tsx (257 -> 415 líneas): resumen operativo con accesos rápidos reales (Operaciones, Archivos /ls, Admin solo owner), tarjetas de recursos con iconos, porcentaje y barras role="progressbar" con umbral visual (<75 acento, >=75 ámbar, >=90 rosa), diagnóstico de container_ram_source cuando falta lectura, bot_disk_cached/bot_disk_age_sec y bot_disk_error, y etiqueta clarificada "Hilos de trabajos activos" (sección 57).
+- src/miniapp/screens/OperationsScreen.tsx (495 -> 593 líneas): iconos de estado en OperationCard, role="progressbar", botones >=40px, etiquetas en español para tareas multimedia recientes y filtro de búsqueda cliente para el historial (owner).
+- src/miniapp/screens/FilesScreen.tsx (1114 -> 1104 líneas, -0.9% sin pérdida de funciones): separación visual entre Gestión y Herramientas multimedia en el panel expandible, botones >=40px, título en sentence case en enlaces /dl/ y migración de los 5 modales (renombrar, mover, enlace creado, MediaInfo, capturas 3x3) a ModalSheet con cierre por Escape/backdrop/X e iconos de copia.
+- src/miniapp/screens/AdminScreen.tsx (887 -> 1117 líneas): sub-tabs con iconos, registros con búsqueda cliente + botón Copiar + coloreado por severidad (ERROR/CRITICAL/TRACEBACK/EXCEPTION, WARNING/WARN, INFO), incidentes con filtro por severidad + botón Copiar traza + icono+texto, auditoría con contadores Correctos/Avisos/Fallos + búsqueda + icono+texto, ajustes mostrando meta.label sobre la clave técnica + ModalSheet con rango min/max, y etiquetas en español para systemStatus.state.
+
+3) ARCHIVOS NO TOCADOS (RESPETO DE ALCANCE)
+- Sin cambios en backend Python, endpoints, auth HMAC/initData, roles/permisos, SSE, src/App.tsx, server.ts, vite.config.ts ni lógica de arranque del túnel.
+- No se borró ningún archivo previo de webapp_staging/ ni webapp_dist/assets/index-D8gUIVGP.js / index-BSaV7ULs.js / index-Bff2pYtv.css.
+
+4) COMANDOS, VERIFICACIÓN Y HASHES SHA-1 EXACTOS
+- lint_applet (tsc --noEmit): OK ("Linting completed successfully").
+- compile_applet (vite build): OK ("Build succeeded - the applet is compiled").
+- Marcadores verificados en dist/assets/index-CCPuz2r_.js:
+  Bot operativo | Copiar traza | Correctos | En espera | Herramientas multimedia | Hilos de trabajos activos
+- Artefactos generados y copiados a webapp_staging/ (aditivo) y webapp_dist/ (conservando assets previos):
+  - index.html: 2ed934b556d6a0bfa6b78bee384e177c4248e201 (referencia /assets/index-CCPuz2r_.js y /assets/index-CsAoRw8s.css)
+  - assets/index-CCPuz2r_.js: 0799a73d127ae636d4fb8ee2995c4ff115c67511 (847175 bytes)
+  - assets/index-CsAoRw8s.css: e3b1c0ecfb9c5f75f9cd71eb612c571ead443127 (63849 bytes)
+- Assets anteriores preservados intactos:
+  - webapp_dist/assets/index-D8gUIVGP.js: da103e64ff247c8e40fbe31390a4411f35734b8f (809388 bytes)
+  - webapp_dist/assets/index-BSaV7ULs.js y webapp_staging/assets/index-BSaV7ULs.js: 1700ab2417704b74eef57c3c93b2e86590932675 (810377 bytes)
+  - webapp_dist/assets/index-Bff2pYtv.css y webapp_staging/assets/index-Bff2pYtv.css: f716424315e6b3fd724a442d401062fd9dadbeba (49536 bytes)
+
+5) LIMITACIONES HONESTAS / PENDIENTE DE PROMOCIÓN EN GITHUB
+- No se ejecutaron pruebas visuales en Telegram WebApp real ni en VPS con initData firmado, ni capturas de pantalla en vivo desde este entorno.
+- Como el exportador de AI Studio omite webapp_dist/ al sincronizar con GitHub, se dejó el nuevo build en bot_source/telegram-bot/webapp_staging/ para que ChatGPT valide y promueva webapp_staging/index.html + assets/index-CCPuz2r_.js + assets/index-CsAoRw8s.css -> bot_source/telegram-bot/webapp_dist/ (conservando los assets antiguos hasta validar en producción).
+================================================================================
+

@@ -1,14 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  Copy,
   Download,
+  FileText,
   HardDriveDownload,
   Pencil,
   Power,
   RefreshCw,
   Search,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
   UserMinus,
   UserPlus,
+  Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import { ApiError, miniAppApi } from '../api';
 import { formatBytes, formatDateTime } from '../format';
@@ -23,7 +33,7 @@ import type {
   EditableSettingMeta,
   SystemStatusResponse,
 } from '../types';
-import { ActionNotice, ConfirmDialog } from '../components/ConfirmDialog';
+import { ActionNotice, ConfirmDialog, ModalSheet } from '../components/ConfirmDialog';
 import { EmptyState, ErrorBanner, LoadingRows } from '../components/StateViews';
 
 type AdminSubTab = 'logs' | 'incidents' | 'audit' | 'settings' | 'users' | 'backups' | 'system';
@@ -33,17 +43,49 @@ interface AdminScreenProps {
   onAuthError: (err: ApiError) => void;
 }
 
-const SUB_TABS: Array<{ id: AdminSubTab; label: string }> = [
-  { id: 'logs', label: 'Registros' },
-  { id: 'incidents', label: 'Incidentes' },
-  { id: 'audit', label: 'Auditoría' },
-  { id: 'settings', label: 'Ajustes' },
-  { id: 'users', label: 'Usuarios' },
-  { id: 'backups', label: 'Respaldos' },
-  { id: 'system', label: 'Sistema' },
+const SUB_TABS: Array<{ id: AdminSubTab; label: string; icon: typeof FileText }> = [
+  { id: 'logs', label: 'Registros', icon: FileText },
+  { id: 'incidents', label: 'Incidentes', icon: AlertTriangle },
+  { id: 'audit', label: 'Auditoría', icon: ShieldCheck },
+  { id: 'settings', label: 'Ajustes', icon: SlidersHorizontal },
+  { id: 'users', label: 'Usuarios', icon: Users },
+  { id: 'backups', label: 'Respaldos', icon: Archive },
+  { id: 'system', label: 'Sistema', icon: Server },
 ];
 
 const LOG_LINE_OPTIONS = [60, 120, 200] as const;
+
+function systemStateLabel(state: string | undefined): { label: string; color: string } {
+  const s = (state || 'idle').toLowerCase();
+  if (s === 'idle') return { label: 'En espera', color: 'text-[var(--tg-hint)]' };
+  if (s === 'updating') return { label: 'Actualizando', color: 'text-[var(--tg-accent)]' };
+  if (s === 'validating') return { label: 'Validando', color: 'text-amber-300' };
+  if (s === 'restarting') return { label: 'Reiniciando', color: 'text-amber-300' };
+  if (s === 'ok' || s === 'up_to_date' || s === 'updated') {
+    return { label: s === 'up_to_date' ? 'Al día' : 'Completado', color: 'text-emerald-300' };
+  }
+  if (s === 'error' || s === 'failed') return { label: 'Error', color: 'text-rose-300' };
+  return { label: state || 'Desconocido', color: 'text-[var(--tg-accent)]' };
+}
+
+function logLineClass(line: string): string {
+  const upper = line.toUpperCase();
+  if (
+    upper.includes('ERROR') ||
+    upper.includes('CRITICAL') ||
+    upper.includes('TRACEBACK') ||
+    upper.includes('EXCEPTION')
+  ) {
+    return 'text-rose-300';
+  }
+  if (upper.includes('WARNING') || upper.includes('WARN')) {
+    return 'text-amber-300';
+  }
+  if (upper.includes('INFO')) {
+    return 'text-slate-200';
+  }
+  return 'text-[var(--tg-hint)]';
+}
 
 export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
   const [subTab, setSubTab] = useState<AdminSubTab>('logs');
@@ -62,6 +104,7 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
   const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
 
   const [filterText, setFilterText] = useState('');
+  const [incidentSeverityFilter, setIncidentSeverityFilter] = useState<'all' | 'error' | 'warn'>('all');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
@@ -267,17 +310,65 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
     }
   };
 
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice({ kind: 'ok', message: `${label} copiado al portapapeles.` });
+    } catch {
+      setNotice({ kind: 'error', message: 'No se pudo copiar automáticamente.' });
+    }
+  };
+
   const needle = filterText.trim().toLowerCase();
+
+  const filteredLogLines = useMemo(() => {
+    const raw = logs?.content ?? '';
+    if (!raw) return [];
+    const lines = raw.split(/\r?\n/);
+    if (!needle) return lines;
+    return lines.filter((line) => line.toLowerCase().includes(needle));
+  }, [logs, needle]);
 
   const filteredIncidents = useMemo(() => {
     const list = incidents?.incidents ?? [];
-    if (!needle) return list;
-    return list.filter((inc) =>
-      [inc.summary, inc.module, inc.exception_type, inc.severity, inc.source, inc.incident_id]
+    return list.filter((inc) => {
+      if (incidentSeverityFilter !== 'all') {
+        const sev = (inc.severity || '').toLowerCase();
+        if (incidentSeverityFilter === 'error' && !['error', 'critical', 'fatal'].includes(sev)) {
+          return false;
+        }
+        if (incidentSeverityFilter === 'warn' && !['warn', 'warning'].includes(sev)) {
+          return false;
+        }
+      }
+      if (!needle) return true;
+      return [inc.summary, inc.module, inc.exception_type, inc.severity, inc.source, inc.incident_id]
         .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(needle))
+        .some((v) => String(v).toLowerCase().includes(needle));
+    });
+  }, [incidents, needle, incidentSeverityFilter]);
+
+  const auditCounts = useMemo(() => {
+    const checks = audit?.checks ?? [];
+    let ok = 0;
+    let warn = 0;
+    let fail = 0;
+    for (const c of checks) {
+      const st = (c.status || '').toLowerCase();
+      if (st === 'ok' || st === 'pass') ok += 1;
+      else if (st === 'warn' || st === 'warning') warn += 1;
+      else fail += 1;
+    }
+    return { ok, warn, fail };
+  }, [audit]);
+
+  const filteredAuditChecks = useMemo(() => {
+    const checks = audit?.checks ?? [];
+    if (!needle) return checks;
+    return checks.filter((c) =>
+      [c.name, c.status, c.detail].filter(Boolean).some((v) => String(v).toLowerCase().includes(needle))
     );
-  }, [incidents, needle]);
+  }, [audit, needle]);
 
   const filteredSettingsEntries = useMemo(() => {
     const entries = Object.entries(settings?.settings ?? {});
@@ -301,7 +392,12 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
     return map;
   }, [settingsSchema]);
 
-  const showSearch = subTab === 'incidents' || subTab === 'settings' || subTab === 'users';
+  const showSearch =
+    subTab === 'logs' ||
+    subTab === 'incidents' ||
+    subTab === 'audit' ||
+    subTab === 'settings' ||
+    subTab === 'users';
 
   return (
     <div className="space-y-3.5">
@@ -312,6 +408,7 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
         <div className="flex flex-1 gap-1 overflow-x-auto rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-1">
           {SUB_TABS.map((tab) => {
             const active = subTab === tab.id;
+            const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
@@ -324,13 +421,14 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
                     setFilterText('');
                   }
                 }}
-                className={`min-h-[40px] shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                className={`inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   active
                     ? 'bg-[var(--tg-surface-2)] text-[var(--tg-text)]'
                     : 'text-[var(--tg-hint)] hover:text-[var(--tg-text)]'
                 }`}
               >
-                {tab.label}
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
               </button>
             );
           })}
@@ -339,7 +437,7 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
           type="button"
           onClick={() => setRefreshTick((t) => t + 1)}
           aria-label="Actualizar sección administrativa"
-          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] text-[var(--tg-text)] active:opacity-75 cursor-pointer"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface)] text-[var(--tg-text)] transition-colors hover:bg-[var(--tg-surface-2)] active:opacity-75 cursor-pointer"
         >
           <RefreshCw className="h-4 w-4" />
         </button>
@@ -353,8 +451,12 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder={
-              subTab === 'incidents'
+              subTab === 'logs'
+                ? 'Filtrar líneas del registro...'
+                : subTab === 'incidents'
                 ? 'Filtrar incidentes...'
+                : subTab === 'audit'
+                ? 'Filtrar comprobaciones...'
                 : subTab === 'settings'
                 ? 'Filtrar ajustes...'
                 : 'Buscar por ID o usuario...'
@@ -444,100 +546,217 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
             <LoadingRows count={3} />
           ) : !logs || !logs.content.trim() ? (
             <EmptyState
+              icon={<FileText className="h-5 w-5" strokeWidth={1.75} />}
               title="Registro vacío"
               description={errorsOnly ? 'No se encontraron líneas de error.' : 'No hay contenido disponible.'}
             />
           ) : (
             <div className="overflow-hidden rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)]">
-              <div className="flex items-center justify-between border-b border-[var(--tg-border)] px-4 py-2 text-[11px] text-[var(--tg-hint)] tabular-nums">
-                <span className="font-mono">{logs.file}</span>
-                <span>Últimas {logs.lines_requested} líneas</span>
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--tg-border)] px-4 py-2 text-[11px] text-[var(--tg-hint)] tabular-nums">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-mono text-[var(--tg-text)]">{logs.file}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="shrink-0">
+                    {needle
+                      ? `${filteredLogLines.length} coincidencia${filteredLogLines.length === 1 ? '' : 's'}`
+                      : `Últimas ${logs.lines_requested} líneas`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(needle ? filteredLogLines.join('\n') : logs.content, 'Registro')}
+                  className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-lg bg-[var(--tg-surface-2)] px-2.5 text-[11px] font-medium text-[var(--tg-text)] transition-colors hover:bg-[var(--tg-surface-3,var(--tg-surface-2))] cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>Copiar</span>
+                </button>
               </div>
-              <pre className="max-h-[55vh] overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-[var(--tg-text)] whitespace-pre-wrap break-words">
-                {logs.content}
-              </pre>
+              {filteredLogLines.length === 0 ? (
+                <p className="p-4 text-xs text-[var(--tg-hint)]">
+                  Ninguna línea coincide con &ldquo;{filterText}&rdquo;.
+                </p>
+              ) : (
+                <pre className="max-h-[58vh] overflow-auto bg-[var(--tg-bg)]/55 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words">
+                  {filteredLogLines.map((line, i) => (
+                    <div key={i} className={logLineClass(line)}>
+                      {line || ' '}
+                    </div>
+                  ))}
+                </pre>
+              )}
             </div>
           )}
         </div>
       )}
 
       {/* INCIDENTES */}
-      {subTab === 'incidents' &&
-        (loading && !incidents ? (
-          <LoadingRows count={3} />
-        ) : filteredIncidents.length === 0 ? (
-          <EmptyState
-            title="Sin incidentes"
-            description={needle ? 'Ningún incidente coincide con el filtro.' : 'No hay incidentes registrados.'}
-          />
-        ) : (
-          <div className="space-y-3">
-            {filteredIncidents.map((inc, idx) => (
-              <article
-                key={inc.incident_id ?? `${inc.created_at ?? 'inc'}-${idx}`}
-                className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <p className="text-sm font-semibold text-[var(--tg-text)] break-words">
-                    {inc.summary || inc.exception_type || 'Incidente registrado'}
-                  </p>
-                  {inc.severity && (
-                    <span className="shrink-0 text-[11px] font-medium uppercase text-amber-300">
-                      {inc.severity}
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[var(--tg-hint)] tabular-nums">
-                  {inc.module && <span className="font-mono">{inc.module}</span>}
-                  <span>{formatDateTime(inc.created_at)}</span>
-                </p>
-                {inc.traceback && (
-                  <pre className="mt-2.5 max-h-40 overflow-auto rounded-xl bg-[var(--tg-surface-2)] p-3 font-mono text-[11px] text-[var(--tg-hint)] whitespace-pre-wrap break-words">
-                    {inc.traceback}
-                  </pre>
-                )}
-              </article>
-            ))}
-          </div>
-        ))}
+      {subTab === 'incidents' && (
+        <div className="space-y-3">
+          {(incidents?.incidents?.length ?? 0) > 0 && (
+            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+              {(
+                [
+                  { id: 'all', label: 'Todos' },
+                  { id: 'error', label: 'Error / Crítico' },
+                  { id: 'warn', label: 'Advertencia' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    hapticSelect();
+                    setIncidentSeverityFilter(opt.id);
+                  }}
+                  className={`min-h-[36px] shrink-0 rounded-xl border px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    incidentSeverityFilter === opt.id
+                      ? 'border-[var(--tg-accent)] bg-[var(--tg-surface-2)] text-[var(--tg-accent)]'
+                      : 'border-[var(--tg-border)] bg-[var(--tg-surface)] text-[var(--tg-hint)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+          {loading && !incidents ? (
+            <LoadingRows count={3} />
+          ) : filteredIncidents.length === 0 ? (
+            <EmptyState
+              icon={<AlertTriangle className="h-5 w-5" strokeWidth={1.75} />}
+              title="Sin incidentes"
+              description={
+                needle || incidentSeverityFilter !== 'all'
+                  ? 'Ningún incidente coincide con el filtro actual.'
+                  : 'No hay incidentes registrados.'
+              }
+            />
+          ) : (
+            <div className="space-y-3">
+              {filteredIncidents.map((inc, idx) => {
+                const sev = (inc.severity || '').toLowerCase();
+                const isErr = sev === 'error' || sev === 'critical' || sev === 'fatal';
+                return (
+                  <article
+                    key={inc.incident_id ?? `${inc.created_at ?? 'inc'}-${idx}`}
+                    className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-semibold text-[var(--tg-text)] break-words">
+                        {inc.summary || inc.exception_type || 'Incidente registrado'}
+                      </p>
+                      {inc.severity && (
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-semibold ${
+                            isErr ? 'text-rose-300' : 'text-amber-300'
+                          }`}
+                        >
+                          {isErr ? <XCircle className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+                          <span className="capitalize">{inc.severity}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--tg-hint)] tabular-nums">
+                      <p className="flex flex-wrap items-center gap-x-2">
+                        {inc.module && <span className="font-mono">{inc.module}</span>}
+                        {inc.module && <span aria-hidden="true">·</span>}
+                        <span>{formatDateTime(inc.created_at)}</span>
+                      </p>
+                      {inc.traceback && (
+                        <button
+                          type="button"
+                          onClick={() => copyText(inc.traceback || '', 'Traza')}
+                          className="inline-flex min-h-[28px] items-center gap-1 text-[11px] font-medium text-[var(--tg-accent)] hover:underline cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>Copiar traza</span>
+                        </button>
+                      )}
+                    </div>
+                    {inc.traceback && (
+                      <pre className="mt-2.5 max-h-44 overflow-auto rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)]/60 p-3 font-mono text-[11px] text-[var(--tg-hint)] whitespace-pre-wrap break-words">
+                        {inc.traceback}
+                      </pre>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* AUDITORÍA */}
       {subTab === 'audit' &&
         (loading && !audit ? (
           <LoadingRows count={4} />
         ) : !audit ? (
-          <EmptyState title="Sin resultados de auditoría" description="No se recibieron comprobaciones." />
+          <EmptyState
+            icon={<ShieldCheck className="h-5 w-5" strokeWidth={1.75} />}
+            title="Sin resultados de auditoría"
+            description="No se recibieron comprobaciones."
+          />
         ) : (
           <div className="space-y-3">
             <section className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4">
               <div className="flex items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold text-[var(--tg-text)]">Estado general: {audit.overall}</h3>
+                <h3 className="text-sm font-semibold text-[var(--tg-text)]">
+                  Estado general: {audit.overall}
+                </h3>
                 <span className="text-xs text-[var(--tg-hint)] tabular-nums">{audit.duration_ms} ms</span>
               </div>
               {audit.summary && <p className="mt-1 text-xs text-[var(--tg-hint)]">{audit.summary}</p>}
+              <div className="mt-3 grid grid-cols-3 divide-x divide-[var(--tg-border)] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)]/50 py-2.5 text-center text-xs tabular-nums">
+                <div>
+                  <p className="text-[11px] text-[var(--tg-hint)]">Correctos</p>
+                  <p className="mt-0.5 font-semibold text-emerald-300">{auditCounts.ok}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-[var(--tg-hint)]">Avisos</p>
+                  <p className="mt-0.5 font-semibold text-amber-300">{auditCounts.warn}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-[var(--tg-hint)]">Fallos</p>
+                  <p className="mt-0.5 font-semibold text-rose-300">{auditCounts.fail}</p>
+                </div>
+              </div>
             </section>
             <div className="divide-y divide-[var(--tg-border)] overflow-hidden rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)]">
-              {audit.checks.map((chk) => {
-                const st = (chk.status || '').toLowerCase();
-                const statusColor =
-                  st === 'ok' || st === 'pass'
+              {filteredAuditChecks.length === 0 ? (
+                <p className="p-4 text-xs text-[var(--tg-hint)]">Ninguna comprobación coincide con el filtro.</p>
+              ) : (
+                filteredAuditChecks.map((chk) => {
+                  const st = (chk.status || '').toLowerCase();
+                  const isOk = st === 'ok' || st === 'pass';
+                  const isWarn = st === 'warn' || st === 'warning';
+                  const statusColor = isOk
                     ? 'text-emerald-300'
-                    : st === 'warn' || st === 'warning'
+                    : isWarn
                     ? 'text-amber-300'
                     : 'text-rose-300';
-                return (
-                  <div key={chk.name} className="p-4">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <p className="text-sm font-medium text-[var(--tg-text)]">{chk.name}</p>
-                      <span className={`shrink-0 text-xs font-medium uppercase ${statusColor}`}>{chk.status}</span>
+                  return (
+                    <div key={chk.name} className="p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-medium text-[var(--tg-text)]">{chk.name}</p>
+                        <span className={`inline-flex shrink-0 items-center gap-1 text-xs font-semibold ${statusColor}`}>
+                          {isOk ? (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          ) : isWarn ? (
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5" />
+                          )}
+                          <span className="capitalize">{chk.status}</span>
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-[var(--tg-hint)] break-words tabular-nums">
+                        {chk.detail}
+                        {chk.duration_ms >= 0 ? ` · ${chk.duration_ms} ms` : ''}
+                      </p>
                     </div>
-                    <p className="mt-1 text-xs text-[var(--tg-hint)] break-words">
-                      {chk.detail}
-                      {chk.duration_ms >= 0 ? ` · ${chk.duration_ms} ms` : ''}
-                    </p>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
         ))}
@@ -547,7 +766,11 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
         (loading && !settings ? (
           <LoadingRows count={4} />
         ) : !settings ? (
-          <EmptyState title="Sin ajustes disponibles" description="El servidor no devolvió configuración." />
+          <EmptyState
+            icon={<SlidersHorizontal className="h-5 w-5" strokeWidth={1.75} />}
+            title="Sin ajustes disponibles"
+            description="El servidor no devolvió configuración."
+          />
         ) : (
           <div className="space-y-3">
             <section className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4">
@@ -566,9 +789,12 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
               {filteredSettingsEntries.map(([key, value]) => {
                 const meta = editableMap.get(key);
                 return (
-                  <div key={key} className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div key={key} className="flex items-center justify-between gap-3 px-4 py-3.5">
                     <div className="min-w-0">
-                      <p className="font-mono text-xs text-[var(--tg-hint)] break-all">{key}</p>
+                      {meta && (
+                        <p className="text-xs font-medium text-[var(--tg-text)]">{meta.label}</p>
+                      )}
+                      <p className="font-mono text-[11px] text-[var(--tg-hint)] break-all">{key}</p>
                       <p className="mt-0.5 font-mono text-xs text-[var(--tg-text)] break-all">{value || '—'}</p>
                     </div>
                     {meta && (
@@ -579,7 +805,7 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
                           setEditValue(value || '');
                         }}
                         aria-label={`Editar ${key}`}
-                        className="flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-xl bg-[var(--tg-surface-2)] text-[var(--tg-accent)] cursor-pointer"
+                        className="flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-[var(--tg-accent)] transition-colors hover:border-[var(--tg-accent)]/40 cursor-pointer"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -596,9 +822,9 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
         <div className="space-y-3">
           <form
             onSubmit={handleAddUser}
-            className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 space-y-2.5"
+            className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 space-y-3"
           >
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--tg-hint)]">
+            <h3 className="text-xs font-semibold text-[var(--tg-hint)]">
               Autorizar nuevo usuario
             </h3>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -721,13 +947,15 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
       )}
 
       {/* SISTEMA (actualización y reinicio) */}
-      {subTab === 'system' && (
+      {subTab === 'system' && (() => {
+        const st = systemStateLabel(systemStatus?.state);
+        return (
         <div className="space-y-3">
           <section className="rounded-2xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-[var(--tg-text)]">Estado del sistema</h3>
-              <span className="text-xs font-medium uppercase text-[var(--tg-accent)]">
-                {systemStatus?.state || 'idle'}
+              <span className={`text-xs font-semibold ${st.color}`}>
+                {st.label}
               </span>
             </div>
             <p className="text-xs text-[var(--tg-hint)]">
@@ -783,64 +1011,67 @@ export function AdminScreen({ onForbidden, onAuthError }: AdminScreenProps) {
             </button>
           </section>
         </div>
-      )}
+        );
+      })()}
 
       {/* Modal edición de ajuste */}
       {editingSetting && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/75 p-4 backdrop-blur-sm sm:items-center">
-          <div className="w-full max-w-sm rounded-3xl border border-[var(--tg-border)] bg-[var(--tg-surface)] p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--tg-text)]">{editingSetting.label}</h2>
-              <p className="font-mono text-xs text-[var(--tg-hint)]">{editingSetting.key}</p>
-            </div>
-            {editingSetting.type === 'select' && editingSetting.options ? (
-              <select
-                value={editValue}
-                onChange={(e) => setEditValue(e.target.value)}
-                className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
-              >
-                {editingSetting.options.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type={editingSetting.type === 'text' ? 'text' : 'number'}
-                value={editValue}
-                min={editingSetting.min}
-                max={editingSetting.max}
-                step={editingSetting.type === 'float' ? 'any' : undefined}
-                onChange={(e) => setEditValue(e.target.value)}
-                className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
-              />
-            )}
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setEditingSetting(null)}
-                className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setConfirmState({
-                    kind: 'save_setting',
-                    key: editingSetting.key,
-                    value: editValue,
-                    label: editingSetting.label,
-                  })
-                }
-                className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] cursor-pointer"
-              >
-                Continuar
-              </button>
-            </div>
+        <ModalSheet
+          title={editingSetting.label}
+          subtitle={
+            editingSetting.min !== undefined || editingSetting.max !== undefined
+              ? `${editingSetting.key} · Rango: ${editingSetting.min ?? '—'} a ${editingSetting.max ?? '—'}`
+              : editingSetting.key
+          }
+          onClose={() => setEditingSetting(null)}
+        >
+          {editingSetting.type === 'select' && editingSetting.options ? (
+            <select
+              value={editValue}
+              onChange={(e) => setEditValue(e.target.value)}
+              className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
+            >
+              {editingSetting.options.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              type={editingSetting.type === 'text' ? 'text' : 'number'}
+              value={editValue}
+              min={editingSetting.min}
+              max={editingSetting.max}
+              step={editingSetting.type === 'float' ? 'any' : undefined}
+              onChange={(e) => setEditValue(e.target.value)}
+              className="h-11 w-full rounded-xl border border-[var(--tg-border)] bg-[var(--tg-bg)] px-3 text-sm text-[var(--tg-text)] focus:border-[var(--tg-accent)] focus:outline-none"
+            />
+          )}
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setEditingSetting(null)}
+              className="min-h-[44px] rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-2)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setConfirmState({
+                  kind: 'save_setting',
+                  key: editingSetting.key,
+                  value: editValue,
+                  label: editingSetting.label,
+                })
+              }
+              className="min-h-[44px] rounded-xl bg-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-accent-text)] cursor-pointer"
+            >
+              Continuar
+            </button>
           </div>
-        </div>
+        </ModalSheet>
       )}
 
       {/* Confirmación explícita */}

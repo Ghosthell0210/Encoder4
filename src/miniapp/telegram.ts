@@ -21,24 +21,28 @@ export function applyTelegramTheme(tg: TelegramWebApp | null): void {
   const isLight = tg?.colorScheme === 'light';
 
   // Mantiene estética oscura elegante por defecto; respeta themeParams cuando Telegram los envía.
-  const bg = p?.bg_color || (isLight ? '#f4f6fa' : '#090e1a');
-  const surface = p?.secondary_bg_color || p?.section_bg_color || (isLight ? '#ffffff' : '#111827');
-  const surface2 = p?.section_bg_color || (isLight ? '#eaeef5' : '#172033');
+  const bg = p?.bg_color || (isLight ? '#f4f6fa' : '#070b14');
+  const surface = p?.secondary_bg_color || p?.section_bg_color || (isLight ? '#ffffff' : '#0e1525');
+  const surface2 = p?.section_bg_color || (isLight ? '#eaeef5' : '#151f34');
+  const surface3 = isLight ? '#dfe6f0' : '#1c2942';
   const text = p?.text_color || (isLight ? '#0f172a' : '#f1f5f9');
   const hint = p?.hint_color || p?.subtitle_text_color || (isLight ? '#5b667a' : '#94a3b8');
   const accent = p?.button_color || p?.link_color || '#38bdf8';
-  const accentText = p?.button_text_color || '#082032';
-  const border = p?.section_separator_color || (isLight ? 'rgba(15,23,42,0.1)' : 'rgba(148,163,184,0.16)');
+  const accentText = p?.button_text_color || '#062030';
+  const border = p?.section_separator_color || (isLight ? 'rgba(15,23,42,0.1)' : 'rgba(148,163,184,0.14)');
+  const borderStrong = isLight ? 'rgba(15,23,42,0.18)' : 'rgba(148,163,184,0.24)';
   const danger = p?.destructive_text_color || '#fb7185';
 
   root.style.setProperty('--tg-bg', bg);
   root.style.setProperty('--tg-surface', surface);
   root.style.setProperty('--tg-surface-2', surface2);
+  root.style.setProperty('--tg-surface-3', surface3);
   root.style.setProperty('--tg-text', text);
   root.style.setProperty('--tg-hint', hint);
   root.style.setProperty('--tg-accent', accent);
   root.style.setProperty('--tg-accent-text', accentText);
   root.style.setProperty('--tg-border', border);
+  root.style.setProperty('--tg-border-strong', borderStrong);
   root.style.setProperty('--tg-danger', danger);
   root.classList.toggle('dark', !isLight);
   root.style.colorScheme = isLight ? 'light' : 'dark';

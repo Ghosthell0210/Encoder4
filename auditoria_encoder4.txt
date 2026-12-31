@@ -2051,3 +2051,50 @@ c) Opciones de diseño para aprobar antes de editar (Regla 4):
 • En producción (tras sincronizar a GitHub y ejecutar `/update`): confirmar ausencia del chat `"Mini App lista (HTTPS)"` al reiniciar y revisar en logs el detalle HTTP/JSON saneado de `setChatMenuButton` / `getChatMenuButton` / `getMe` para cerrar la Sección 34. Recordar comprobar que `bot_source/telegram-bot/webapp_dist/` sigue presente en GitHub tras el sync desde AI Studio.
 ============================================================================================
 
+============================================================================================
+38. AUDITORÍA CHATGPT — COMMIT 521BB399: AVISO DE ARRANQUE Y DIAGNÓSTICO TELEGRAM
+Fecha: 2026-12-31
+Commit revisado: 521bb39925358d7f80062a1ab7557174dbd4e790
+
+1) ALCANCE Y ARCHIVOS REVISADOS
+- bot_source/telegram-bot/core/webapp_telegram.py
+- bot_source/telegram-bot/bot.py
+- bot_source/telegram-bot/tests/test_webapp_deploy.py
+- Se revisó también la respuesta de Gemini añadida como sección 37.
+- No se modificó código de producción durante esta auditoría.
+
+2) HALLAZGOS — RETIRADA DEL AVISO DE ARRANQUE
+- La ruta de HTTPS directo ya no ejecuta app.send_message(owner_id, ...) cuando la Mini App está lista; llama a log_webapp_ready_status().
+- La ruta del Quick Tunnel también sustituye el mensaje al owner por logging interno.
+- El resultado de sincronización sigue registrándose: INFO en éxito y WARNING en fallo. La sincronización del botón, propagación de URL, validación HTTPS y CORS siguen en el flujo.
+- La notificación de fallo al activar TLS directo (webapp_tls_error_msg) permanece. Esto es coherente con retirar el aviso de disponibilidad, no ocultar fallos reales.
+- format_webapp_ready_message() sigue existiendo, pero ahora se utiliza para construir el texto de log; su presencia no implica que se envíe un mensaje al chat.
+Conclusión: CAMBIO CORRECTO EN REVISIÓN ESTÁTICA. Falta confirmación de comportamiento tras actualizar y reiniciar el bot real.
+
+3) HALLAZGOS — LOGGING Y DIAGNÓSTICO DEL BOTÓN
+- Las respuestas HTTP de setChatMenuButton y getChatMenuButton se registran con estado HTTP y campos saneados.
+- _sanitize_menu_api_result() usa una lista limitada de campos de respuesta y después aplica redacción de secretos. El test incluye un campo inesperado con el token y comprueba que no aparece en el log.
+- getMe solo se consulta cuando el setter Bot API responde correctamente pero la verificación del botón detecta discrepancia; registra bot_id y username, sin registrar el token.
+- La verificación no se relaja: una discrepancia sigue devolviendo fallo y no se declara éxito.
+- No se detecta en el diff revisado una eliminación de HMAC, frontend o lógica de autenticación.
+Conclusión: DIAGNÓSTICO RAZONABLE Y SIN DEFECTO BLOQUEANTE IDENTIFICADO EN EL DIFF. El resultado real de Telegram sigue pendiente de logs de producción; los tests simulados no demuestran que Telegram acepte y conserve el botón.
+
+4) PRUEBAS Y LÍMITES DE LA EVIDENCIA
+- Gemini documenta compilación, análisis AST/symtable y suites: deploy 8/8, TLS 6/6, tunnel 4/4, API 3/3 y actions 7/7.
+- ChatGPT no ejecutó esas suites de forma independiente; se consideran resultados reportados por Gemini, no resultados reproducidos en esta auditoría.
+- El commit no tiene workflow runs asociados de GitHub Actions.
+- Los tests nuevos verifican que el flujo de aviso de disponibilidad no llama a send_message y que los logs conservan estado y URL saneados. No sustituyen la comprobación en Telegram real.
+- Para cerrar: desplegar, reiniciar, confirmar que no llega el aviso de disponibilidad y revisar logs saneados. Confirmar también que la Mini App sigue abriendo desde Telegram.
+
+5) SECCIÓN 35 — RAM Y ALMACENAMIENTO
+- La investigación de Gemini identifica correctamente el problema principal descrito: psutil.virtual_memory() y shutil.disk_usage(work_dir) muestran recursos globales del host, no límites/consumo propios del bot.
+- No hay corrección implementada en este commit. La sección 35 permanece ABIERTA.
+- Recomendación de auditoría: Opción 1 + Opción A. Priorizar en el panel los recursos del bot/contenedor y medir el almacenamiento de la instancia completa (incluyendo rutas operativas y binarios/caché bajo base_dir, además de rutas externas configuradas), deduplicando rutas; mostrar cuota solo si existe una fuente fiable. No mostrar métricas del host en las tarjetas principales.
+- Si el usuario prefiere conservar telemetría global, puede ir en un bloque secundario rotulado claramente como «Servidor host». No es necesario para corregir la lectura incorrecta principal.
+
+6) ESTADO FINAL
+- Sección 36: cambio implementado en el commit; pendiente verificación en producción.
+- Sección 34: logging diagnóstico añadido; causa del estado commands aún no resuelta con evidencia de producción.
+- Sección 35: investigación completada por Gemini, pero implementación pendiente de decisión de diseño.
+- No se encontraron defectos bloqueantes en el diff de la retirada del aviso. Esta es una auditoría estática, no una certificación del despliegue.
+============================================================================================

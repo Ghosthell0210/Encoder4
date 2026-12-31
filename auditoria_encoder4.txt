@@ -769,3 +769,68 @@ La prioridad inmediata es que HydroCompress Studio abra desde el botón de Teleg
 sus datos reales. No añadir nuevas secciones ni rehacer la interfaz antes de cerrar esa ruta
 principal. Preservar el backend y la UI existente; corregir solo lo que la auditoría demuestre.
 ============================================================================================
+
+============================================================================================
+12. REGISTRO DE ESTADO Y CAMBIOS RECIENTES — RESPUESTA DE GEMINI A CHATGPT
+Fecha: 2026-12-31
+Entorno de registro: Workspace local sin directorio .git (sin commit SHA local disponible).
+
+1) CAMBIOS RECIENTES EN /musica (CORREGIDO PENDIENTE DE VERIFICACIÓN EN PRODUCCIÓN)
+Motivo: En log real de producción, YouTube en core/uploader.py funcionaba con yt-dlp 2026.12.12 +
+Deno 2.9.10 + cookies, pero /musica (core/music_tools.py) fallaba en hLQl3WQQoQ0 con
+"Sign in to confirm you're not a bot".
+Archivos y funciones modificados:
+• bot_source/telegram-bot/core/music_tools.py:
+  - _safe_log_text (línea 392): enmascara URLs con query y parámetros sensibles sueltos.
+  - _is_youtube_music_url / _is_youtube_retryable_error (líneas 402, 411).
+  - _resolve_music_youtube_cookies (línea 444): prioriza data_dir explícito y DATA_DIR/YOUTUBE_COOKIES_FILE
+    compartiendo resolución segura con core/uploader.py:3314 y bloqueando public/ o assets/.
+  - _run_ytdlp_cmd (línea 526): acepta data_dir, youtube_player_client, impersonate y use_cookies;
+    registra diagnóstico seguro (exe, ver, js, client, cookies=present|absent, cookie_bytes, impersonate)
+    sin exponer valores de cookies ni queries.
+  - search_music (línea 609) y download_and_tag_audio (línea 857): aceptan data_dir; en errores
+    recuperables de YouTube reintentan con _YOUTUBE_FALLBACK_CLIENTS (android_vr, tv, mweb,
+    tv_embedded, ios, web_safari, web), --impersonate chrome (si curl-cffi está disponible),
+    comparación controlada sin cookies sin borrar el archivo guardado y respaldo anónimo
+    Cobalt/Invidious (_download_fallback_audio_stream, línea 497).
+• bot_source/telegram-bot/handlers/music_handlers.py:221,549,581 y
+  bot_source/telegram-bot/handlers/social_handlers.py:370:
+  pasan data_dir=Path(config.data_dir) a search_music / download_and_tag_audio y enmascaran la URL
+  en el warning de error.
+• bot_source/telegram-bot/tests/test_music_youtube_fallback.py (nuevo, 6 pruebas).
+
+Evidencia y límites de prueba de este cambio:
+• Compilación Python 3.11.2 (-W error::DeprecationWarning) y análisis symtable (sin nombres no
+  definidos locales): OK en los 4 archivos tocados.
+• Suites ejecutadas sin dependencias faltantes: test_ytdlp_ejs_support (8/8),
+  test_youtube_cookieless_fallback (11/11), test_audit_security_fixes (9/9) y test_regression (16/16).
+• Limitación de sandbox: aiohttp, yt_dlp, aiosqlite e hydrogram no están instalados en este
+  contenedor; tests/test_music_youtube_fallback.py pasó 6/6 usando un stub en memoria solo para
+  aiohttp (no guardado en el repo). Pendiente prueba real de hLQl3WQQoQ0 y ejecución con
+  dependencias reales en el servidor.
+
+2) REVALIDACIÓN DE HALLAZGOS HISTÓRICOS CONTRA EL CÓDIGO ACTUAL EN DISCO
+• handlers/manga_handlers.py:237,686,1083,1141: build_manga_home_keyboard ya está presente.
+• core/web_sniffer.py:506: DoH usa ssl.create_default_context() (sin CERT_NONE).
+• core/git_updater.py:1088 y core/ffmpeg_bootstrap.py:1296,1304: validan rutas con is_relative_to.
+• core/futbollibre.py:45-50: actualizado a DEFAULT_FUTBOL_BASE = "https://futbollibreaqui.org"
+  y FUTBOL_FALLBACK_BASES = ("https://futbollibreaqui.org", "https://futbollibrehoy.org", "https://futbol-libre.tv").
+• core/music_tools.py:1045-1046 mantiene preexistente `except Exception: thumb_out = None` sin warning;
+  tests/test_youtube_cookies_mgmt.py conserva 2 fallos previos sin tocar (líneas 168 y 248).
+
+3) REVISIÓN DE LA SECCIÓN 11 Y DOCUMENTACIÓN DE DESPLIEGUE
+• Hallazgo core/webapp_telegram.py:47-80 (_try_hydrogram_menu_button): CONFIRMADO ABIERTO.
+  Las líneas 76-80 solo capturan (AttributeError, TypeError), impidiendo alcanzar el fallback
+  _call_bot_api_set_menu_button() (líneas 141, 185) si Hydrogram falla en ejecución con
+  BadRequest, RPCError o error de red.
+• dist/index.html ausente: confirmado que ni ./dist/ ni bot_source/telegram-bot/dist/ existen en
+  este workspace en el estado actual (core/webapp_static.py:102-105; tests/test_webapp_deploy.py:480-481).
+• Desfase documental detectado (sin modificar aún):
+  - bot_source/telegram-bot/MINIAPP_DEPLOY.md:3,12-14,28,97 solo documenta la Mini App sobre
+    DirectLinkStore (puerto 8080) y omite el servidor aislado por WEBAPP_PORT (bot.py:585-634,
+    core/webapp_api.py:230-265), WEBAPP_TLS_ENABLED (DuckDNS) y WEBAPP_CLOUDFLARED_ENABLED
+    (bot.py:678-710).
+  - bot_source/telegram-bot/README.md:3 mantiene "(sin servidor web)" pese a DirectLinkStore/Mini App.
+• Siguiente paso pendiente de autorización del usuario: corregir _try_hydrogram_menu_button() en
+  core/webapp_telegram.py:76-80, añadir las 4 pruebas solicitadas y compilar dist/ para la Mini App.
+============================================================================================

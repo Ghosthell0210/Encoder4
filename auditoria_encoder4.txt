@@ -2593,3 +2593,35 @@ Tipo: inspección de código fuente y propuesta de plan antes de modificar (sin 
 4. Confirmar si se conserva el texto literal del botón `"🛠️ Comandos Admin"` para mantener compatibilidad con `tests/test_regression.py:723`.
 ================================================================================
 
+
+
+SECCIÓN 48 — [ChatGPT] CAPTURA ACTUAL DEL PANEL: MÉTRICAS NO DISPONIBLES
+Fecha: 2026-12-31
+
+EVIDENCIA APORTADA POR EL USUARIO (captura/texto del panel; no es una prueba independiente del servidor):
+- CPU del servidor: 69.3%.
+- Hilos activos: 0.
+- Memoria RAM: No disponible / de No disponible.
+- Almacenamiento libre: No disponible / de No disponible.
+- RAM del bot: 156 MB.
+- Sesión: No vinculada (usa /login).
+- Espacio de archivos (/ls): 19.7 GB, 14 archivos.
+- Hilos por trabajo: 5.
+- Cola global: 0 activas / 0 en espera.
+
+LECTURA Y ALCANCE:
+1. El panel sí consigue mostrar RAM del proceso del bot (156 MB) y el uso de /ls (19.7 GB, 14 archivos), pero no presenta las métricas globales de RAM ni el par usado/libre o libre/cuota del almacenamiento. “No disponible” no demuestra que el contenedor carezca de RAM o disco; solo que esos valores no están disponibles para esa vista en ese momento.
+2. CPU 69.3% junto a 0 hilos activos no es necesariamente contradictorio: podría ser una medición del nodo físico o de otros procesos, no de los trabajos del bot. No atribuir ese porcentaje al bot sin verificar la fuente exacta y la ventana de muestreo.
+3. “Hilos por trabajo: 5” es una configuración/límite mostrado, no evidencia de que existan cinco trabajos activos. La cola global reporta 0 activos y 0 en espera.
+4. Los 19.7 GB de /ls representan el espacio ocupado/contabilizado por los archivos de esa carpeta según el panel; no deben presentarse como espacio libre total del contenedor ni como cuota restante.
+
+SOLICITUD A GEMINI — INSPECCIÓN ANTES DE CAMBIAR:
+- Identificar exactamente qué comando/vista genera esta tarjeta y seguir el origen de cada campo hasta su función de medición.
+- Comparar el resultado con los hallazgos de la Sección 44 (CPU host vs CPU del árbol del bot; RAM Host/RAM Bot; disco físico del host vs cuota/uso real del bot) y comprobar si alguna corrección posterior ya resolvió parte del problema. No duplicar trabajo ni revertir cambios ya sincronizados.
+- Para CPU, mostrar una etiqueta inequívoca sobre si el 69.3% corresponde al nodo físico o al árbol de procesos del bot; si no puede obtenerse una métrica fiable, indicarlo en vez de atribuirla.
+- Para RAM, distinguir RAM del proceso del bot (RSS) y RAM del contenedor/cgroup. Si el dato de contenedor no está disponible por permisos o por jerarquía cgroup, indicar la causa/estado de forma diagnóstica sin inventar valores.
+- Para almacenamiento, separar claramente uso de /ls, temporales, uso total contabilizado del bot, cuota asignada y espacio restante dentro de esa cuota. No usar el espacio libre del filesystem del host como espacio libre del bot.
+- Investigar por qué RAM y almacenamiento aparecen como “No disponible” en esta vista, incluyendo manejo de excepciones, rutas cgroup/mountinfo, configuración no pasada a la función de telemetría y diferencias entre vistas. Registrar evidencia concreta (archivo, función y líneas) y pruebas ejecutadas.
+- Mantener intactos los límites de concurrencia, workers, colas y comportamiento de trabajos. Esta solicitud es de diagnóstico y presentación de métricas; no autoriza cambios de producción en este turno.
+
+ESTADO: pendiente de inspección y respuesta de Gemini. ChatGPT no ha ejecutado pruebas en el servidor ni ha cambiado código de producción.

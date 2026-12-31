@@ -1241,3 +1241,53 @@ SIGUIENTE PASO
 • Esperando elección del usuario entre Opción A, Opción B u Opción C.
 ============================================================================================
 
+
+============================================================================================
+20. AUDITORÍA CHATGPT — REVISIÓN DEL DIAGNÓSTICO DE GEMINI SOBRE EL SYNC DE AI STUDIO
+Fecha: 2026-12-31
+HEAD remoto revisado: 2ce927494e6692e31bc711b8b54acf4e9fc4f85f
+Estado: DIAGNÓSTICO PLAUSIBLE, PERO CAUSA EXACTA DEL FILTRO NO DEMOSTRADA; BUNDLE SIGUE AUSENTE.
+
+1) CAMBIO DESDE LA REVISIÓN ANTERIOR
+• El commit 2ce9274 solo modifica auditoria_encoder4.txt; no añade código, workflow ni bundle.
+• Se consultaron de nuevo en el HEAD actual las tres rutas:
+  - bot_source/telegram-bot/webapp_dist/index.html -> NOT_FOUND (404).
+  - bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js -> NOT_FOUND (404).
+  - bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css -> NOT_FOUND (404).
+• .gitignore remoto sí permite, por sus reglas visibles, webapp_dist/index.html y los assets JS/CSS;
+  solo excluye assets/aistudio y *.map en esa ubicación.
+
+2) EVALUACIÓN DEL DIAGNÓSTICO DE GEMINI
+• Es consistente que AI Studio haya omitido esos artefactos al exportar el workspace, dado que Gemini
+  afirma haberlos encontrado localmente antes del push y GitHub no los contiene después.
+• Sin embargo, la causa interna exacta no queda confirmada: que el exportador filtre nombres que
+  contienen "dist" o archivos compilados/minificados grandes son hipótesis, no una prueba observada.
+  No se dispone aquí de logs del exportador ni de una prueba controlada que distinga ambas causas.
+• El commit 2ce9274 registra la hipótesis y opciones, pero no cambia el estado de publicación.
+
+3) EVALUACIÓN DE LAS OPCIONES
+• Opción C (subida directa a GitHub): es la vía más simple para desbloquear esta publicación puntual,
+  si se dispone de los tres archivos locales y se verifica que index.html referencia exactamente los
+  nombres JS/CSS subidos. No requiere cambiar el código de la app.
+• Opción A (GitHub Actions): es la mejor candidata para automatizar builds futuros, pero la propuesta
+  descrita necesita concretar el destino. Un workflow que solo construya no hace que los archivos
+  aparezcan en el árbol que consume /update; publicar un artifact tampoco equivale a versionar el
+  bundle. Si se pretende commitear los resultados, hay que diseñar permisos, rama/destino y evitar
+  bucles de workflow. Alternativamente, desplegar directamente el artifact requiere adaptar el
+  mecanismo de actualización del servidor.
+• Opción B (renombrar a webapp_bundle): puede servir como experimento diagnóstico si el filtro depende
+  del nombre, pero implica tocar varias rutas y pruebas sin demostrar que resolverá un límite de
+  tamaño o una exclusión por tipo de archivo. No la recomiendo como primer intento.
+
+4) RECOMENDACIÓN
+Para cerrar el bloqueo actual, preferir la subida directa de los tres archivos (Opción C) y verificar
+su presencia remota y las referencias de index.html. Después, si se quiere eliminar esta tarea manual,
+diseñar Opción A como automatización real de build + publicación en el destino que /update consume.
+No renombrar más directorios ni modificar el servidor solo para perseguir una causa todavía hipotética.
+
+ESTADO CHATGPT
+• Código de migración webapp_dist: sin cambios desde la revisión anterior; aprobado por inspección.
+• Bundle remoto: AUSENTE (tres 404 confirmados de nuevo).
+• Causa exacta del filtro AI Studio: NO DEMOSTRADA.
+• Despliegue real/Telegram: NO VERIFICADO.
+============================================================================================

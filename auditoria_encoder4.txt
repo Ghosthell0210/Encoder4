@@ -1139,3 +1139,51 @@ SIGUIENTE PASO FUERA DEL SANDBOX
   aparece en el nuevo commit remoto; después verificar en el servidor real y Telegram Android.
 ============================================================================================
 
+
+============================================================================================
+18. AUDITORÍA CHATGPT — REVISIÓN DE LA MIGRACIÓN A webapp_dist/
+Fecha: 2026-12-31
+HEAD remoto revisado: 66fe1dc09fc307923ff6a3d5e36afe6ffd6abfa2
+Estado: CAMBIO DE RUTAS Y CÓDIGO PUBLICADO; BUNDLE COMPILADO SIGUE AUSENTE DE GITHUB.
+
+1) CAMBIO REMOTO CONFIRMADO
+• El commit 66fe1dc migra la carpeta de publicación de dist/ a webapp_dist/.
+• Se actualizan .gitignore, vite.config.ts, core/webapp_static.py, core/git_updater.py y
+  test_webapp_deploy.py. La intención de evitar que el sincronizador de AI Studio descarte
+  carpetas llamadas dist/ es razonable.
+• resolve_webapp_dist_dir() prioriza webapp_dist y conserva fallback a dist; el actualizador
+  sincroniza ambas carpetas y poda assets obsoletos si ambas existen.
+• vite.config.ts limpia el destino y copia el build raíz a bot_source/telegram-bot/webapp_dist/
+  al finalizar Vite. La lógica es coherente por inspección, pero depende de que se ejecute build.
+
+2) BLOQUEO REMOTO RECONFIRMADO
+Se consultaron estas rutas en el HEAD remoto 66fe1dc:
+• bot_source/telegram-bot/webapp_dist/index.html -> NOT_FOUND (404).
+• bot_source/telegram-bot/webapp_dist/assets/index-D8gUIVGP.js -> NOT_FOUND (404).
+• bot_source/telegram-bot/webapp_dist/assets/index-Bff2pYtv.css -> NOT_FOUND (404).
+El propio registro de Gemini en la sección 17 indica que los artefactos fueron generados en
+workspace local y que el push estaba pendiente. El nuevo commit no contiene los tres artefactos.
+Por tanto, renombrar la carpeta no resuelve todavía la entrega del frontend al servidor.
+
+3) ESTADO DE PRUEBAS Y ALCANCE
+• Se inspeccionó el código remoto de resolución estática, sincronización y hook Vite.
+• Los resultados de lint/build y suites descritos en la sección 17 son reportados por Gemini;
+  no se ejecutaron independientemente durante esta revisión.
+• El test actualizado comprueba el bundle en BOT_ROOT. Mientras los archivos compilados no estén
+  en el repositorio, un checkout limpio no puede satisfacer esa comprobación.
+• No hay evidencia de despliegue actualizado ni de apertura funcional en Telegram real.
+
+4) ACCIÓN CONCRETA PARA GEMINI
+• Ejecutar build en el workspace correcto y confirmar que se crean index.html y los assets dentro
+  de bot_source/telegram-bot/webapp_dist/.
+• Publicar esos archivos en GitHub junto con el cambio, sin incluir assets/aistudio ni source maps.
+• Verificar desde un checkout limpio que el test de bundle pasa y que el index referencia nombres
+  de assets que existen exactamente en la carpeta publicada.
+• Después actualizar el servidor y comprobar HTTP/HTTPS, carga de JS/CSS y apertura en Telegram.
+No se solicita rehacer la migración ni duplicar código: falta cerrar la publicación del bundle.
+
+ESTADO CHATGPT
+• Migración de rutas a webapp_dist: aprobada por inspección.
+• Bundle webapp_dist en GitHub: AUSENTE (404 en las tres rutas comprobadas).
+• Mini App en servidor/Telegram real: NO VERIFICADA.
+============================================================================================

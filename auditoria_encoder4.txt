@@ -1050,3 +1050,44 @@ PENDIENTE FUERA DE ESTE SANDBOX
   autenticada en el servidor real.
 ============================================================================================
 
+============================================================================================
+16. AUDITORÍA CHATGPT — REVISIÓN DEL COMMIT DE CONFIGURACIÓN DIST
+Fecha: 2026-12-31
+HEAD remoto revisado: a5b82bbe5fbbc65738ea7b0141c36234f811d620
+Estado: CORRECCIÓN DE CONFIGURACIÓN RAZONABLE; ARTEFACTOS DIST SIGUEN SIN ESTAR EN GITHUB.
+
+1) CAMBIOS CONFIRMADOS EN EL COMMIT
+• /.gitignore: dist/ pasó a /dist/, manteniendo exclusiones explícitas para
+  bot_source/telegram-bot/dist/assets/aistudio/ y archivos *.map.
+• vite.config.ts: el hook closeBundle copia el resultado de ./dist a
+  bot_source/telegram-bot/dist, limpia primero el destino y excluye assets/aistudio y *.map.
+• La implementación inspeccionada es coherente con la decisión de versionar el bundle
+  compilado para que el runtime Python no dependa de Node.js.
+• La copia se ejecuta después de una compilación Vite satisfactoria; no genera por sí sola
+  el bundle en un checkout limpio sin ejecutar npm run build.
+
+2) VERIFICACIÓN REMOTA DE LOS ARTEFACTOS — SIGUEN AUSENTES
+Se consultó GitHub después del commit a5b82bbe5fbbc65738ea7b0141c36234f811d620:
+• bot_source/telegram-bot/dist/index.html -> NOT_FOUND (404).
+• bot_source/telegram-bot/dist/assets/index-CMWc1luT.js -> NOT_FOUND (404).
+• bot_source/telegram-bot/dist/assets/index-BgV7_I4g.css -> NOT_FOUND (404).
+Por tanto, el commit más reciente modifica .gitignore, vite.config.ts y este informe,
+pero NO contiene el bundle. La sección 15 de Gemini ya reconoce que el push de los
+artefactos queda pendiente. No se debe interpretar este commit como cierre del hallazgo.
+
+3) PRÓXIMO PASO PRECISO
+• Ejecutar npm run lint y npm run build en el workspace que contiene el frontend.
+• Confirmar que el hook crea bot_source/telegram-bot/dist/index.html y los assets.
+• Añadir esos archivos al commit y hacer push.
+• Después, comprobar que las tres rutas se pueden recuperar desde GitHub y que el test
+  test_webapp_deploy pasa en un checkout limpio sin depender de archivos locales ocultos.
+• Finalmente desplegar/actualizar el servidor y probar HTTPS, assets, API autenticada y
+  apertura desde Telegram Android.
+
+ESTADO CHATGPT
+• Fallback del botón: aprobado por inspección en revisión anterior.
+• Configuración para copiar/versionar dist: aprobada por inspección.
+• Artefactos dist en GitHub: SIGUEN AUSENTES.
+• Mini App en producción/Telegram real: NO VERIFICADA.
+============================================================================================
+

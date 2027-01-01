@@ -86,6 +86,7 @@ try:
         MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS,
         fetch_mega_mkv_page_passwords,
         fetch_mega_mkv_post,
+        get_last_mega_mkv_diagnostic,
         is_mega_mkv_url,
         list_mega_mkv_server_candidates,
         rank_mega_mkv_sources,
@@ -96,6 +97,8 @@ except ImportError:
     async def fetch_mega_mkv_page_passwords(url: str) -> list[str]:  # type: ignore
         return []
     fetch_mega_mkv_post = None  # type: ignore
+    def get_last_mega_mkv_diagnostic() -> dict[str, Any]:  # type: ignore
+        return {}
     def is_mega_mkv_url(url: str) -> bool:  # type: ignore
         return False
     def list_mega_mkv_server_candidates(*args: Any, **kwargs: Any) -> list[Any]:  # type: ignore
@@ -4088,6 +4091,18 @@ async def download_from_url(
     if is_compucalitv_url(url) or (is_mega_mkv_url(url) and fetch_mega_mkv_post is not None):
         is_mmkv_source = is_mega_mkv_url(url)
         ccv_post = await (fetch_mega_mkv_post(url) if is_mmkv_source else fetch_compucalitv_post(url))
+        if ccv_post is None and is_mmkv_source:
+            mmkv_diag = get_last_mega_mkv_diagnostic()
+            parsed_mmkv_u = urlparse(url.strip())
+            safe_mmkv_u = f"{parsed_mmkv_u.scheme}://{parsed_mmkv_u.hostname or parsed_mmkv_u.netloc}{parsed_mmkv_u.path or '/'}"[:120]
+            logger.warning(
+                "Mega-MKV diag: categoria='ficha inaccesible/no parseable' target=%s method=%s wp_status=%s html_status=%s paste_status=%s",
+                safe_mmkv_u,
+                mmkv_diag.get("method") or "unknown",
+                mmkv_diag.get("wp_status"),
+                mmkv_diag.get("html_status"),
+                mmkv_diag.get("paste_status"),
+            )
         if ccv_post is not None:
             if (
                 is_mmkv_source
@@ -4116,9 +4131,11 @@ async def download_from_url(
                 if is_mmkv_source
                 else rank_compucalitv_sources(ccv_post, max_height=max_height)
             )
+            ranked_total = len(host_urls) + len(embeds)
             embeds = [u for u in embeds if u not in excluded_set]
             host_urls = [u for u in host_urls if u not in excluded_set]
             magnet_urls = [u for u in magnet_urls if u not in excluded_set]
+            after_excl_total = len(host_urls) + len(embeds)
             host_urls = (
                 sort_mega_mkv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
                 if is_mmkv_source
@@ -4151,6 +4168,7 @@ async def download_from_url(
                 return collapsed
 
             host_urls = _collapse_and_filter_hosts(host_urls)
+            after_group_total = len(host_urls) + len(embeds)
 
             pref_url = (preferred_source_url or "").strip()
             pref_prov = (preferred_provider or "").strip().lower()
@@ -4176,6 +4194,7 @@ async def download_from_url(
                 host_urls = [u for u in host_urls if _matches_prov(u)]
                 embeds = [u for u in embeds if _matches_prov(u)]
                 magnet_urls = [u for u in magnet_urls if _matches_prov(u)]
+            after_prov_total = len(host_urls) + len(embeds)
 
             if not pref_url and strict_resolution and max_height and max_height > 0:
                 dl_height_map = {dl.url.strip(): int(dl.height or 0) for dl in ccv_post.downloads if dl.url.strip()}
@@ -4190,6 +4209,57 @@ async def download_from_url(
                     exact_magnets = [u for u in magnet_urls if dl_height_map.get(u, 0) == max_height]
                     untagged_magnets = [u for u in magnet_urls if dl_height_map.get(u, 0) == 0]
                     magnet_urls = exact_magnets + untagged_magnets
+            after_res_total = len(host_urls) + len(embeds)
+
+            mmkv_filter_reason = ""
+            mmkv_empty_category = ""
+            if is_mmkv_source:
+                post_diag = getattr(ccv_post, "diagnostics", None) or get_last_mega_mkv_diagnostic() or {}
+                if ranked_total > 0 and after_res_total == 0:
+                    mmkv_empty_category = "fuentes descartadas por filtros"
+                    if after_excl_total == 0:
+                        mmkv_filter_reason = "excluded_urls"
+                    elif after_group_total == 0:
+                        mmkv_filter_reason = "grouped_part_excluded"
+                    elif after_prov_total == 0:
+                        mmkv_filter_reason = f"preferred_provider:{pref_prov or 'unknown'}"
+                    else:
+                        mmkv_filter_reason = f"strict_resolution:{max_height or 0}"
+                elif after_res_total == 0:
+                    mmkv_empty_category = str(post_diag.get("category") or "")
+                    if not mmkv_empty_category:
+                        has_res_targets = bool(
+                            post_diag.get("paste_urls_count")
+                            or post_diag.get("short_urls_count")
+                            or post_diag.get("unwrap_attempts")
+                        )
+                        mmkv_empty_category = (
+                            "resolución de enlaces fallida"
+                            if has_res_targets
+                            else "ficha sin fuentes publicadas"
+                        )
+                log_fn = logger.warning if after_res_total == 0 else logger.info
+                log_fn(
+                    "Mega-MKV diag: titulo=%r categoria='%s' method=%s wp_status=%s html_status=%s "
+                    "blocks=%s pastes=%s direct=%s unwrap=%s/%s filters=(raw=%d->ranked=%d->excl=%d->grp=%d->prov=%d->res=%d, motivo=%s)",
+                    ccv_post.title,
+                    mmkv_empty_category or "candidatos_disponibles",
+                    post_diag.get("method") or "direct_post",
+                    post_diag.get("wp_status"),
+                    post_diag.get("html_status"),
+                    post_diag.get("blocks_parsed", len(getattr(ccv_post, "blocks", []) or [])),
+                    post_diag.get("paste_urls_count", 0),
+                    post_diag.get("direct_hosts_count", 0),
+                    post_diag.get("unwrap_ok", 0),
+                    post_diag.get("unwrap_attempts", 0),
+                    len(ccv_post.downloads) + len(ccv_post.player_sources),
+                    ranked_total,
+                    after_excl_total,
+                    after_group_total,
+                    after_prov_total,
+                    after_res_total,
+                    mmkv_filter_reason or "-",
+                )
 
             ytdlp_ccv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ccv_errs: list[str] = []
@@ -4842,8 +4912,14 @@ async def download_from_url(
                 tail_ccv = summary_err[:320]
             elif ccv_errs:
                 tail_ccv = ccv_errs[-1][:240]
+            elif is_mmkv_source and mmkv_empty_category == "resolución de enlaces fallida":
+                tail_ccv = "resolución de enlaces fallida"
+            elif is_mmkv_source and mmkv_empty_category == "ficha sin fuentes publicadas":
+                tail_ccv = "ficha sin fuentes publicadas"
             elif pref_prov and pref_prov != "auto":
                 tail_ccv = f"sin fuentes en {format_compucali_provider_label(pref_prov)}"
+            elif is_mmkv_source and mmkv_empty_category == "fuentes descartadas por filtros":
+                tail_ccv = "fuentes descartadas por filtros"
             elif max_height:
                 tail_ccv = f"sin fuentes disponibles en {max_height}p"
             else:

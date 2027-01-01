@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from dataclasses import dataclass, field
 import html as html_lib
 import json
@@ -92,6 +93,46 @@ _MMKV_AIO_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp
     weakref.WeakKeyDictionary()
 )
 
+_LAST_HTTP_FETCH_META: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mmkv_last_http_meta", default=None
+)
+_LAST_WP_FETCH_META: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mmkv_last_wp_meta", default=None
+)
+_LAST_POST_DIAGNOSTICS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mmkv_last_post_diagnostics", default=None
+)
+
+
+def _safe_log_url(url: str) -> str:
+    """Devuelve esquema + host + ruta sin query string ni credenciales para logging seguro."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urlparse(raw)
+        if p.scheme and p.netloc:
+            host = p.hostname or p.netloc
+            return f"{p.scheme}://{host}{p.path or '/'}"[:120]
+    except Exception as exc:
+        logger.debug("No se pudo sanitizar URL Mega-MKV (%s): %s", type(exc).__name__, raw[:40])
+    return raw.split("?", 1)[0].split("#", 1)[0][:120]
+
+
+def _sanitize_exc_text(exc: BaseException) -> str:
+    """Formatea un resumen acotado de excepción sin query strings ni credenciales."""
+    txt = str(exc or "").strip()
+    if txt:
+        txt = re.sub(r"\?[^\s\"']+", "?...", txt)
+        txt = re.sub(r"://[^/\s@]+@", "://***@", txt)
+    return f"{type(exc).__name__}: {txt[:120]}" if txt else type(exc).__name__
+
+
+def get_last_mega_mkv_diagnostic() -> dict[str, Any]:
+    """Devuelve el último diagnóstico estructurado registrado por fetch_mega_mkv_post()."""
+    snap = _LAST_POST_DIAGNOSTICS.get()
+    return dict(snap) if isinstance(snap, dict) else {}
+
 
 @dataclass(slots=True)
 class MegaMkvSearchResult:
@@ -155,6 +196,7 @@ class MegaMkvPost:
     vip_only: bool = False
     protected_notice: str = ""
     language_score: int = 0
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -428,6 +470,23 @@ async def _fetch_text_with_meta(
         low = (body_txt or "")[:700].lower()
         return "just a moment" in low or "cf-browser-verification" in low or "attention required" in low
 
+    safe_target = _safe_log_url(clean_u)
+    last_status = 0
+    last_transport = ""
+    last_err = ""
+    last_blocked = False
+
+    def _record_meta(status_code: int, transport: str, blocked: bool, err_txt: str = "") -> None:
+        _LAST_HTTP_FETCH_META.set(
+            {
+                "target": safe_target,
+                "status": int(status_code or 0),
+                "transport": transport,
+                "blocked": bool(blocked),
+                "error": err_txt[:140],
+            }
+        )
+
     for proxy_round in range(2):
         active_proxy = net_guard.get_active_proxy(clean_u)
         if has_curl_cffi():
@@ -442,16 +501,25 @@ async def _fetch_text_with_meta(
                     resp = await c_sess.get(clean_u, **req_kw)
                     body = getattr(resp, "text", "") or ""
                     r_hdrs = {str(k).lower(): str(v) for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
-                    if resp.status_code < 400 and not _looks_blocked(resp.status_code, body):
+                    st_c = int(resp.status_code)
+                    blocked_c = _looks_blocked(st_c, body)
+                    last_status, last_transport, last_blocked = st_c, "curl_cffi", blocked_c
+                    if st_c < 400 and not blocked_c:
                         net_guard.report_domain_success(clean_u)
-                        return int(resp.status_code), str(getattr(resp, "url", clean_u)), body, r_hdrs
-                    if _looks_blocked(resp.status_code, body):
-                        net_guard.report_domain_block(clean_u, status_code=resp.status_code, reason="Mega-MKV HTTP")
-                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"Mega-MKV HTTP {resp.status_code}")
+                        _record_meta(st_c, "curl_cffi", False)
+                        return st_c, str(getattr(resp, "url", clean_u)), body, r_hdrs
+                    if blocked_c:
+                        last_err = f"blocked_http_{st_c}"
+                        net_guard.report_domain_block(clean_u, status_code=st_c, reason="Mega-MKV HTTP")
+                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"Mega-MKV HTTP {st_c}")
                         if nxt and nxt != active_proxy and proxy_round == 0:
                             continue
+                    else:
+                        last_err = f"http_{st_c}"
             except Exception as exc:
-                logger.debug("curl_cffi mega-mkv falló (%s): %s", clean_u[:70], exc)
+                last_transport = "curl_cffi"
+                last_err = _sanitize_exc_text(exc)
+                logger.warning("curl_cffi mega-mkv falló (%s): %s", safe_target, last_err)
 
         aio_proxy = (
             active_proxy
@@ -469,17 +537,34 @@ async def _fetch_text_with_meta(
                 async with sess.get(clean_u, **get_kw) as resp:
                     body = await resp.text(encoding="utf-8", errors="replace")
                     r_hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-                    if resp.status < 400 and not _looks_blocked(resp.status, body):
+                    st_a = int(resp.status)
+                    blocked_a = _looks_blocked(st_a, body)
+                    last_status, last_transport, last_blocked = st_a, "aiohttp", blocked_a
+                    if st_a < 400 and not blocked_a:
                         net_guard.report_domain_success(clean_u)
-                        return int(resp.status), str(resp.url), body, r_hdrs
-                    if _looks_blocked(resp.status, body):
-                        net_guard.report_domain_block(clean_u, status_code=resp.status, reason="Mega-MKV HTTP")
-                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"Mega-MKV HTTP {resp.status}")
+                        _record_meta(st_a, "aiohttp", False)
+                        return st_a, str(resp.url), body, r_hdrs
+                    if blocked_a:
+                        last_err = f"blocked_http_{st_a}"
+                        net_guard.report_domain_block(clean_u, status_code=st_a, reason="Mega-MKV HTTP")
+                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"Mega-MKV HTTP {st_a}")
                         if nxt and nxt != active_proxy and proxy_round == 0:
                             continue
-                    return int(resp.status), str(resp.url), body, r_hdrs
+                    else:
+                        last_err = f"http_{st_a}"
+                    _record_meta(st_a, "aiohttp", blocked_a, last_err)
+                    logger.warning(
+                        "Mega-MKV HTTP [%s] %s -> status=%s blocked=%s",
+                        "aiohttp",
+                        safe_target,
+                        st_a,
+                        blocked_a,
+                    )
+                    return st_a, str(resp.url), body, r_hdrs
             except Exception as exc:
-                logger.debug("aiohttp mega-mkv falló (%s): %s", clean_u[:70], exc)
+                last_transport = "aiohttp"
+                last_err = _sanitize_exc_text(exc)
+                logger.warning("aiohttp mega-mkv falló (%s): %s", safe_target, last_err)
         else:
             try:
                 timeout = aiohttp.ClientTimeout(total=16)
@@ -490,13 +575,36 @@ async def _fetch_text_with_meta(
                     async with tmp_sess.get(clean_u, **get_kw2) as resp:
                         body = await resp.text(encoding="utf-8", errors="replace")
                         r_hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-                        if resp.status < 400 and not _looks_blocked(resp.status, body):
+                        st_t = int(resp.status)
+                        blocked_t = _looks_blocked(st_t, body)
+                        last_status, last_transport, last_blocked = st_t, "aiohttp_tmp", blocked_t
+                        if st_t < 400 and not blocked_t:
                             net_guard.report_domain_success(clean_u)
-                            return int(resp.status), str(resp.url), body, r_hdrs
-                        return int(resp.status), str(resp.url), body, r_hdrs
+                            _record_meta(st_t, "aiohttp_tmp", False)
+                            return st_t, str(resp.url), body, r_hdrs
+                        _record_meta(st_t, "aiohttp_tmp", blocked_t, f"http_{st_t}")
+                        logger.warning(
+                            "Mega-MKV HTTP [%s] %s -> status=%s blocked=%s",
+                            "aiohttp_tmp",
+                            safe_target,
+                            st_t,
+                            blocked_t,
+                        )
+                        return st_t, str(resp.url), body, r_hdrs
             except Exception as exc:
-                logger.debug("aiohttp stub/cliente mega-mkv falló (%s): %s", clean_u[:70], exc)
+                last_transport = "aiohttp_tmp"
+                last_err = _sanitize_exc_text(exc)
+                logger.warning("aiohttp cliente mega-mkv falló (%s): %s", safe_target, last_err)
         break
+    _record_meta(last_status, last_transport or "none", last_blocked, last_err or "unreachable")
+    logger.warning(
+        "Mega-MKV HTTP sin respuesta utilizable: target=%s transport=%s last_status=%s blocked=%s err=%s",
+        safe_target,
+        last_transport or "none",
+        last_status,
+        last_blocked,
+        last_err or "unreachable",
+    )
     return 0, clean_u, "", {}
 
 
@@ -508,13 +616,28 @@ async def _fetch_text(url: str, *, referer: str = "") -> str:
 async def _fetch_wp_json(endpoint: str, params: dict[str, Any] | None = None) -> Any:
     qs = f"?{urlencode(params, doseq=True)}" if params else ""
     url = f"{MEGA_MKV_WP_API}{endpoint}{qs}"
-    txt = await _fetch_text(url, referer=f"{MEGA_MKV_BASE}/")
-    if not txt:
+    st, _, txt, _ = await _fetch_text_with_meta(url, referer=f"{MEGA_MKV_BASE}/")
+    meta = {"endpoint": endpoint, "status": int(st or 0), "ok": False, "error": ""}
+    if not st or st >= 400 or not txt:
+        http_meta = _LAST_HTTP_FETCH_META.get() or {}
+        meta["error"] = str(http_meta.get("error") or (f"http_{st}" if st else "empty_body"))
+        _LAST_WP_FETCH_META.set(meta)
+        logger.warning(
+            "WP REST Mega-MKV sin datos (%s): status=%s err=%s",
+            endpoint,
+            st,
+            meta["error"],
+        )
         return None
     try:
-        return json.loads(txt)
+        parsed = json.loads(txt)
+        meta["ok"] = True
+        _LAST_WP_FETCH_META.set(meta)
+        return parsed
     except json.JSONDecodeError as exc:
-        logger.warning("JSON inválido desde Mega-MKV (%s): %s", endpoint, exc)
+        meta["error"] = f"JSONDecodeError: {exc.msg}"
+        _LAST_WP_FETCH_META.set(meta)
+        logger.warning("JSON inválido desde Mega-MKV (%s, status=%s): %s", endpoint, st, exc)
         return None
 
 
@@ -1007,6 +1130,12 @@ async def unwrap_pastesmkv_fs_url(fs_url: str, *, referer: str = "") -> str:
         safe_u = _validate_external_url(extracted)
         _FS_CACHE[clean] = (time.monotonic(), safe_u)
         return safe_u
+    logger.warning(
+        "Mega-MKV unwrap /fs/ sin destino: target=%s status=%s body_len=%d",
+        _safe_log_url(clean),
+        st,
+        len(body or ""),
+    )
     return clean
 
 
@@ -1018,8 +1147,14 @@ async def fetch_pastesmkv(paste_url: str) -> ParsedPasteResult | None:
     cached = _PASTE_CACHE.get(clean)
     if cached and (time.monotonic() - cached[0]) < _PASTE_TTL_SEC:
         return cached[1]
-    body = await _fetch_text(clean, referer=f"{MEGA_MKV_BASE}/")
-    if not body:
+    st, _, body, _ = await _fetch_text_with_meta(clean, referer=f"{MEGA_MKV_BASE}/")
+    if not st or st >= 400 or not body:
+        logger.warning(
+            "Mega-MKV paste sin respuesta utilizable: target=%s status=%s body_len=%d",
+            _safe_log_url(clean),
+            st,
+            len(body or ""),
+        )
         return None
     parsed = parse_pastesmkv_html(body, paste_url=clean)
     _PASTE_CACHE[clean] = (time.monotonic(), parsed)
@@ -1160,15 +1295,109 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
     cache_key = clean_in.rstrip("/").lower()
     cached = _POST_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) < _POST_TTL_SEC:
+        _LAST_POST_DIAGNOSTICS.set(dict(cached[1].diagnostics or {}))
         return cached[1]
+
+    safe_in = _safe_log_url(clean_in)
+    _LAST_WP_FETCH_META.set(None)
+    _LAST_HTTP_FETCH_META.set(None)
+    diag: dict[str, Any] = {
+        "target": safe_in,
+        "method": "",
+        "wp_status": None,
+        "html_status": None,
+        "paste_status": None,
+        "blocks_parsed": 0,
+        "paste_urls_count": 0,
+        "direct_hosts_count": 0,
+        "short_urls_count": 0,
+        "vip_urls_count": 0,
+        "shortlink_results": {"ok": 0, "vip": 0, "turnstile": 0, "unknown": 0, "exceptions": {}},
+        "pastes_ok": 0,
+        "pastes_none": 0,
+        "pastes_empty_links": 0,
+        "pastes_exceptions": {},
+        "unwrap_attempts": 0,
+        "unwrap_ok": 0,
+        "unwrap_unresolved": 0,
+        "unwrap_exceptions": {},
+        "downloads_count": 0,
+        "episodes_count": 0,
+        "category": "",
+    }
+
+    def _bump_exc(bucket: dict[str, int], exc: BaseException, stage: str, target_hint: str) -> None:
+        ename = type(exc).__name__
+        bucket[ename] = bucket.get(ename, 0) + 1
+        logger.warning(
+            "Mega-MKV excepción en %s (%s): target=%s",
+            stage,
+            _sanitize_exc_text(exc),
+            _safe_log_url(target_hint),
+        )
+
+    def _finalize_post_diag(post_obj: MegaMkvPost, *, had_resolution_targets: bool) -> MegaMkvPost:
+        diag["downloads_count"] = len(post_obj.downloads)
+        diag["episodes_count"] = len(post_obj.episodes)
+        if post_obj.downloads or post_obj.episodes:
+            diag["category"] = ""
+        elif post_obj.turnstile_only or post_obj.vip_only:
+            diag["category"] = "protegida_turnstile_o_vip"
+        elif had_resolution_targets:
+            diag["category"] = "resolución de enlaces fallida"
+        else:
+            diag["category"] = "ficha sin fuentes publicadas"
+        post_obj.diagnostics = dict(diag)
+        _LAST_POST_DIAGNOSTICS.set(dict(diag))
+        if diag["category"] in {"ficha sin fuentes publicadas", "resolución de enlaces fallida"}:
+            logger.warning(
+                "Mega-MKV diag: categoria='%s' target=%s method=%s wp_status=%s html_status=%s paste_status=%s "
+                "blocks=%d pastes=%d direct=%d short=%d pastes_ok=%d pastes_none=%d pastes_empty=%d pastes_exc=%s "
+                "unwrap=%d/%d unresolved=%d unwrap_exc=%s",
+                diag["category"],
+                diag["target"],
+                diag["method"],
+                diag["wp_status"],
+                diag["html_status"],
+                diag["paste_status"],
+                diag["blocks_parsed"],
+                diag["paste_urls_count"],
+                diag["direct_hosts_count"],
+                diag["short_urls_count"],
+                diag["pastes_ok"],
+                diag["pastes_none"],
+                diag["pastes_empty_links"],
+                diag["pastes_exceptions"] or {},
+                diag["unwrap_ok"],
+                diag["unwrap_attempts"],
+                diag["unwrap_unresolved"],
+                diag["unwrap_exceptions"] or {},
+            )
+        return post_obj
 
     # Caso 1: URL directa de pastesmkv.xyz/?v=...
     if is_pastesmkv_url(clean_in):
+        diag["method"] = "direct_paste"
         ep_req = parse_mega_mkv_episode_param(clean_in)
         base_paste = strip_mega_mkv_episode_param(clean_in)
         parsed_paste = await fetch_pastesmkv(base_paste)
+        http_meta = _LAST_HTTP_FETCH_META.get() or {}
+        if http_meta:
+            diag["paste_status"] = http_meta.get("status")
         if parsed_paste is None:
+            diag["pastes_none"] = 1
+            diag["category"] = "ficha inaccesible/no parseable"
+            _LAST_POST_DIAGNOSTICS.set(dict(diag))
+            logger.warning(
+                "Mega-MKV diag: categoria='%s' target=%s method=direct_paste paste_status=%s err=%s",
+                diag["category"],
+                safe_in,
+                diag["paste_status"],
+                http_meta.get("error") or "paste_unavailable",
+            )
             return None
+        diag["paste_urls_count"] = 1
+        diag["pastes_ok"] = 1
         title = parsed_paste.title or "Mega-MKV"
         h = parse_mega_mkv_height(title) or 1080
         passwords = list(dict.fromkeys([*parsed_paste.passwords, *MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS]))
@@ -1176,13 +1405,20 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             if ep_req is not None:
                 s_req, e_req = ep_req
                 matching = [ep for ep in parsed_paste.episodes if ep.season == s_req and ep.episode == e_req]
+                diag["unwrap_attempts"] += len(matching)
                 resolved_pairs = await asyncio.gather(
                     *(unwrap_pastesmkv_fs_url(ep.fs_url, referer=base_paste) for ep in matching),
                     return_exceptions=True,
                 )
                 dls: list[CompucaliDownloadSource] = []
                 for ep_ent, target in zip(matching, resolved_pairs):
+                    if isinstance(target, asyncio.CancelledError):
+                        raise target
+                    if isinstance(target, BaseException):
+                        _bump_exc(diag["unwrap_exceptions"], target, "unwrap_direct_ep", ep_ent.fs_url)
+                        continue
                     if isinstance(target, str) and target.startswith(("http://", "https://")) and not is_pastesmkv_url(target):
+                        diag["unwrap_ok"] += 1
                         dls.append(
                             CompucaliDownloadSource(
                                 url=target,
@@ -1192,6 +1428,8 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                                 format_name="MKV",
                             )
                         )
+                    else:
+                        diag["unwrap_unresolved"] += 1
                 post = MegaMkvPost(
                     post_id=abs(hash(clean_in)) % 10_000_000,
                     title=f"{title} - T{s_req:02d}E{e_req:02d}",
@@ -1208,6 +1446,7 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                     servers=sorted({d.provider for d in dls if d.provider}),
                     language_score=score_mega_mkv_language_and_format(title),
                 )
+                _finalize_post_diag(post, had_resolution_targets=bool(matching))
                 _POST_CACHE[cache_key] = (time.monotonic(), post)
                 return post
             ep_map: dict[tuple[int, int], CompucaliEpisodeInfo] = {}
@@ -1234,16 +1473,24 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                 passwords=passwords,
                 language_score=score_mega_mkv_language_and_format(title),
             )
+            _finalize_post_diag(post, had_resolution_targets=False)
             _POST_CACHE[cache_key] = (time.monotonic(), post)
             return post
 
+        diag["unwrap_attempts"] += len(parsed_paste.movie_links)
         resolved_urls = await asyncio.gather(
             *(unwrap_pastesmkv_fs_url(u, referer=base_paste) for _, u in parsed_paste.movie_links),
             return_exceptions=True,
         )
         dls = []
-        for (prov, _), target in zip(parsed_paste.movie_links, resolved_urls):
+        for (prov, src_u), target in zip(parsed_paste.movie_links, resolved_urls):
+            if isinstance(target, asyncio.CancelledError):
+                raise target
+            if isinstance(target, BaseException):
+                _bump_exc(diag["unwrap_exceptions"], target, "unwrap_direct_movie", src_u)
+                continue
             if isinstance(target, str) and target.startswith(("http://", "https://")) and not is_pastesmkv_url(target):
+                diag["unwrap_ok"] += 1
                 dls.append(
                     CompucaliDownloadSource(
                         url=target,
@@ -1253,6 +1500,10 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                         format_name="MKV",
                     )
                 )
+            else:
+                diag["unwrap_unresolved"] += 1
+        if not parsed_paste.movie_links:
+            diag["pastes_empty_links"] = 1
         post = MegaMkvPost(
             post_id=abs(hash(base_paste)) % 10_000_000,
             title=title,
@@ -1265,6 +1516,7 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             servers=sorted({d.provider for d in dls if d.provider}),
             language_score=score_mega_mkv_language_and_format(title),
         )
+        _finalize_post_diag(post, had_resolution_targets=bool(parsed_paste.movie_links))
         _POST_CACHE[cache_key] = (time.monotonic(), post)
         return post
 
@@ -1278,8 +1530,17 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
     wp_raw: dict[str, Any] | None = None
     if slug:
         wp_arr = await _fetch_wp_json("/posts", {"slug": slug, "_embed": "1"})
+        wp_meta = _LAST_WP_FETCH_META.get()
+        if isinstance(wp_meta, dict):
+            diag["wp_status"] = wp_meta.get("status")
+        elif wp_arr is not None:
+            diag["wp_status"] = 200
+        else:
+            diag["wp_status"] = 0
         if isinstance(wp_arr, list) and wp_arr and isinstance(wp_arr[0], dict):
             wp_raw = wp_arr[0]
+    else:
+        diag["wp_status"] = "skipped_no_slug"
 
     content_html = ""
     full_page_html = ""
@@ -1290,6 +1551,8 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
     year_from_date = ""
 
     if wp_raw is not None:
+        diag["method"] = "wp_rest"
+        diag["html_status"] = "not_needed"
         post_id = int(wp_raw.get("id") or 0)
         base_url = str(wp_raw.get("link") or base_url).strip()
         slug = str(wp_raw.get("slug") or slug).strip()
@@ -1301,8 +1564,24 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         poster_url = _extract_wp_poster(wp_raw)
         year_from_date = str(wp_raw.get("date") or "")
     else:
-        full_page_html = await _fetch_text(base_url, referer=f"{MEGA_MKV_BASE}/")
+        diag["method"] = "html_fallback"
+        _LAST_HTTP_FETCH_META.set(None)
+        st_html, _, body_html, _ = await _fetch_text_with_meta(base_url, referer=f"{MEGA_MKV_BASE}/")
+        diag["html_status"] = int(st_html or 0)
+        full_page_html = body_html if (st_html and st_html < 400) else ""
         if not full_page_html:
+            http_meta = _LAST_HTTP_FETCH_META.get() or {}
+            diag["category"] = "ficha inaccesible/no parseable"
+            _LAST_POST_DIAGNOSTICS.set(dict(diag))
+            logger.warning(
+                "Mega-MKV diag: categoria='%s' target=%s method=html_fallback wp_status=%s html_status=%s blocked=%s err=%s",
+                diag["category"],
+                safe_in,
+                diag["wp_status"],
+                diag["html_status"],
+                bool(http_meta.get("blocked")),
+                http_meta.get("error") or ("empty_html" if not body_html else f"http_{st_html}"),
+            )
             return None
         content_html = full_page_html
         m_title = re.search(r"<h1[^>]*>(.*?)</h1>", full_page_html, re.S | re.I) or re.search(r"<title[^>]*>(.*?)</title>", full_page_html, re.S | re.I)
@@ -1317,6 +1596,9 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         clean_title = slug.replace("-", " ").title()
 
     blocks, genres, languages, servers, card_title, orig_title, card_year, overview, runtime_min = _parse_blocks_from_html(content_html)
+    diag["blocks_parsed"] = len(blocks)
+    diag["short_urls_count"] = sum(len(b.short_urls) for b in blocks)
+    diag["vip_urls_count"] = sum(len(b.vip_urls) for b in blocks)
     title_final = clean_title or card_title
     year = card_year or _extract_year_from_text(title_final, year_from_date)
     ptype = _infer_post_type(title_final, slug, cats, content_html)
@@ -1335,17 +1617,30 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         if blk.paste_urls:
             continue
         if blk.short_urls:
+            short_batch = blk.short_urls[:2]
             resolved_results = await asyncio.gather(
-                *(_try_resolve_shortlink(su, referer=base_url) for su in blk.short_urls[:2]),
+                *(_try_resolve_shortlink(su, referer=base_url) for su in short_batch),
                 return_exceptions=True,
             )
-            for item in resolved_results:
+            for su, item in zip(short_batch, resolved_results):
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
+                if isinstance(item, BaseException):
+                    _bump_exc(diag["shortlink_results"]["exceptions"], item, "shortlink", su)
+                    continue
                 if isinstance(item, tuple):
                     dest_u, reason = item
                     if dest_u:
+                        diag["shortlink_results"]["ok"] += 1
                         blk.paste_urls.append(dest_u)
                     elif reason == "turnstile":
+                        diag["shortlink_results"]["turnstile"] += 1
                         turnstile_blocked = True
+                    elif reason == "vip":
+                        diag["shortlink_results"]["vip"] += 1
+                        vip_blocked = True
+                    else:
+                        diag["shortlink_results"]["unknown"] += 1
         if blk.vip_urls and not blk.paste_urls:
             vip_blocked = True
 
@@ -1358,10 +1653,24 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             elif identify_file_host(pu):
                 direct_host_urls.append((blk, pu))
 
+    diag["paste_urls_count"] = len(all_paste_urls)
+    diag["direct_hosts_count"] = len(direct_host_urls)
+
     paste_results = await asyncio.gather(
         *(fetch_pastesmkv(pu) for _, pu in all_paste_urls),
         return_exceptions=True,
     )
+    for (_, pu), pr in zip(all_paste_urls, paste_results):
+        if isinstance(pr, asyncio.CancelledError):
+            raise pr
+        if isinstance(pr, BaseException):
+            _bump_exc(diag["pastes_exceptions"], pr, "fetch_pastesmkv", pu)
+        elif pr is None:
+            diag["pastes_none"] += 1
+        elif isinstance(pr, ParsedPasteResult):
+            diag["pastes_ok"] += 1
+            if not pr.movie_links and not pr.episodes:
+                diag["pastes_empty_links"] += 1
 
     # Inspeccionar si alguno de los pastes es una lista de episodios de serie
     has_episode_pastes = any(
@@ -1390,15 +1699,21 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                 if ep_ent.season == s_req and ep_ent.episode == e_req:
                     to_unwrap.append((blk, ep_ent, pu))
 
+        diag["unwrap_attempts"] += len(to_unwrap)
         unwrapped = await asyncio.gather(
             *(unwrap_pastesmkv_fs_url(ep_ent.fs_url, referer=pu) for _, ep_ent, pu in to_unwrap),
             return_exceptions=True,
         )
         for (blk, ep_ent, _), final_u in zip(to_unwrap, unwrapped):
-            if not isinstance(final_u, str) or not final_u.startswith(("http://", "https://")):
+            if isinstance(final_u, asyncio.CancelledError):
+                raise final_u
+            if isinstance(final_u, BaseException):
+                _bump_exc(diag["unwrap_exceptions"], final_u, "unwrap_ep", ep_ent.fs_url)
                 continue
-            if is_pastesmkv_url(final_u):
+            if not isinstance(final_u, str) or not final_u.startswith(("http://", "https://")) or is_pastesmkv_url(final_u):
+                diag["unwrap_unresolved"] += 1
                 continue
+            diag["unwrap_ok"] += 1
             prov = ep_ent.provider or (identify_file_host(final_u) or "")
             downloads.append(
                 CompucaliDownloadSource(
@@ -1437,6 +1752,7 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             blocks=blocks,
             language_score=score_mega_mkv_language_and_format(title_final, cats),
         )
+        _finalize_post_diag(post, had_resolution_targets=bool(to_unwrap or all_paste_urls))
         _POST_CACHE[cache_key] = (time.monotonic(), post)
         return post
 
@@ -1480,15 +1796,21 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             for prov, fs_u in pr.movie_links:
                 to_unwrap_mov.append((blk, pu, prov, fs_u))
 
+        diag["unwrap_attempts"] += len(to_unwrap_mov)
         unwrapped_mov = await asyncio.gather(
             *(unwrap_pastesmkv_fs_url(fs_u, referer=pu) for _, pu, _, fs_u in to_unwrap_mov),
             return_exceptions=True,
         )
-        for (blk, _, prov, _), final_u in zip(to_unwrap_mov, unwrapped_mov):
-            if not isinstance(final_u, str) or not final_u.startswith(("http://", "https://")):
+        for (blk, _, prov, src_fs), final_u in zip(to_unwrap_mov, unwrapped_mov):
+            if isinstance(final_u, asyncio.CancelledError):
+                raise final_u
+            if isinstance(final_u, BaseException):
+                _bump_exc(diag["unwrap_exceptions"], final_u, "unwrap_movie", src_fs)
                 continue
-            if is_pastesmkv_url(final_u):
+            if not isinstance(final_u, str) or not final_u.startswith(("http://", "https://")) or is_pastesmkv_url(final_u):
+                diag["unwrap_unresolved"] += 1
                 continue
+            diag["unwrap_ok"] += 1
             downloads.append(
                 CompucaliDownloadSource(
                     url=final_u,
@@ -1536,6 +1858,12 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         vip_only=vip_only,
         protected_notice=protected_notice,
         language_score=score_mega_mkv_language_and_format(title_final, cats),
+    )
+    _finalize_post_diag(
+        post,
+        had_resolution_targets=bool(
+            all_paste_urls or direct_host_urls or diag["short_urls_count"] or diag["unwrap_attempts"]
+        ),
     )
     _POST_CACHE[cache_key] = (time.monotonic(), post)
     return post

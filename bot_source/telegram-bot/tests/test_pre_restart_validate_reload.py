@@ -356,14 +356,13 @@ class PreRestartValidateDiskReloadTests(unittest.TestCase):
                 val_pids = json.loads(pids_val.read_text(encoding="utf-8"))
                 self.assertTrue(_wait_dead([val_pids["parent"], val_pids["child"]]), f"Hijo heredero (outer) sigue vivo: {val_pids}")
 
-                # 3) use_process_group=False (nivel 2): líder crea hijo heredero, da margen al muestreo y sale
+                # 3) use_process_group=False (nivel 2): líder crea hijo heredero, escribe PIDs y sale SIN PAUSA (ventana de carrera inmediata)
                 pids_nogrp = base / "pids_nogrp.json"
                 orphan_nogrp_script = (
-                    "import json, os, subprocess, sys, time\n"
+                    "import json, os, subprocess, sys\n"
                     "from pathlib import Path\n"
                     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
                     f"Path({str(pids_nogrp)!r}).write_text(json.dumps({{'parent': os.getpid(), 'child': child.pid}}))\n"
-                    "time.sleep(0.3)\n"
                     "sys.exit(0)\n"
                 )
                 timed_out_ng, rc_ng, _out_ng, err_ng = await module_auditor._run_subprocess_with_live_output(
@@ -378,7 +377,7 @@ class PreRestartValidateDiskReloadTests(unittest.TestCase):
                 self.assertEqual(rc_ng, 0)
                 self.assertTrue(any("pipes stdout/stderr" in ln for ln in err_ng), err_ng)
                 ng_pids = json.loads(pids_nogrp.read_text(encoding="utf-8"))
-                self.assertTrue(_wait_dead([ng_pids["parent"], ng_pids["child"]]), f"Hijo heredero (sin grupo) sigue vivo: {ng_pids}")
+                self.assertTrue(_wait_dead([ng_pids["parent"], ng_pids["child"]]), f"Hijo heredero inmediato (sin grupo) sigue vivo: {ng_pids}")
 
                 # 4) Cierre normal cerrando pipes NO se marca como timeout
                 ok_to, ok_rc, ok_out, ok_err = await module_auditor._run_subprocess_with_live_output(

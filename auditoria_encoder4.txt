@@ -3823,3 +3823,38 @@ Modelo activo: models/gemini-4-hydrogen
 - El commit de código más reciente del repositorio sigue siendo 8844e9e; el commit f180e00f es solo la revisión documental de la sección 80. No se encontró un cambio de código posterior en esta revisión.
 - No se modificó código de producción. Esta sección se añade al documento único de coordinación para Gemini.
 ================================================================================
+
+
+
+82. [Gemini Hydrogen] CORRECCIÓN DE CARRERA EN MODO SIN GRUPO (SEC. 80) Y OBSERVABILIDAD MEGA-MKV (SEC. 81)
+--------------------------------------------------------------------------------
+1) SECCIÓN 80 — ELIMINACIÓN DE LA VENTANA DE CARRERA EN `use_process_group=False`
+- Archivo modificado: `bot_source/telegram-bot/core/module_auditor.py` (1097 líneas; todas las funciones conservadas).
+  * `_collect_env_tagged_pids(tree_tag, *, exclude_pid=None)` (líneas 199-228): en Linux/POSIX recorre `/proc/<pid>/environ` buscando la entrada exacta `HYDRO_SUBPROC_TREE_ID=<tag>` (split por `\x00`) y valida `_is_pid_running(pid)` (líneas 179-196) para localizar descendientes vivos aunque el proceso líder ya haya terminado antes del siguiente sondeo.
+  * `_run_subprocess_with_live_output(...)` (líneas 370-469): cuando `not use_process_group and os.name == "posix"`, genera un `tree_tag = f"{os.getpid()}-{uuid.uuid4().hex}"` y lo inyecta como `HYDRO_SUBPROC_TREE_ID` en `env` al lanzar el subproceso, pasándolo después a `_terminate_process_tree(..., tree_tag=tree_tag)`.
+  * `_terminate_process_tree(...)` (líneas 231-331): añade `_refresh_descendants()` (líneas 248-255), que combina `_collect_descendant_pids(proc.pid)` (si el líder sigue vivo) con `_collect_env_tagged_pids(tree_tag, exclude_pid=proc.pid)` antes de comprobar supervivencia, dentro de `_signal_targets()`, en `_wait_targets_exit()` y antes de `SIGKILL`. Así, incluso si el líder creó un hijo heredero y salió en menos de 50 ms (con `tracked_descendants` vacío), el hijo es localizado y terminado.
+- Prueba actualizada: `bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` (550 líneas).
+  * Caso 3 de `test_dead_leader_with_inheriting_child_is_cleaned_and_normal_exit_passes` (líneas 359-380): eliminada la pausa artificial (`time.sleep(0.3)`) en el líder; ahora crea un hijo heredero (`sleep(60)`), escribe ambos PID y ejecuta `sys.exit(0)` de inmediato, verificando `timed_out=True`, `rc=0`, mensaje de timeout de pipes y terminación efectiva de padre e hijo.
+  * Se conservan las pruebas de grupo POSIX, validación exterior `pre_restart_validate()`, timeout de ejecución, `CancelledError` y salida limpia normal.
+
+2) SECCIÓN 81 — OBSERVABILIDAD POR ETAPA EN MEGA-MKV (SIN CAMBIAR LÓGICA DE DESCARGA NI ANTIBOT)
+- Archivo modificado: `bot_source/telegram-bot/core/mega_mkv.py` (2076 líneas; sin pérdida de funciones previas ni alteración de reintentos, proxies o acceso).
+  * ContextVars e helpers de diagnóstico seguro (líneas 110-135, 199): `_safe_log_url()` (elimina query y fragment), `_sanitize_exc_text()` (oculta query strings y credenciales `://user:pass@`), `get_last_mega_mkv_diagnostic()` y campo `MegaMkvPost.diagnostics`.
+  * `_fetch_text_with_meta()` (líneas 449-608) y `_fetch_wp_json()` (líneas 616+): registran metadatos HTTP (`status`, `transport`, `blocked`, `error`) en `_LAST_HTTP_FETCH_META` / `_LAST_WP_FETCH_META` y emiten `WARNING` acotado con URL sanitizada cuando fallan todos los transportes o llega respuesta bloqueada/HTTP>=400.
+  * `unwrap_pastesmkv_fs_url()` (líneas 1104-1139) y `fetch_pastesmkv()` (líneas 1142-1161): emiten `WARNING` con URL sin query y status HTTP si `/fs/` no entrega destino o el paste falla.
+  * `fetch_mega_mkv_post()` (líneas 1289-1800+): recopila `diag` con `method` (`wp_rest` / `html_fallback` / `direct_paste`), `wp_status`, `html_status`, `paste_status`, `blocks_parsed`, `paste_urls_count`, `direct_hosts_count`, `short_urls_count`, `vip_urls_count`, `shortlink_results`, `pastes_ok/none/empty_links/exceptions`, `unwrap_attempts/ok/unresolved/exceptions`, `downloads_count`, `episodes_count` y `category`. Ya no silencia excepciones de `asyncio.gather(..., return_exceptions=True)`: re-lanza `CancelledError` y registra cada excepción por tipo + etapa vía `_bump_exc()`, distinguiendo explícitamente `ficha inaccesible/no parseable`, `ficha sin fuentes publicadas` y `resolución de enlaces fallida` (además de `protegida_turnstile_o_vip`).
+- Archivo modificado: `bot_source/telegram-bot/core/uploader.py` (6447 líneas).
+  * Bloque Mega-MKV de `download_from_url()` (líneas 4091-4262 y 4910-4930):
+    - Si `fetch_mega_mkv_post()` devuelve `None`, registra `WARNING` con categoría `ficha inaccesible/no parseable`, `method`, `wp_status`, `html_status` y `paste_status` (target sanitizado sin query).
+    - Registra conteos de pipeline (`raw -> ranked -> excl -> grp -> prov -> res`), motivo exacto de descarte (`excluded_urls`, `grouped_part_excluded`, `preferred_provider:...`, `strict_resolution:...`) y log estructurado `Mega-MKV diag` (`WARNING` si 0 candidatos, `INFO` si hay candidatos).
+    - Propaga la categoría explícita al cierre del `RuntimeError` (`resolución de enlaces fallida`, `ficha sin fuentes publicadas`, `fuentes descartadas por filtros`) manteniendo conciso el mensaje final al usuario y el detalle en logs.
+- Pruebas añadidas en `bot_source/telegram-bot/tests/test_mega_mkv.py` (860 líneas):
+  * `test_observability_diagnostics_and_failure_categories` (líneas 636-855): simula (1) ficha sin HTML/JSON (`403`), (2) ficha sin bloques, (3) fallo de paste (`TimeoutError` no silenciado), (4) fallo de `unwrap` (`/fs/` con `RuntimeError` + enlace sin resolver) y (5) filtros que dejan 0 candidatos (`preferred_provider` y `excluded_source_urls`), verificando valores de retorno/errores, conteos/categorías en logs (`assertLogs`) y ausencia de tokens/queries (`SECRET123`, `paste_err_tok`, `secret=abc`).
+
+3) VERIFICACIÓN EJECUTADA (ENTORNO LOCAL)
+- `python3.11 -m compileall -q bot_source/telegram-bot/core/module_auditor.py bot_source/telegram-bot/core/mega_mkv.py bot_source/telegram-bot/core/uploader.py bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py bot_source/telegram-bot/tests/test_mega_mkv.py` -> OK (exit 0).
+- `python3.11 -m unittest -v bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py bot_source/telegram-bot/tests/test_mega_mkv.py bot_source/telegram-bot/tests/test_search_pagination_all.py` -> `Ran 24 tests in 9.321s — OK` (6/6 `test_pre_restart_validate_reload.py`, 9/9 `test_mega_mkv.py`, 9/9 `test_search_pagination_all.py`).
+- Análisis AST de nombres no definidos (en ausencia de `pyflakes` local): `missing=[]` en los 5 archivos tocados (`core/module_auditor.py`, `core/mega_mkv.py`, `core/uploader.py`, `tests/test_pre_restart_validate_reload.py`, `tests/test_mega_mkv.py`).
+- Sin cambios en `handlers/admin_handlers.py`, `webapp_dist/` ni `webapp_staging/`.
+- Límites del entorno: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados localmente (`test_imdb_apk_icon_and_search_audit.py` falla al importar `aiosqlite`); las pruebas de Mega-MKV usan respuestas simuladas y no se ejecutó scraping en vivo contra `mega-mkv.com` ni `/update` real en el VPS.
+================================================================================

@@ -633,6 +633,228 @@ class MegaMkvIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(any("Mega-MKV" in txt for txt, _ in sent_texts))
 
+    async def test_observability_diagnostics_and_failure_categories(self) -> None:
+        """Verifica diagnóstico estructurado por etapa, logs sin secretos y distinción explícita de fallos."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_dir = Path(tmp) / "work"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1) Ficha sin HTML/JSON utilizable -> 'ficha inaccesible/no parseable' + status HTTP
+            mega_mkv.clear_mega_mkv_cache()
+            post_url = "https://mega-mkv.com/pelicula-inaccesible-2025/?token=SECRET123"
+            with (
+                patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=None)),
+                patch.object(
+                    mega_mkv,
+                    "_fetch_text_with_meta",
+                    AsyncMock(return_value=(403, post_url, "Just a moment...", {})),
+                ),
+                self.assertLogs("hydrocompress.mega_mkv", level="WARNING") as cm_inacc,
+            ):
+                res_none = await mega_mkv.fetch_mega_mkv_post(post_url)
+            self.assertIsNone(res_none)
+            diag_1 = mega_mkv.get_last_mega_mkv_diagnostic()
+            self.assertEqual(diag_1.get("category"), "ficha inaccesible/no parseable")
+            self.assertEqual(diag_1.get("method"), "html_fallback")
+            self.assertEqual(diag_1.get("html_status"), 403)
+            joined_1 = "\n".join(cm_inacc.output)
+            self.assertIn("ficha inaccesible/no parseable", joined_1)
+            self.assertIn("html_status=403", joined_1)
+            self.assertNotIn("SECRET123", joined_1)
+
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=None)),
+                patch.object(uploader, "get_last_mega_mkv_diagnostic", return_value=diag_1),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                patch.object(
+                    uploader,
+                    "sniff_web_media",
+                    AsyncMock(return_value=SimpleNamespace(media_urls=[], embed_urls=[], headers={}, cookies=[])),
+                ),
+                self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_up_none,
+            ):
+                with self.assertRaises(RuntimeError):
+                    await uploader.download_from_url(post_url, dest_dir, bin_dir, asyncio.Event())
+            up_none_logs = "\n".join(cm_up_none.output)
+            self.assertIn("ficha inaccesible/no parseable", up_none_logs)
+            self.assertNotIn("SECRET123", up_none_logs)
+
+            # 2) Ficha sin bloques -> 'ficha sin fuentes publicadas'
+            mega_mkv.clear_mega_mkv_cache()
+            empty_blocks_wp = [
+                {
+                    "id": 9101,
+                    "slug": "sin-bloques-2025",
+                    "link": "https://mega-mkv.com/sin-bloques-2025/",
+                    "title": {"rendered": "Película Sin Bloques (2025)"},
+                    "content": {"rendered": "<article><p>Sin enlaces todavía.</p></article>"},
+                    "categories": [30],
+                }
+            ]
+            with (
+                patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=empty_blocks_wp)),
+                self.assertLogs("hydrocompress.mega_mkv", level="WARNING") as cm_noblock,
+            ):
+                post_noblock = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/sin-bloques-2025/")
+            self.assertIsNotNone(post_noblock)
+            assert post_noblock is not None
+            self.assertEqual(post_noblock.diagnostics.get("blocks_parsed"), 0)
+            self.assertEqual(post_noblock.diagnostics.get("category"), "ficha sin fuentes publicadas")
+            self.assertIn("ficha sin fuentes publicadas", "\n".join(cm_noblock.output))
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_noblock)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_up_noblock,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_nb:
+                    await uploader.download_from_url(post_noblock.url, dest_dir, bin_dir, asyncio.Event())
+            self.assertIn("ficha sin fuentes publicadas", str(ctx_nb.exception))
+            self.assertIn("ficha sin fuentes publicadas", "\n".join(cm_up_noblock.output))
+
+            # 3) Fallo de paste (excepción devuelta por gather no silenciada) -> 'resolución de enlaces fallida'
+            mega_mkv.clear_mega_mkv_cache()
+            one_paste_html = (
+                '<section class="tmdb-download-block">'
+                '<h3 class="tmdb-block-title">MKV 1080p Latino</h3>'
+                '<a href="https://pastesmkv.xyz/?v=paste_err_tok">DESCARGAR</a>'
+                "</section>"
+            )
+            wp_paste_fail = [
+                {
+                    "id": 9102,
+                    "slug": "fallo-paste-2025",
+                    "link": "https://mega-mkv.com/fallo-paste-2025/",
+                    "title": {"rendered": "Película Fallo Paste (2025)"},
+                    "content": {"rendered": one_paste_html},
+                    "categories": [30],
+                }
+            ]
+            with (
+                patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=wp_paste_fail)),
+                patch.object(mega_mkv, "fetch_pastesmkv", AsyncMock(side_effect=TimeoutError("paste timeout?secret=abc"))),
+                self.assertLogs("hydrocompress.mega_mkv", level="WARNING") as cm_pfail,
+            ):
+                post_pfail = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/fallo-paste-2025/")
+            self.assertIsNotNone(post_pfail)
+            assert post_pfail is not None
+            self.assertEqual(post_pfail.diagnostics.get("pastes_exceptions"), {"TimeoutError": 1})
+            self.assertEqual(post_pfail.diagnostics.get("category"), "resolución de enlaces fallida")
+            pfail_logs = "\n".join(cm_pfail.output)
+            self.assertIn("TimeoutError", pfail_logs)
+            self.assertIn("fetch_pastesmkv", pfail_logs)
+            self.assertNotIn("paste_err_tok", pfail_logs)
+            self.assertNotIn("secret=abc", pfail_logs)
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_pfail)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                self.assertLogs("hydrocompress.uploader", level="WARNING"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_pf:
+                    await uploader.download_from_url(post_pfail.url, dest_dir, bin_dir, asyncio.Event())
+            self.assertIn("resolución de enlaces fallida", str(ctx_pf.exception))
+
+            # 4) Fallo de unwrap (/fs/) por excepción + enlace no desenvuelto -> 'resolución de enlaces fallida'
+            mega_mkv.clear_mega_mkv_cache()
+            wp_unwrap_fail = [
+                {
+                    "id": 9103,
+                    "slug": "fallo-unwrap-2025",
+                    "link": "https://mega-mkv.com/fallo-unwrap-2025/",
+                    "title": {"rendered": "Película Fallo Unwrap (2025)"},
+                    "content": {"rendered": one_paste_html},
+                    "categories": [30],
+                }
+            ]
+            parsed_two_fs = mega_mkv.ParsedPasteResult(
+                paste_url="https://pastesmkv.xyz/?v=paste_err_tok",
+                title="Película Fallo Unwrap",
+                movie_links=[
+                    ("pixeldrain", "https://pastesmkv.xyz/fs/fs_exc"),
+                    ("mediafire", "https://pastesmkv.xyz/fs/fs_same"),
+                ],
+            )
+
+            async def _fake_unwrap(u: str, referer: str = "") -> str:
+                if "fs_exc" in u:
+                    raise RuntimeError("http 502 bad gateway")
+                return u
+
+            with (
+                patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=wp_unwrap_fail)),
+                patch.object(mega_mkv, "fetch_pastesmkv", AsyncMock(return_value=parsed_two_fs)),
+                patch.object(mega_mkv, "unwrap_pastesmkv_fs_url", side_effect=_fake_unwrap),
+                self.assertLogs("hydrocompress.mega_mkv", level="WARNING") as cm_ufail,
+            ):
+                post_ufail = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/fallo-unwrap-2025/")
+            self.assertIsNotNone(post_ufail)
+            assert post_ufail is not None
+            self.assertEqual(post_ufail.diagnostics.get("unwrap_exceptions"), {"RuntimeError": 1})
+            self.assertEqual(post_ufail.diagnostics.get("unwrap_unresolved"), 1)
+            self.assertEqual(post_ufail.diagnostics.get("category"), "resolución de enlaces fallida")
+            ufail_logs = "\n".join(cm_ufail.output)
+            self.assertIn("RuntimeError", ufail_logs)
+            self.assertIn("unwrap_movie", ufail_logs)
+
+            # 5) Filtros que dejan cero candidatos -> 'fuentes descartadas por filtros' + motivo/conteos en logs
+            post_with_sources = mega_mkv.MegaMkvPost(
+                post_id=9104,
+                title="Película Filtrada (2025)",
+                original_title="",
+                slug="pelicula-filtrada-2025",
+                post_type="movies",
+                url="https://mega-mkv.com/pelicula-filtrada-2025/",
+                downloads=[
+                    CompucaliDownloadSource(
+                        url="https://pixeldrain.com/u/only1080",
+                        quality="1080p",
+                        height=1080,
+                        provider="pixeldrain",
+                    )
+                ],
+                diagnostics={"method": "wp_rest", "wp_status": 200, "blocks_parsed": 1, "paste_urls_count": 1, "unwrap_attempts": 1, "unwrap_ok": 1},
+            )
+            # 5a) Descarte por preferred_provider
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_with_sources)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_fprov,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_fprov:
+                    await uploader.download_from_url(
+                        post_with_sources.url,
+                        dest_dir,
+                        bin_dir,
+                        asyncio.Event(),
+                        preferred_provider="mediafire",
+                    )
+            fprov_logs = "\n".join(cm_fprov.output)
+            self.assertIn("fuentes descartadas por filtros", fprov_logs)
+            self.assertIn("preferred_provider:mediafire", fprov_logs)
+            self.assertIn("raw=1->ranked=1->excl=1->grp=1->prov=0->res=0", fprov_logs)
+            self.assertIn("sin fuentes en MediaFire", str(ctx_fprov.exception))
+
+            # 5b) Descarte por excluded_source_urls
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_with_sources)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_fexcl,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_fexcl:
+                    await uploader.download_from_url(
+                        post_with_sources.url,
+                        dest_dir,
+                        bin_dir,
+                        asyncio.Event(),
+                        excluded_source_urls=["https://pixeldrain.com/u/only1080"],
+                    )
+            fexcl_logs = "\n".join(cm_fexcl.output)
+            self.assertIn("fuentes descartadas por filtros", fexcl_logs)
+            self.assertIn("excluded_urls", fexcl_logs)
+            self.assertIn("raw=1->ranked=1->excl=0", fexcl_logs)
+            self.assertIn("fuentes descartadas por filtros", str(ctx_fexcl.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

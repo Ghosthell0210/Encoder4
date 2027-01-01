@@ -11,6 +11,7 @@ import signal
 import sys
 import tempfile
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -195,6 +196,38 @@ def _is_pid_running(pid: int) -> bool:
     return True
 
 
+def _collect_env_tagged_pids(tree_tag: str, *, exclude_pid: int | None = None) -> list[int]:
+    """Descubre procesos vivos en Linux que heredaron HYDRO_SUBPROC_TREE_ID incluso si el líder ya salió."""
+    if not tree_tag or os.name != "posix":
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    needle = f"HYDRO_SUBPROC_TREE_ID={tree_tag}".encode("utf-8")
+    self_pid = os.getpid()
+    found: list[int] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid or (exclude_pid is not None and pid == exclude_pid):
+            continue
+        try:
+            raw_env = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle not in raw_env.split(b"\x00"):
+            continue
+        if _is_pid_running(pid):
+            found.append(pid)
+    return found
+
+
 async def _terminate_process_tree(
     proc: asyncio.subprocess.Process,
     *,
@@ -202,6 +235,7 @@ async def _terminate_process_tree(
     use_process_group: bool = True,
     known_pgid: int | None = None,
     known_descendants: set[int] | None = None,
+    tree_tag: str = "",
 ) -> None:
     """Termina el subproceso y su grupo o descendencia aunque el proceso líder ya haya terminado."""
     grace = max(0.2, float(grace_sec))
@@ -210,8 +244,16 @@ async def _terminate_process_tree(
         target_pgid = known_pgid if known_pgid is not None else proc.pid
 
     descendant_set: set[int] = set(known_descendants or ())
-    if not use_process_group and os.name == "posix" and proc.returncode is None:
-        descendant_set.update(_collect_descendant_pids(proc.pid))
+
+    def _refresh_descendants() -> None:
+        if use_process_group or os.name != "posix":
+            return
+        if proc.returncode is None:
+            descendant_set.update(_collect_descendant_pids(proc.pid))
+        if tree_tag:
+            descendant_set.update(_collect_env_tagged_pids(tree_tag, exclude_pid=proc.pid))
+
+    _refresh_descendants()
 
     if proc.returncode is not None:
         if target_pgid is None and not descendant_set:
@@ -236,8 +278,7 @@ async def _terminate_process_tree(
                     return False
 
         if os.name == "posix":
-            if proc.returncode is None:
-                descendant_set.update(_collect_descendant_pids(proc.pid))
+            _refresh_descendants()
             for dpid in reversed(sorted(descendant_set)):
                 try:
                     os.kill(dpid, sig)
@@ -266,6 +307,7 @@ async def _terminate_process_tree(
             if target_pgid is not None and os.name == "posix":
                 alive = (proc.returncode is None) or _is_process_group_alive(target_pgid)
             elif not use_process_group and os.name == "posix":
+                _refresh_descendants()
                 alive = (proc.returncode is None) or any(_is_pid_running(dpid) for dpid in descendant_set)
             else:
                 alive = proc.returncode is None
@@ -279,8 +321,7 @@ async def _terminate_process_tree(
     if await _wait_targets_exit(grace):
         return
 
-    if not use_process_group and os.name == "posix" and proc.returncode is None:
-        descendant_set.update(_collect_descendant_pids(proc.pid))
+    _refresh_descendants()
     _signal_targets(signal.SIGKILL)
     if not await _wait_targets_exit(3.0):
         logger.warning(
@@ -343,11 +384,20 @@ async def _run_subprocess_with_live_output(
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }
-    if env is not None:
-        kwargs["env"] = env
     started_new_session = bool(use_process_group and os.name == "posix")
+    tree_tag = ""
     if started_new_session:
         kwargs["start_new_session"] = True
+        if env is not None:
+            kwargs["env"] = env
+    else:
+        if env is not None:
+            kwargs["env"] = env
+        if os.name == "posix":
+            tree_tag = f"{os.getpid()}-{uuid.uuid4().hex}"
+            eff_env = dict(os.environ if env is None else env)
+            eff_env["HYDRO_SUBPROC_TREE_ID"] = tree_tag
+            kwargs["env"] = eff_env
 
     proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
     known_pgid: int | None = proc.pid if started_new_session else None
@@ -392,6 +442,7 @@ async def _run_subprocess_with_live_output(
                 use_process_group=use_process_group,
                 known_pgid=known_pgid,
                 known_descendants=tracked_descendants,
+                tree_tag=tree_tag,
             )
         else:
             drain_limit = max(0.2, float(drain_timeout_sec))
@@ -414,6 +465,7 @@ async def _run_subprocess_with_live_output(
                     use_process_group=use_process_group,
                     known_pgid=known_pgid,
                     known_descendants=tracked_descendants,
+                    tree_tag=tree_tag,
                 )
     except asyncio.CancelledError:
         await _terminate_process_tree(
@@ -422,6 +474,7 @@ async def _run_subprocess_with_live_output(
             use_process_group=use_process_group,
             known_pgid=known_pgid,
             known_descendants=tracked_descendants,
+            tree_tag=tree_tag,
         )
         raise
     except Exception as exc:
@@ -432,6 +485,7 @@ async def _run_subprocess_with_live_output(
             use_process_group=use_process_group,
             known_pgid=known_pgid,
             known_descendants=tracked_descendants,
+            tree_tag=tree_tag,
         )
         raise
     finally:

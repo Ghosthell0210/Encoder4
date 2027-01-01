@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -12,11 +13,27 @@ from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from core import series_extractor
+from core.http_utils import mask_url_for_log
+from core.web_sniffer import _validate_external_url
 from sites.base import SiteHandler, SiteOption
 
 logger = logging.getLogger("hydrocompress.sites.xiansear")
 
 _ALLOWED_HOSTS = series_extractor.XIANSEAR_EXACT_HOSTS
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_EPISODE_ID_RE = re.compile(
+    r'"episodeId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"',
+    re.IGNORECASE,
+)
+_QUETZAL_HLS_PATH = "/api/quetzal/master"
+_QUETZAL_MAX_QUERIES = 6
+_QUETZAL_TIMEOUT_SEC = 8.0
+_QUETZAL_MAX_BYTES = 256 * 1024
+_QUETZAL_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -36,6 +53,9 @@ class _RawPlayerSource:
     url: str
     kind: str = ""
     height: int = 0
+    stream_type: str = ""
+    title: str = ""
+    duration: float = 0.0
 
 
 class _XiansearHTMLParser(HTMLParser):
@@ -192,6 +212,278 @@ def _extract_rsc_sources(html_text: str) -> list[_RawPlayerSource]:
     return out
 
 
+def is_quetzal_hls_url(url: str) -> bool:
+    """True solo para endpoint HLS /api/quetzal/master en un host exacto oficial de Xiansear."""
+    if not series_extractor.is_xiansear_url(url):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError as exc:
+        logger.debug("URL inválida en is_quetzal_hls_url: %s", exc)
+        return False
+    return (parsed.path or "").rstrip("/").lower() == _QUETZAL_HLS_PATH
+
+
+def _extract_quetzal_info(html_text: str) -> tuple[str, int]:
+    """Devuelve (episode_id_uuid, quetzal_count) si el payload RSC declara una fuente Quetzal."""
+    candidates = [html_text]
+    if '\\"' in html_text:
+        candidates.append(html_text.replace('\\"', '"'))
+
+    decoder = json.JSONDecoder()
+    saw_quetzal = False
+    quetzal_count = 0
+    episode_id = ""
+
+    for blob in candidates:
+        if not episode_id:
+            m_ep = _EPISODE_ID_RE.search(blob)
+            if m_ep:
+                cand_id = m_ep.group(1)
+                if _UUID_RE.match(cand_id):
+                    episode_id = cand_id.lower()
+
+        pos = 0
+        while True:
+            idx = blob.find('"sources":', pos)
+            if idx < 0:
+                break
+            arr_start = blob.find("[", idx + len('"sources":'))
+            pos = idx + len('"sources":')
+            if arr_start < 0 or (arr_start - pos) > 8:
+                continue
+            try:
+                parsed_arr, _ = decoder.raw_decode(blob, arr_start)
+            except ValueError:
+                continue
+            if not isinstance(parsed_arr, list):
+                continue
+            for entry in parsed_arr:
+                if not isinstance(entry, dict):
+                    continue
+                kind = str(entry.get("kind") or "").strip().lower()
+                ent_id = str(entry.get("id") or "").strip().lower()
+                if kind == "quetzal" or ent_id == "pl_quetzal":
+                    saw_quetzal = True
+                    raw_cnt = entry.get("quetzalCount")
+                    if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt > 0:
+                        quetzal_count = max(quetzal_count, raw_cnt)
+
+    if not saw_quetzal or not episode_id:
+        return "", 0
+    eff_count = quetzal_count if quetzal_count > 0 else 3
+    return episode_id, min(eff_count, _QUETZAL_MAX_QUERIES)
+
+
+def _validate_xiansear_hop(url: str) -> str:
+    if not series_extractor.is_xiansear_url(url):
+        raise ValueError(f"Host o esquema no permitido para Quetzal ({mask_url_for_log(url)})")
+    return _validate_external_url(url)
+
+
+async def _fetch_json_with_validated_redirects(
+    url: str,
+    headers: dict[str, str],
+    *,
+    request_once_fn: Callable[[str, dict[str, str]], Awaitable[tuple[int, dict[str, str], bytes]]],
+    max_redirects: int = _QUETZAL_MAX_REDIRECTS,
+    max_bytes: int = _QUETZAL_MAX_BYTES,
+) -> tuple[int, dict[str, Any] | None]:
+    current = _validate_xiansear_hop(url)
+    for hop in range(max_redirects + 1):
+        status, resp_headers, body = await request_once_fn(current, headers)
+        if status in _REDIRECT_STATUSES:
+            loc = ""
+            for hk, hv in (resp_headers or {}).items():
+                if hk.lower() == "location":
+                    loc = str(hv or "").strip()
+                    break
+            if not loc:
+                logger.warning("Redirección Quetzal sin Location (%s).", mask_url_for_log(current))
+                return status, None
+            if hop >= max_redirects:
+                logger.warning("Demasiadas redirecciones Quetzal (%s).", mask_url_for_log(current))
+                return status, None
+            current = _validate_xiansear_hop(urljoin(current, loc))
+            continue
+
+        if len(body) > max_bytes:
+            logger.warning(
+                "Respuesta Quetzal excede límite de %d bytes (%s).",
+                max_bytes,
+                mask_url_for_log(current),
+            )
+            return status, None
+
+        if status == 404:
+            try:
+                err_data = json.loads(body.decode("utf-8", errors="replace")) if body else None
+            except ValueError:
+                err_data = None
+            return status, err_data if isinstance(err_data, dict) else None
+
+        if status < 200 or status >= 300:
+            logger.warning(
+                "Respuesta HTTP %s inesperada de Quetzal (%s).",
+                status,
+                mask_url_for_log(current),
+            )
+            return status, None
+
+        try:
+            payload = json.loads(body.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            logger.warning("JSON inválido en Quetzal (%s): %s", mask_url_for_log(current), exc)
+            return status, None
+
+        if not isinstance(payload, dict):
+            logger.warning("Esquema JSON no-objeto en Quetzal (%s).", mask_url_for_log(current))
+            return status, None
+        return status, payload
+    return 0, None
+
+
+async def _fetch_quetzal_meta_json(
+    url: str,
+    headers: dict[str, str],
+) -> tuple[int, dict[str, Any] | None]:
+    try:
+        import aiohttp
+    except ImportError as exc:
+        logger.warning("aiohttp no disponible para consultar Quetzal (%s): %s", mask_url_for_log(url), exc)
+        return 0, None
+
+    timeout = aiohttp.ClientTimeout(total=_QUETZAL_TIMEOUT_SEC)
+    async with aiohttp.ClientSession(timeout=timeout) as sess:
+        async def _request_once(target_url: str, req_hdrs: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+            async with sess.get(target_url, headers=req_hdrs, allow_redirects=False) as resp:
+                raw = await resp.content.read(_QUETZAL_MAX_BYTES + 1)
+                return int(resp.status), dict(resp.headers), raw
+
+        return await _fetch_json_with_validated_redirects(
+            url,
+            headers,
+            request_once_fn=_request_once,
+        )
+
+
+def _friendly_embed_host_label(host_hint: str) -> str:
+    clean = " ".join((host_hint or "").split()).strip()
+    if not clean:
+        return "Servidor"
+    low = clean.lower()
+    if "byse" in low:
+        return "Byse"
+    if "voe" in low:
+        return "Voe"
+    return clean.capitalize()
+
+
+async def _resolve_quetzal_sources(
+    page_url: str,
+    ep_origin: str,
+    episode_id: str,
+    quetzal_count: int,
+    user_agent: str,
+) -> list[_RawPlayerSource]:
+    out: list[_RawPlayerSource] = []
+    req_headers = {
+        "User-Agent": user_agent,
+        "Referer": page_url,
+        "Origin": ep_origin,
+        "Accept": "application/json",
+    }
+    max_queries = min(max(int(quetzal_count), 1), _QUETZAL_MAX_QUERIES)
+    for idx in range(max_queries):
+        meta_url = f"{ep_origin}/api/quetzal/meta?episodeId={episode_id}&i={idx}"
+        try:
+            status, payload = await _fetch_quetzal_meta_json(meta_url, req_headers)
+        except Exception as exc:
+            logger.warning(
+                "Error consultando Quetzal i=%d (%s): %s",
+                idx,
+                mask_url_for_log(meta_url),
+                exc,
+            )
+            continue
+
+        if status == 404:
+            if isinstance(payload, dict) and str(payload.get("error") or "").lower() == "no-source":
+                raw_total = payload.get("count")
+                logger.info("Quetzal sin fuente en i=%d (%s).", idx, mask_url_for_log(meta_url))
+                if isinstance(raw_total, int) and not isinstance(raw_total, bool) and idx >= raw_total:
+                    break
+            continue
+
+        if not isinstance(payload, dict):
+            continue
+
+        meta_title = str(payload.get("title") or "").strip()
+        raw_dur = payload.get("duration")
+        meta_dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0 else 0.0
+
+        hls_raw = str(payload.get("hls") or "").strip()
+        if hls_raw:
+            abs_hls = urljoin(ep_origin, hls_raw)
+            if not is_quetzal_hls_url(abs_hls):
+                logger.warning("URL HLS Quetzal rechazada por host/ruta (%s).", mask_url_for_log(abs_hls))
+            else:
+                try:
+                    safe_hls = _validate_external_url(abs_hls)
+                except ValueError as exc:
+                    logger.warning("URL HLS Quetzal bloqueada por validación SSRF (%s): %s", mask_url_for_log(abs_hls), exc)
+                else:
+                    raw_heights = payload.get("heights")
+                    hls_height = 0
+                    if isinstance(raw_heights, list):
+                        pos_h = [
+                            int(h) for h in raw_heights
+                            if isinstance(h, (int, float)) and not isinstance(h, bool) and int(h) > 0
+                        ]
+                        if pos_h:
+                            hls_height = max(pos_h)
+                    out.append(
+                        _RawPlayerSource(
+                            label="Quetzal HLS",
+                            url=safe_hls,
+                            kind="quetzal_hls",
+                            height=hls_height,
+                            stream_type="hls",
+                            title=meta_title,
+                            duration=meta_dur,
+                        )
+                    )
+
+        embed_obj = payload.get("embed")
+        if isinstance(embed_obj, dict):
+            emb_url = str(embed_obj.get("url") or "").strip()
+            emb_host = str(embed_obj.get("host") or "").strip()
+            if emb_url:
+                norm_emb = _normalize_embed_url(emb_url, page_url)
+                if norm_emb:
+                    try:
+                        safe_emb = _validate_external_url(norm_emb)
+                    except ValueError as exc:
+                        logger.warning(
+                            "Embed Quetzal bloqueado por validación SSRF (%s): %s",
+                            mask_url_for_log(norm_emb),
+                            exc,
+                        )
+                    else:
+                        out.append(
+                            _RawPlayerSource(
+                                label=_friendly_embed_host_label(emb_host),
+                                url=safe_emb,
+                                kind="quetzal_embed",
+                                height=0,
+                                stream_type="",
+                                title=meta_title,
+                                duration=meta_dur,
+                            )
+                        )
+    return out
+
+
 def _extract_ld_json_info(blocks: list[str]) -> tuple[list[_RawPlayerSource], float, str]:
     sources: list[_RawPlayerSource] = []
     duration_sec = 0.0
@@ -280,7 +572,7 @@ class XiansearHandler(SiteHandler):
     ) -> list[SiteOption]:
         clean_url = (url or "").strip()
         if not self.matches(clean_url):
-            logger.warning("URL no corresponde a xiansear.net: %s", clean_url[:80])
+            logger.warning("URL no corresponde a xiansear: %s", mask_url_for_log(clean_url))
             return []
 
         try:
@@ -289,11 +581,11 @@ class XiansearHandler(SiteHandler):
                 bin_dir=bin_dir,
             )
         except Exception as exc:
-            logger.warning("Error descargando HTML de xiansear (%s): %s", clean_url[:80], exc)
+            logger.warning("Error descargando HTML de xiansear (%s): %s", mask_url_for_log(clean_url), exc)
             return []
 
         if not html_text:
-            logger.warning("No se obtuvo HTML válido de xiansear para %s", clean_url[:80])
+            logger.warning("No se obtuvo HTML válido de xiansear para %s", mask_url_for_log(clean_url))
             return []
 
         parser = _XiansearHTMLParser()
@@ -301,60 +593,87 @@ class XiansearHandler(SiteHandler):
             parser.feed(html_text)
             parser.close()
         except Exception as exc:
-            logger.warning("HTML malformado en xiansear (%s): %s", clean_url[:80], exc)
+            logger.warning("HTML malformado en xiansear (%s): %s", mask_url_for_log(clean_url), exc)
             return []
 
         if _is_broken_html(html_text, parser):
-            logger.warning("HTML roto o truncado en xiansear (%s).", clean_url[:80])
+            logger.warning("HTML roto o truncado en xiansear (%s).", mask_url_for_log(clean_url))
             return []
 
         page_url = str((page_headers or {}).get("Referer") or clean_url).strip() or clean_url
+        if not self.matches(page_url):
+            page_url = clean_url
         user_agent = str((page_headers or {}).get("User-Agent") or _DEFAULT_UA).strip() or _DEFAULT_UA
+        parsed_page = urlparse(page_url)
+        ep_origin = f"{parsed_page.scheme.lower()}://{parsed_page.netloc}"
+
+        episode_id, quetzal_count = _extract_quetzal_info(html_text)
+        quetzal_sources: list[_RawPlayerSource] = []
+        if episode_id and quetzal_count > 0:
+            quetzal_sources = await _resolve_quetzal_sources(
+                page_url=page_url,
+                ep_origin=ep_origin,
+                episode_id=episode_id,
+                quetzal_count=quetzal_count,
+                user_agent=user_agent,
+            )
 
         rsc_sources = _extract_rsc_sources(html_text)
         ld_sources, duration_sec, ld_title = _extract_ld_json_info(parser.ld_json_blocks)
         iframe_sources = [_RawPlayerSource(label="Iframe", url=s, kind="iframe") for s in parser.iframe_srcs]
 
-        combined_raw = [*rsc_sources, *ld_sources, *iframe_sources]
+        combined_raw = [*quetzal_sources, *rsc_sources, *ld_sources, *iframe_sources]
         seen_urls: set[str] = set()
         seen_rumble_ids: set[str] = set()
-        ranked_entries: list[tuple[int, int, str, str, int]] = []
+        ranked_entries: list[tuple[int, int, str, _RawPlayerSource, int]] = []
 
         for idx, raw_src in enumerate(combined_raw):
-            norm_url = _normalize_embed_url(raw_src.url, page_url)
+            norm_url = raw_src.url if raw_src.stream_type == "hls" else _normalize_embed_url(raw_src.url, page_url)
             if not norm_url or norm_url in seen_urls:
                 continue
             seen_urls.add(norm_url)
             m_q = _QUALITY_RE.search(raw_src.label)
-            height = int(m_q.group(1)) if m_q else 0
-            rank = _server_rank(norm_url, raw_src.label, raw_src.kind, seen_rumble_ids)
-            ranked_entries.append((rank, idx, norm_url, raw_src.label, height))
+            height = raw_src.height if raw_src.height > 0 else (int(m_q.group(1)) if m_q else 0)
+            if raw_src.kind == "quetzal_hls":
+                rank = -2
+            elif raw_src.kind == "quetzal_embed":
+                rank = -1
+            else:
+                rank = _server_rank(norm_url, raw_src.label, raw_src.kind, seen_rumble_ids)
+            ranked_entries.append((rank, idx, norm_url, raw_src, height))
 
         if not ranked_entries:
-            logger.warning("Página de xiansear sin reproductor/episodio (%s).", clean_url[:80])
+            logger.warning("Página de xiansear sin reproductor/episodio (%s).", mask_url_for_log(clean_url))
             return []
 
         ranked_entries.sort(key=lambda item: (item[0], item[1]))
-        raw_ep_title = parser.h1_title or ld_title or parser.doc_title or "Xiansear"
-        episode_title = re.sub(r"\s*·\s*Xiansear\s*$", "", raw_ep_title, flags=re.IGNORECASE).strip() or "Xiansear"
+        raw_ep_title = parser.h1_title or ld_title or parser.doc_title or ""
+        episode_title = re.sub(r"\s*·\s*Xiansear\s*$", "", raw_ep_title, flags=re.IGNORECASE).strip()
 
         options: list[SiteOption] = []
-        for _rank, _idx, embed_url, raw_label, parsed_height in ranked_entries:
-            eff_height = parsed_height if parsed_height > 0 else 1080
+        for _rank, _idx, embed_url, raw_src, parsed_height in ranked_entries:
+            is_quetzal_src = raw_src.kind in {"quetzal_hls", "quetzal_embed"}
+            eff_height = parsed_height if (parsed_height > 0 or is_quetzal_src) else 1080
+            eff_title = episode_title or raw_src.title or "Xiansear"
+            eff_duration = duration_sec if duration_sec > 0 else raw_src.duration
+            hdrs = {
+                "Referer": page_url,
+                "User-Agent": user_agent,
+            }
+            if raw_src.stream_type == "hls":
+                hdrs["Origin"] = ep_origin
             options.append(
                 SiteOption(
                     url=embed_url,
                     height=eff_height,
-                    headers={
-                        "Referer": page_url,
-                        "User-Agent": user_agent,
-                    },
-                    label=_friendly_server_label(raw_label, embed_url, parsed_height),
+                    headers=hdrs,
+                    label=_friendly_server_label(raw_src.label, embed_url, parsed_height),
                     format_id=embed_url,
                     is_direct_file=False,
-                    title=episode_title,
-                    duration=duration_sec,
+                    title=eff_title,
+                    duration=eff_duration,
                     filename="",
+                    stream_type=raw_src.stream_type,
                 )
             )
         return options

@@ -17,6 +17,7 @@ import aiohttp
 from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
+from core.http_utils import mask_url_for_log
 from core.web_sniffer import _validate_external_url, parse_hls_master_text
 
 logger = logging.getLogger("hydrocompress.hls_downloader")
@@ -29,15 +30,36 @@ _UA = (
 )
 
 
-async def _default_fetch_text(url: str, headers: dict[str, str] | None = None) -> str:
+_MAX_HLS_REDIRECTS = 3
+
+
+async def _default_fetch_text(
+    url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    max_redirects: int = _MAX_HLS_REDIRECTS,
+) -> str:
     clean = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
     timeout = aiohttp.ClientTimeout(total=20)
+    current = clean
     async with aiohttp.ClientSession(timeout=timeout) as sess:
-        async with sess.get(clean, headers=hdrs, allow_redirects=True) as resp:
-            if resp.status >= 400:
-                return ""
-            return await resp.text(errors="replace")
+        for _hop in range(max_redirects + 1):
+            async with sess.get(current, headers=hdrs, allow_redirects=False) as resp:
+                if resp.status in {301, 302, 303, 307, 308}:
+                    loc = (resp.headers.get("Location") or "").strip()
+                    if not loc or _hop >= max_redirects:
+                        logger.warning(
+                            "Redirección HLS rechazada o límite excedido (%s).",
+                            mask_url_for_log(current),
+                        )
+                        return ""
+                    current = _validate_external_url(urljoin(current, loc))
+                    continue
+                if resp.status >= 400:
+                    return ""
+                return await resp.text(errors="replace")
+    return ""
 
 
 async def _resolve_hls_variant_for_height(
@@ -46,9 +68,10 @@ async def _resolve_hls_variant_for_height(
     max_height: int | None,
     *,
     fetch_text_fn: Callable[[str, dict[str, str]], Awaitable[str]] | None = None,
+    is_hls: bool = False,
 ) -> str:
     """Selecciona la variante HLS nativa <= max_height o la mejor nativa disponible sin recodificar."""
-    if ".m3u8" not in stream_url.lower():
+    if not is_hls and ".m3u8" not in stream_url.lower():
         return stream_url
     _fetch_text = fetch_text_fn or _default_fetch_text
     try:
@@ -61,7 +84,7 @@ async def _resolve_hls_variant_for_height(
                 logger.info(
                     "Variante HLS sin etiqueta de altura, seleccionada por ancho de banda (%d kbps): %s",
                     best_bw.bandwidth // 1000,
-                    best_bw.url[:80],
+                    mask_url_for_log(best_bw.url),
                 )
                 return best_bw.url
             return stream_url
@@ -74,7 +97,7 @@ async def _resolve_hls_variant_for_height(
                     "Variante HLS seleccionada (%dp para tope %dp): %s",
                     chosen.height,
                     max_height,
-                    chosen.url[:80],
+                    mask_url_for_log(chosen.url),
                 )
                 return chosen.url
             best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
@@ -89,7 +112,7 @@ async def _resolve_hls_variant_for_height(
             "Máxima resolución HLS seleccionada (%dp, %d kbps): %s",
             best_native.height,
             best_native.bandwidth // 1000,
-            best_native.url[:80],
+            mask_url_for_log(best_native.url),
         )
         return best_native.url
     except Exception as exc:
@@ -104,6 +127,7 @@ async def _ffmpeg_stream_copy_download(
     cancel_event: asyncio.Event,
     *,
     create_subprocess_exec_fn: Callable[..., Awaitable[Any]] | None = None,
+    is_hls: bool = False,
 ) -> Path | None:
     _spawn = create_subprocess_exec_fn or asyncio.create_subprocess_exec
     ua_val = ""
@@ -120,7 +144,7 @@ async def _ffmpeg_stream_copy_download(
     low_u = stream_url.lower()
     low_path = (parsed_u.path or "").lower()
     is_m3u8 = ".m3u8" in low_u or ".m3u8" in low_path
-    is_hls_like = is_m3u8 or ".tar" in low_path or "r_file=" in low_u or "master.txt" in low_u or "playlist" in low_path
+    is_hls_like = is_hls or is_m3u8 or ".tar" in low_path or "r_file=" in low_u or "master.txt" in low_u or "playlist" in low_path
 
     async def _run_ff(*, allow_picky_off: bool = False, use_aac_bsf: bool = True) -> tuple[int, str]:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]

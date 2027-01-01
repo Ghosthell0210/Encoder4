@@ -10,6 +10,7 @@ import re
 import time
 from typing import Any, Literal, TypeVar
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 from core.error_dossier import is_non_actionable_missing_error
@@ -232,6 +233,20 @@ async def _probe_mega_link(url: str, *, bin_dir: Any = None, timeout_sec: float 
         return LinkCheckResult(url=url, status=status, reason=msg[:120], checked_at=time.monotonic())
 
 
+def _has_expirable_query_token(url: str) -> bool:
+    """True para URLs /api/quetzal/ con tokens firmados expirables (mt/t) que no deben cachearse."""
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        logger.debug("URL inválida comprobando tokens expirables: %s", exc)
+        return False
+    path_low = (parsed.path or "").lower()
+    if "/api/quetzal/" not in path_low:
+        return False
+    qs_keys = {k.lower() for k in parse_qs(parsed.query, keep_blank_values=True).keys()}
+    return bool(qs_keys & {"mt", "t"})
+
+
 async def check_link_availability(
     url: str,
     *,
@@ -249,7 +264,8 @@ async def check_link_availability(
         return LinkCheckResult(url=clean, status="dead", reason="URL inválida o bloqueada", checked_at=now)
 
     _prune_cache()
-    cached = _CHECK_CACHE.get(clean)
+    skip_cache = _has_expirable_query_token(clean)
+    cached = None if skip_cache else _CHECK_CACHE.get(clean)
     if cached is not None:
         return cached
 
@@ -280,7 +296,7 @@ async def check_link_availability(
             logger.warning("Error comprobando enlace %s: %s", _mask_url_for_log(clean), exc)
             res = LinkCheckResult(url=clean, status="unknown", reason=type(exc).__name__, checked_at=time.monotonic())
 
-    if res.status in {"available", "dead"}:
+    if res.status in {"available", "dead"} and not skip_cache:
         _CHECK_CACHE[clean] = res
     elif res.status == "unknown":
         logger.debug("Disponibilidad inconclusa para %s (%s)", _mask_url_for_log(clean), res.reason)

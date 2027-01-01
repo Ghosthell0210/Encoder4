@@ -21,6 +21,7 @@ class SiteOption:
     title: str = ""
     duration: float = 0.0
     filename: str = ""
+    stream_type: str = ""
 
 
 class SiteHandler(ABC):

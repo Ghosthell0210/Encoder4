@@ -1590,7 +1590,8 @@ async def _download_with_site_handler(
             any(ext in cand_url.lower() for ext in (".mp4", ".webm", ".mkv"))
             and ".m3u8" not in cand_url.lower()
         )
-        is_stream_path = any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd"))
+        is_explicit_hls = (getattr(opt, "stream_type", "") or "").strip().lower() == "hls"
+        is_stream_path = is_explicit_hls or any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd"))
         is_embed = (not opt.is_direct_file) and (not is_stream_path)
         cand_cat = "other"
         cand_transient = False
@@ -1679,13 +1680,14 @@ async def _download_with_site_handler(
                         return f_s
                     err_lines = [ln.strip() for ln in (err_s or "").splitlines() if ln.strip()]
                     err_tail = " | ".join(err_lines[-3:]) if err_lines else f"rc={rc_s}"
+                    safe_err_tail = _redact_url_for_log(redact_secrets(err_tail))
                     cat_s, trans_s = classify_download_error(err_s or f"rc={rc_s}")
-                    cand_cat, cand_transient, cand_reason = cat_s, trans_s, err_tail
+                    cand_cat, cand_transient, cand_reason = cat_s, trans_s, safe_err_tail
                     logger.warning(
                         "SiteHandler yt-dlp falló (%s) [%s]: %s",
                         cand_url_log,
                         cat_s,
-                        err_tail,
+                        safe_err_tail,
                     )
                     if cat_s == "antibot":
                         rem_imp = _remaining()
@@ -1709,15 +1711,16 @@ async def _download_with_site_handler(
                                 return f_imp
                             imp_lines = [ln.strip() for ln in (err_imp or "").splitlines() if ln.strip()]
                             imp_tail = " | ".join(imp_lines[-3:]) if imp_lines else f"rc={rc_imp}"
+                            safe_imp_tail = _redact_url_for_log(redact_secrets(imp_tail))
                             imp_cat, imp_trans = classify_download_error(err_imp or f"rc={rc_imp}")
-                            cand_cat, cand_transient, cand_reason = imp_cat, imp_trans, imp_tail
+                            cand_cat, cand_transient, cand_reason = imp_cat, imp_trans, safe_imp_tail
                             if cat_s == "antibot" and "no such option" in (err_imp or "").lower():
                                 cand_cat, cand_transient = "antibot", True
                             logger.warning(
                                 "SiteHandler yt-dlp impersonate falló (%s) [%s]: %s",
                                 cand_url_log,
                                 imp_cat,
-                                imp_tail,
+                                safe_imp_tail,
                             )
                 except (JobCancelledError, ValueError):
                     raise
@@ -1937,9 +1940,14 @@ async def _download_with_site_handler(
                 timed_out = True
             else:
                 try:
+                    resolve_coro = (
+                        _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height, is_hls=True)
+                        if is_explicit_hls
+                        else _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
+                    )
                     resolved_s = _validate_external_url(
                         await asyncio.wait_for(
-                            _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height),
+                            resolve_coro,
                             timeout=rem,
                         )
                     )
@@ -1947,14 +1955,23 @@ async def _download_with_site_handler(
                     if rem_ff <= 0:
                         timed_out = True
                     else:
-                        ff_s = await _await_with_watchdog(
+                        ff_coro = (
                             _ffmpeg_stream_copy_download(
+                                resolved_s,
+                                dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
+                                cand_hdrs,
+                                cancel_event,
+                                is_hls=True,
+                            )
+                            if is_explicit_hls
+                            else _ffmpeg_stream_copy_download(
                                 resolved_s,
                                 dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
                                 cand_hdrs,
                                 cancel_event,
                             )
                         )
+                        ff_s = await _await_with_watchdog(ff_coro)
                         if ff_s is not None:
                             return ff_s
                         if not cand_reason:

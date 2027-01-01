@@ -101,6 +101,7 @@ _ensure_external_stubs()
 from core import series_extractor, uploader  # noqa: E402
 from sites import registry as sites_registry  # noqa: E402
 from sites.xiansear import XiansearHandler  # noqa: E402
+from sites.xiansear import handler as xiansear_mod  # noqa: E402
 
 EP4_22_URL = "https://www.xiansear.net/ver/donghua/i-will-eternal/temporada-4-episodio-22"
 SERIE_URL = "https://www.xiansear.net/serie/i-will-eternal"
@@ -438,6 +439,452 @@ class TestXiansearHandlerAndSeries(unittest.TestCase):
         self.assertIsNone(sites_registry.get_site_handler(EP4_22_URL))
         with self.assertRaises(AssertionError):
             self._run_episode_probe_via_registry()
+
+
+_QUETZAL_EP_ID = "5ac12e91-83b9-4edd-8954-a15998cbf391"
+_QUETZAL_EP_URL = "https://www.xiansear.one/ver/donghua/jade-dynasty/temporada-4-episodio-25"
+_QUETZAL_EP_HTML = (
+    '<!DOCTYPE html><html lang="es"><head>'
+    '<title>Jade Dynasty 4 Episodio 25 Sub Español · Xiansear</title>'
+    '</head><body><h1>Jade Dynasty 4 Episodio 25</h1>'
+    '<script>self.__next_f.push([1,"5:[\\"$\\",\\"$L48\\",null,{'
+    '\\"sources\\":[{\\"id\\":\\"pl_quetzal\\",\\"label\\":\\"Quetzal\\",\\"url\\":\\"\\",'
+    '\\"kind\\":\\"quetzal\\",\\"quetzalCount\\":3,\\"own\\":true}],'
+    f'\\"episodeId\\":\\"{_QUETZAL_EP_ID}\\"}}]")</script>'
+    '</body></html>'
+)
+_SYNTH_MT = "SYNTH_MT_TOKEN_PLACEHOLDER_0123456789"
+_SYNTH_T = "SYNTH_T_TOKEN_PLACEHOLDER_9876543210"
+
+
+class TestXiansearQuetzalLote2(unittest.TestCase):
+    def setUp(self) -> None:
+        sites_registry.clear_site_handlers()
+        self.handler = XiansearHandler()
+        sites_registry.register_site_handler(self.handler)
+
+    def tearDown(self) -> None:
+        sites_registry.clear_site_handlers()
+
+    def test_extract_quetzal_info_uuid_and_cap(self) -> None:
+        ep_id, count = xiansear_mod._extract_quetzal_info(_QUETZAL_EP_HTML)
+        self.assertEqual(ep_id, _QUETZAL_EP_ID)
+        self.assertEqual(count, 3)
+
+        # Cap a 6 aunque el HTML declare un número alto
+        high_html = _QUETZAL_EP_HTML.replace('"quetzalCount\\":3', '"quetzalCount\\":99')
+        self.assertEqual(xiansear_mod._extract_quetzal_info(high_html), (_QUETZAL_EP_ID, 6))
+
+        # Rechaza episodeId que no es UUID válido
+        bad_uuid_html = _QUETZAL_EP_HTML.replace(_QUETZAL_EP_ID, "not-a-uuid&admin=1")
+        self.assertEqual(xiansear_mod._extract_quetzal_info(bad_uuid_html), ("", 0))
+
+        # HTML legado sin Quetzal no activa resolver
+        self.assertEqual(xiansear_mod._extract_quetzal_info(_EPISODE_HTML), ("", 0))
+
+    def test_is_quetzal_hls_url_strict(self) -> None:
+        self.assertTrue(
+            xiansear_mod.is_quetzal_hls_url(f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}")
+        )
+        self.assertTrue(
+            xiansear_mod.is_quetzal_hls_url(f"https://xiansear.net/api/quetzal/master?mt={_SYNTH_MT}")
+        )
+        self.assertFalse(
+            xiansear_mod.is_quetzal_hls_url(f"https://evil-xiansear.one/api/quetzal/master?mt={_SYNTH_MT}")
+        )
+        self.assertFalse(
+            xiansear_mod.is_quetzal_hls_url(f"https://user:pass@xiansear.one/api/quetzal/master?mt={_SYNTH_MT}")
+        )
+        self.assertFalse(
+            xiansear_mod.is_quetzal_hls_url(f"https://www.xiansear.one/api/other/master?mt={_SYNTH_MT}")
+        )
+        self.assertFalse(xiansear_mod.is_quetzal_hls_url("http://[invalid"))
+
+    def test_quetzal_meta_redirects_size_json_and_redaction(self) -> None:
+        start_url = f"https://xiansear.net/api/quetzal/meta?episodeId={_QUETZAL_EP_ID}&i=0"
+
+        # 1) Redirección válida dentro de allowlist (.net -> www.xiansear.one)
+        calls: list[str] = []
+
+        async def _req_valid_redir(u: str, _h: dict[str, str]):
+            calls.append(u)
+            if len(calls) == 1:
+                return (
+                    302,
+                    {"Location": f"https://www.xiansear.one/api/quetzal/meta?episodeId={_QUETZAL_EP_ID}&i=0"},
+                    b"",
+                )
+            return 200, {"Content-Type": "application/json"}, b'{"ok":true,"heights":[720]}'
+
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+            st, data = asyncio.run(
+                xiansear_mod._fetch_json_with_validated_redirects(
+                    start_url, {"Referer": _QUETZAL_EP_URL}, request_once_fn=_req_valid_redir
+                )
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(data, {"ok": True, "heights": [720]})
+        self.assertEqual(len(calls), 2)
+
+        # 2) Redirección a host no autorizado -> bloqueada (fail-closed)
+        async def _req_evil_redir(_u: str, _h: dict[str, str]):
+            return 302, {"Location": f"https://evil.example/api/quetzal/meta?mt={_SYNTH_MT}"}, b""
+
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+            with self.assertRaises(ValueError) as ctx:
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_evil_redir
+                    )
+                )
+        self.assertNotIn(_SYNTH_MT, str(ctx.exception))
+
+        # 3) Redirección con userinfo -> bloqueada
+        async def _req_userinfo_redir(_u: str, _h: dict[str, str]):
+            return 302, {"Location": "https://user:pass@xiansear.one/api/quetzal/meta"}, b""
+
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_userinfo_redir
+                    )
+                )
+
+        # 4) Redirección sin Location / excede saltos / cuerpo grande / JSON inválido
+        async def _req_no_loc(_u: str, _h: dict[str, str]):
+            return 302, {}, b""
+
+        async def _req_loop(_u: str, _h: dict[str, str]):
+            return 302, {"Location": start_url}, b""
+
+        async def _req_oversize(_u: str, _h: dict[str, str]):
+            return 200, {}, b"x" * 2048
+
+        async def _req_bad_json(_u: str, _h: dict[str, str]):
+            return 200, {}, b"{not-json"
+
+        with (
+            mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            self.assertLogs("hydrocompress.sites.xiansear", level="WARNING") as cm,
+        ):
+            self.assertEqual(
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_no_loc
+                    )
+                ),
+                (302, None),
+            )
+            self.assertEqual(
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_loop, max_redirects=2
+                    )
+                ),
+                (302, None),
+            )
+            self.assertEqual(
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_oversize, max_bytes=256
+                    )
+                ),
+                (200, None),
+            )
+            self.assertEqual(
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_bad_json
+                    )
+                ),
+                (200, None),
+            )
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("[REDACTED]", joined_logs)
+        self.assertNotIn(_QUETZAL_EP_ID, joined_logs)
+
+    def test_quetzal_get_options_hls_first_embeds_fallback_and_resilience(self) -> None:
+        async def _fake_fetch_html(_u: str, bin_dir=None):
+            return _QUETZAL_EP_HTML, {"User-Agent": "TestUA/1.0", "Referer": _QUETZAL_EP_URL}, []
+
+        async def _fake_meta(url: str, _hdrs: dict[str, str]):
+            if "&i=0" in url:
+                return 200, {
+                    "sources": [
+                        {"index": 0, "host": "voe", "mode": "native"},
+                        {"index": 1, "host": "byse", "mode": "embed"},
+                        {"index": 2, "host": "voe", "mode": "embed"},
+                    ],
+                    "title": "JD S04E025 O",
+                    "duration": 1158.64,
+                    "heights": [720],
+                    "hls": f"/api/quetzal/master?mt={_SYNTH_MT}",
+                }
+            if "&i=1" in url:
+                return 200, {
+                    "embed": {
+                        "host": "byse",
+                        "code": "2kjtr1whiruo",
+                        "url": "https://bysejikuar.com/e/2kjtr1whiruo",
+                    }
+                }
+            if "&i=2" in url:
+                return 200, {
+                    "embed": {
+                        "host": "voe",
+                        "code": "tmeeovhxagxs",
+                        "url": "https://voe.sx/e/tmeeovhxagxs",
+                    }
+                }
+            return 404, {"ok": False, "error": "no-source", "count": 3}
+
+        with (
+            mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_html),
+            mock.patch.object(xiansear_mod, "_fetch_quetzal_meta_json", side_effect=_fake_meta),
+            mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            opts = asyncio.run(self.handler.get_options(_QUETZAL_EP_URL, bin_dir=Path(td)))
+
+        self.assertEqual(len(opts), 3)
+        self.assertEqual(opts[0].url, f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}")
+        self.assertEqual(opts[0].stream_type, "hls")
+        self.assertEqual(opts[0].height, 720)
+        self.assertEqual(opts[0].duration, 1158.64)
+        self.assertEqual(opts[0].headers.get("Origin"), "https://www.xiansear.one")
+        self.assertEqual(opts[0].headers.get("Referer"), _QUETZAL_EP_URL)
+
+        self.assertEqual(opts[1].url, "https://bysejikuar.com/e/2kjtr1whiruo")
+        self.assertEqual(opts[1].stream_type, "")
+        self.assertEqual(opts[1].height, 0)
+        self.assertEqual(opts[2].url, "https://voe.sx/e/tmeeovhxagxs")
+        self.assertEqual(opts[2].height, 0)
+
+        # Timeout en i=0, 404 no-source en i=1 y host HLS falso rechazado no deben abortar i=2 válido
+        async def _fake_meta_partial(url: str, _hdrs: dict[str, str]):
+            if "&i=0" in url:
+                raise asyncio.TimeoutError(f"timeout {_SYNTH_MT}")
+            if "&i=1" in url:
+                return 404, {"ok": False, "error": "no-source", "count": 3}
+            if "&i=2" in url:
+                return 200, {
+                    "hls": f"https://evil.example/api/quetzal/master?mt={_SYNTH_MT}",
+                    "embed": {"host": "byse", "url": "https://bysejikuar.com/e/fallback123"},
+                }
+            return 404, {"ok": False, "error": "no-source", "count": 3}
+
+        with (
+            mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_html),
+            mock.patch.object(xiansear_mod, "_fetch_quetzal_meta_json", side_effect=_fake_meta_partial),
+            mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            self.assertLogs("hydrocompress.sites.xiansear", level="WARNING") as cm,
+            tempfile.TemporaryDirectory() as td,
+        ):
+            partial_opts = asyncio.run(self.handler.get_options(_QUETZAL_EP_URL, bin_dir=Path(td)))
+
+        self.assertEqual([o.url for o in partial_opts], ["https://bysejikuar.com/e/fallback123"])
+        self.assertTrue(any("rechazada" in m.lower() for m in cm.output))
+        self.assertFalse(any(_QUETZAL_EP_ID in m for m in cm.output))
+
+    def test_extensionless_hls_explicit_flag_and_uploader_routing(self) -> None:
+        from core import hls_downloader
+
+        master_url = f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}"
+        master_m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:6\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n"
+            f"/api/quetzal/m3u8?t={_SYNTH_T}\n"
+        )
+
+        # 1) Sin is_hls=True (comportamiento global intacto): no consulta URL sin .m3u8
+        fetch_mock = mock.AsyncMock(return_value=master_m3u8)
+        same = asyncio.run(
+            hls_downloader._resolve_hls_variant_for_height(
+                master_url, {}, 720, fetch_text_fn=fetch_mock
+            )
+        )
+        self.assertEqual(same, master_url)
+        fetch_mock.assert_not_called()
+
+        # 2) Con is_hls=True explícito: resuelve variante relativa al origen Quetzal
+        resolved = asyncio.run(
+            hls_downloader._resolve_hls_variant_for_height(
+                master_url, {}, 720, fetch_text_fn=fetch_mock, is_hls=True
+            )
+        )
+        self.assertEqual(resolved, f"https://www.xiansear.one/api/quetzal/m3u8?t={_SYNTH_T}")
+        fetch_mock.assert_called_once()
+
+        # 3) _ffmpeg_stream_copy_download solo añade -f hls cuando is_hls=True
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"", b""
+
+            def terminate(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        async def _fake_spawn(*cmd, **_kw):
+            captured_cmds.append(list(cmd))
+            out_file = Path(cmd[-1])
+            out_file.write_bytes(b"\x00" * 16384)
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "ep.mp4"
+            asyncio.run(
+                hls_downloader._ffmpeg_stream_copy_download(
+                    master_url,
+                    out_p,
+                    {"Referer": _QUETZAL_EP_URL},
+                    asyncio.Event(),
+                    create_subprocess_exec_fn=_fake_spawn,
+                    is_hls=False,
+                )
+            )
+            asyncio.run(
+                hls_downloader._ffmpeg_stream_copy_download(
+                    master_url,
+                    out_p,
+                    {"Referer": _QUETZAL_EP_URL},
+                    asyncio.Event(),
+                    create_subprocess_exec_fn=_fake_spawn,
+                    is_hls=True,
+                )
+            )
+
+        self.assertNotIn("-f", captured_cmds[0])
+        self.assertIn("-f", captured_cmds[1])
+        self.assertEqual(captured_cmds[1][captured_cmds[1].index("-f") + 1], "hls")
+
+        # 4) uploader._download_with_site_handler enruta SiteOption(stream_type="hls") antes que embeds
+        from sites.base import SiteOption
+
+        q_opts = [
+            SiteOption(
+                url=master_url,
+                height=720,
+                headers={"Referer": _QUETZAL_EP_URL, "Origin": "https://www.xiansear.one"},
+                label="Quetzal HLS 720p",
+                stream_type="hls",
+            ),
+            SiteOption(
+                url="https://bysejikuar.com/e/2kjtr1whiruo",
+                height=0,
+                headers={"Referer": _QUETZAL_EP_URL},
+                label="Byse",
+                stream_type="",
+            ),
+        ]
+        seen_resolve: list[tuple[str, bool]] = []
+        seen_ff: list[tuple[str, bool]] = []
+
+        async def _fake_resolve(u: str, _h: dict[str, str], _mh, *, is_hls: bool = False):
+            seen_resolve.append((u, is_hls))
+            return u
+
+        async def _fake_ff(u: str, out_path: Path, _h: dict[str, str], _ev, *, is_hls: bool = False):
+            seen_ff.append((u, is_hls))
+            out_path.write_bytes(b"ok")
+            return out_path
+
+        with (
+            mock.patch.object(uploader, "ensure_ytdlp", return_value=None),
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "_resolve_hls_variant_for_height", side_effect=_fake_resolve),
+            mock.patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=_fake_ff),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            res_path = asyncio.run(
+                uploader._download_with_site_handler(
+                    site_handler=self.handler,
+                    site_opts=q_opts,
+                    dest_dir=Path(td),
+                    bin_dir=Path(td),
+                    cancel_event=asyncio.Event(),
+                    max_height=720,
+                    filename_hint="jd_ep25.mp4",
+                    extra_headers={},
+                    on_progress=None,
+                    audio_lang=None,
+                )
+            )
+            self.assertTrue(res_path.exists())
+        self.assertEqual(seen_resolve, [(master_url, True)])
+        self.assertEqual(seen_ff, [(master_url, True)])
+
+        # 5) Si yt-dlp falla y devuelve URL con ?mt=..., el warning redacta el token
+        async def _fake_ytdlp_fail(*_a, **_kw):
+            return 1, None, f"ERROR: [generic] HTTP Error 403 at {master_url}"
+
+        with (
+            mock.patch.object(uploader, "ensure_ytdlp", return_value=Path("/fake/yt-dlp")),
+            mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp_fail),
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "_resolve_hls_variant_for_height", side_effect=_fake_resolve),
+            mock.patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=_fake_ff),
+            self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_up,
+            tempfile.TemporaryDirectory() as td,
+        ):
+            asyncio.run(
+                uploader._download_with_site_handler(
+                    site_handler=self.handler,
+                    site_opts=q_opts,
+                    dest_dir=Path(td),
+                    bin_dir=Path(td),
+                    cancel_event=asyncio.Event(),
+                    max_height=720,
+                    filename_hint="jd_ep25.mp4",
+                    extra_headers={},
+                    on_progress=None,
+                    audio_lang=None,
+                )
+            )
+        joined_up = "\n".join(cm_up.output)
+        self.assertIn("[REDACTED_QUERY]", joined_up)
+        self.assertNotIn(_SYNTH_MT, joined_up)
+
+    def test_link_checker_does_not_cache_expirable_quetzal_tokens(self) -> None:
+        from core import link_checker
+
+        q_master = f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}"
+        q_m3u8 = f"https://www.xiansear.one/api/quetzal/m3u8?t={_SYNTH_T}"
+        regular = "https://www.xiansear.one/serie/jade-dynasty"
+
+        self.assertTrue(link_checker._has_expirable_query_token(q_master))
+        self.assertTrue(link_checker._has_expirable_query_token(q_m3u8))
+        self.assertFalse(link_checker._has_expirable_query_token(regular))
+
+        link_checker._CHECK_CACHE.clear()
+        probe_calls = 0
+
+        def _fake_probe(_u: str, _t: float):
+            nonlocal probe_calls
+            probe_calls += 1
+            return "available", "HTTP 200"
+
+        with (
+            mock.patch.object(link_checker, "_is_safe_public_http_url", return_value=True),
+            mock.patch.object(link_checker, "_probe_generic_http_sync", side_effect=_fake_probe),
+        ):
+            r1 = asyncio.run(link_checker.check_link_availability(q_master))
+            r2 = asyncio.run(link_checker.check_link_availability(q_master))
+            self.assertEqual((r1.status, r2.status), ("available", "available"))
+            self.assertEqual(probe_calls, 2)
+            self.assertNotIn(q_master, link_checker._CHECK_CACHE)
+
+            asyncio.run(link_checker.check_link_availability(regular))
+            asyncio.run(link_checker.check_link_availability(regular))
+            self.assertEqual(probe_calls, 3)
+        link_checker._CHECK_CACHE.clear()
 
 
 if __name__ == "__main__":

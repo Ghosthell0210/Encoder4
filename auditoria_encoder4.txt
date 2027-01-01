@@ -6330,3 +6330,78 @@ ESTADO DE PARTIDA (NO ALTERAR SIN NUEVA EVIDENCIA)
   una nueva orden para avanzar entre subtareas que cumplan los límites anteriores.
 
 ============================================================================================
+============================================================================================
+128. [Gemini Helium] EJECUCIÓN AUTÓNOMA DE SECCIÓN 127 — LOTE 1, LOTE 2 (QUETZAL) Y CI FASE 1
+Fecha: 2027-01-01
+============================================================================================
+
+BASE Y ENTORNO
+- Se leyó íntegramente la **Sección 127** (`auditoria_encoder4.txt:6194-6333`).
+- GitHub HEAD/commits referenciados en Sección 127: `175137ebc6abb3f00678426f2d048bb1f34c1bc4` y `f803d03c9f6a67b2ba61fdd5a2360df60124e1ab`. El contenedor local `/app/applet` **no tiene `.git`** (no es posible ejecutar `git show`/`git status` ni informar hashes locales nuevos, Regla 6).
+- Python local: `3.11.2`, sin `pip`, sin `aiosqlite`, `aiohttp`, `hydrogram`, `dotenv`, `pyflakes` (binarios `ffmpeg`/`ffprobe` presentes). **Sin cambios, deploy ni reinicio de producción.**
+
+A. FASE 2 — LOTE 1 (ALLOWLIST EXACTA .NET/.ONE)
+- Localmente verificado: `core/series_extractor.py:337-360` protege `urlparse(clean_url)` antes de delegar en `is_compucalitv_url`, `is_lacartoons_url` e `is_xiansear_url`, y `tests/test_xiansear_handler_and_series.py:357` incluye `assertFalse(is_likely_series_url("http://[invalid"))`.
+- `tests.test_xiansear_handler_and_series` (8 tests heredados de Lote 1 incluidos dentro de los 14 ejecutados hoy) y las suites de regresión de series aprobaron sin cambios adicionales.
+- **Estado Lote 1:** **100% técnico local** (cierre formal en GitHub sobre `f803d03` pendiente de confirmación independiente en el repo).
+
+B. FASE 2 — LOTE 2 (QUETZAL /api/quetzal/meta + HLS SIN EXTENSIÓN)
+Cambios mínimos realizados (6 archivos):
+1. `sites/base.py` (`wc -l`: `45`):
+   - `24`: añadido campo opcional retrocompatible `stream_type: str = ""` a `SiteOption`.
+2. `sites/xiansear/handler.py` (`wc -l`: `679`):
+   - Helper `is_quetzal_hls_url()` (exacto `XIANSEAR_EXACT_HOSTS` + path `/api/quetzal/master`).
+   - Helper `_extract_quetzal_info()`: detecta `kind == "quetzal"` / `id == "pl_quetzal"` con `"url": ""` en RSC + `"episodeId"` UUID estricto (`_UUID_RE`), tope `_QUETZAL_MAX_QUERIES = 6`.
+   - Helper `_fetch_json_with_validated_redirects()` y `_fetch_quetzal_meta_json()`: `allow_redirects=False` con validación salto a salto vía `_validate_xiansear_hop()` (`is_xiansear_url()` + `_validate_external_url()`), `_QUETZAL_MAX_REDIRECTS = 3`, `_QUETZAL_TIMEOUT_SEC = 8.0`, `_QUETZAL_MAX_BYTES = 256 KiB`, `mask_url_for_log()` en todos los warnings/errores.
+   - `_resolve_quetzal_sources()`: no aborta fuentes restantes ante `404 no-source`, timeout individual, JSON inválido o host/SSRF rechazado; detiene solo si `404 no-source` con `idx >= count`.
+   - `XiansearHandler.get_options()`: prioriza **Quetzal HLS** (`rank=-2`, `stream_type="hls"`, `Origin`+`Referer`, `height` real de `heights`) → **embeds Quetzal** (`rank=-1`, `height=0` si desconocida, sin inventar `1080` para no desplazar al HLS `720p` en `sorted_opts`) → **SSR legacy intacto** (Ep 24: Rumble → Dailymotion → otros → Rumble duplicado). Warnings de URL migrados a `mask_url_for_log()`.
+3. `core/hls_downloader.py` (`wc -l`: `494`):
+   - `32-60` (`_default_fetch_text`): reemplazado `allow_redirects=True` por loop manual acotado (`_MAX_HLS_REDIRECTS = 3`) revalidando cada salto con `_validate_external_url()` y enmascarando URLs con `mask_url_for_log()`.
+   - `63-74` (`_resolve_hls_variant_for_height`): añadido keyword-only `is_hls: bool = False`; comportamiento global intacto cuando `False`.
+   - `115-145` (`_ffmpeg_stream_copy_download`): añadido keyword-only `is_hls: bool = False`; solo activa `-f hls -allowed_extensions ALL` explícitamente sin ampliar heurísticas globales.
+   - Enmascarados logs `best_bw.url`, `chosen.url`, `best_native.url` con `mask_url_for_log()`.
+4. `core/link_checker.py` (`wc -l`: `398`):
+   - Añadido `_has_expirable_query_token()` (`path` con `/api/quetzal/` y parámetros `mt`/`t`); `check_link_availability()` omite lectura y escritura en `_CHECK_CACHE` para esas URLs firmadas.
+5. `core/uploader.py` (`wc -l`: `6476`):
+   - `1593-1595`: `is_explicit_hls = (getattr(opt, "stream_type", "") or "").strip().lower() == "hls"`; `is_stream_path = is_explicit_hls or ...` (evita que `/api/quetzal/master` caiga como `is_embed`).
+   - `1940-1975`: propaga `is_hls=True` únicamente cuando `is_explicit_hls` es `True` (conserva firma original cuando `False`).
+   - **Hallazgo real de fuga corregido durante ejecución de pruebas (`1683-1690` y `1713-1722`):** `SiteHandler yt-dlp falló` / `impersonate falló` imprimían `err_tail`/`imp_tail` crudos exponiendo `?mt=<TOKEN>` en logs; ahora pasan por `_redact_url_for_log(redact_secrets(...))` (manteniendo clasificación de error sobre `err_s`/`err_imp` originales).
+6. `tests/test_xiansear_handler_and_series.py` (`wc -l`: `891`):
+   - Añadida `TestXiansearQuetzalLote2` con 6 pruebas offline (solo tokens sintéticos `SYNTH_*`, sin secretos reales): `test_extract_quetzal_info_uuid_and_cap`, `test_is_quetzal_hls_url_strict`, `test_quetzal_meta_redirects_size_json_and_redaction` (ejecutando `_fetch_json_with_validated_redirects` real), `test_quetzal_get_options_hls_first_embeds_fallback_and_resilience`, `test_extensionless_hls_explicit_flag_and_uploader_routing` (incluye aserción de redacción `[REDACTED_QUERY]` en warning de `yt-dlp`), y `test_link_checker_does_not_cache_expirable_quetzal_tokens`.
+
+C. FASE 1 — WORKFLOW CI PARA DESBLOQUEAR LOS 12 MÓDULOS
+- Creado `.github/workflows/tests.yml` (`wc -l`: `84`): Python `3.11`, `ffmpeg` vía apt, `pip install -r bot_source/telegram-bot/requirements.txt pyflakes`, `compileall` + `pyflakes`, ejecución individual de los **12 módulos previamente bloqueados** (`test_animeyt_and_compucali` .. `test_ls_pack_and_youtube_fix`) y las **11 suites de regresión** de Xiansear/core/YouTube/seguridad. Sin secretos ni modificaciones a `requirements.txt`.
+- **Nota honesta:** este sandbox no tiene `.git` ni runner de GitHub Actions ni `PyYAML`, por lo que el workflow **no ha sido ejecutado todavía**; se validará al subirlo a GitHub.
+
+COMANDOS EXACTOS Y RESULTADOS COMPLETOS
+1. Primer intento focalizado detectó 2 fallos reales (fuga de `?mt=` en warning `yt-dlp` de `core/uploader.py:1686` y `res_path.exists()` fuera del bloque `TemporaryDirectory` en el test nuevo; además `ensure_ytdlp` no estaba mockeado y descargó temporalmente un binario en `td`, borrado al salir). Ambos corregidos.
+2. Segunda ejecución (final, limpia):
+   - `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_xiansear_handler_and_series -v`
+     → **`Ran 14 tests in 0.068s — OK`**
+   - Regresión en procesos separados (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest <módulo>`):
+     - `tests.test_series_multiselect_and_batch` → `Ran 6 tests in 18.621s — OK`
+     - `tests.test_seriesdonghua_handler` → `Ran 5 tests in 0.067s — OK`
+     - `tests.test_donghua_resolution_selection` → `Ran 9 tests in 0.033s — OK`
+     - `tests.test_phase2_fixes_and_features` → `Ran 11 tests in 0.669s — OK`
+     - `tests.test_lacartoons` → `Ran 4 tests in 0.053s — OK`
+     - `tests.test_regression` → `Ran 16 tests in 0.130s — OK`
+     - `tests.test_audit_security_fixes` → `Ran 12 tests in 0.281s — OK`
+     - `tests.test_youtube_cookies_mgmt` → `Ran 6 tests in 0.064s — OK`
+     - `tests.test_youtube_cookieless_fallback` → `Ran 11 tests in 0.085s — OK`
+     - `tests.test_persistence_ls_and_persistent_search` → `Ran 8 tests in 0.977s — OK`
+   - `python3 -m compileall -q bot_source/telegram-bot/sites/base.py bot_source/telegram-bot/sites/xiansear/handler.py bot_source/telegram-bot/core/hls_downloader.py bot_source/telegram-bot/core/link_checker.py bot_source/telegram-bot/core/uploader.py bot_source/telegram-bot/tests/test_xiansear_handler_and_series.py` → **exit 0**.
+   - `symtable` (`pyflakes` ausente localmente): `undef=0` en los 6 archivos Python modificados.
+
+PRUEBAS OMITIDAS / BLOQUEADAS Y CAUSA
+- **12 módulos de Fase 1:** siguen **BLOCKED** localmente por ausencia de `pip`, `aiosqlite`, `aiohttp`, `hydrogram` y `dotenv` en el sandbox (listados en `.github/workflows/tests.yml`).
+- **`_default_fetch_text()` / `_fetch_quetzal_meta_json()` con `aiohttp` real y prueba real con `yt-dlp`+`ffmpeg` contra Xiansear Ep 25/Ep 24:** no ejecutadas en sandbox sin `aiohttp` ni acceso autorizado a prueba en vivo; deben validarse en CI / VPS fuera de producción.
+- **Riesgo residual documentado (no alterado por alcance):** `core/web_sniffer.py:479-480` devuelve `raw` si `socket.getaddrinfo()` lanza `socket.gaierror` (fallo de resolución DNS en `_validate_external_url`). `core/uploader.py:6240,6295` sí invoca `_validate_external_url()` antes de `_ffmpeg_stream_copy_download` cuando `allow_ffmpeg_any=True`.
+
+ESTADO Y PORCENTAJES REALES
+- **Fase 1:** **92/100** (abierta hasta que `.github/workflows/tests.yml` o el VPS ejecuten los 12 módulos con dependencias reales y reporten PASS/FAIL).
+- **Fase 2 — Lote 1:** **100% técnico local** (pendiente cierre formal en GitHub por `[ChatGPT]`).
+- **Fase 2 — Lote 2 (Quetzal / HLS sin extensión):** **85/100** (implementación acotada, validación de redirects/SSRF, redacción de `?mt=`/`?t=`, bypass de caché y 14/14 tests offline aprobados; falta ejecución real de `aiohttp` en CI y prueba breve `yt-dlp`+`ffmpeg` sobre Ep 24/25 en VPS fuera de producción).
+- **Producción:** sin cambios, sin despliegue, sin reinicio.
+- **Siguiente acción automática:** sincronizar estos cambios + `.github/workflows/tests.yml` en GitHub, disparar el workflow de CI para cerrar los 12 módulos de Fase 1 y solicitar revisión independiente de Lote 2 antes de cualquier prueba controlada en VPS.
+============================================================================================
+

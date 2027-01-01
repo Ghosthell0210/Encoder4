@@ -1191,6 +1191,45 @@ class MegaMkvIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("solo enlaces Torrent/Magnet (desactivados)", str(ctx_mag.exception))
         self.assertIn("solo enlaces Torrent/Magnet (desactivados)", "\n".join(cm_mag.output))
 
+    def test_legacy_tab1_nested_divs_no_truncation(self) -> None:
+        """Verifica que #tab1/.tab_content con <div> anidados no se trunque en el primer </div> interior."""
+        nested_tab_content_html = (
+            '<html><body>'
+            '<div class="header"><a href="https://gofile.io/d/header_outside">GoFile Header Trap</a></div>'
+            '<div id="tab1" class="tab_content">'
+            '<div class="notice"><div class="notice-inner"><span>Contraseña: Www.Mega-Mkv.com</span></div></div>'
+            '<div class="self-spacer" />'
+            '<a href="https://1fichier.com/?nested_1f">1fichier</a>'
+            '<div class="mirror-group">'
+            '<div class="mirror-row"><a href="https://mega.nz/file/nested_mega">Mega</a></div>'
+            '<div class="mirror-row"><a href="https://www.mediafire.com/file/nested_mf/Demo.rar/file">MediaFire</a></div>'
+            "</div>"
+            '<a href="https://pixeldrain.com/u/nested_pd">Pixeldrain</a>'
+            "</div>"
+            '<div class="footer">'
+            '<a href="https://gofile.io/d/footer_outside">Footer Host Trap</a>'
+            '<a href="https://mega1link.com/">Footer Promo</a>'
+            "</div>"
+            "</body></html>"
+        )
+        res = mega_mkv.parse_pastesmkv_html(nested_tab_content_html, paste_url="https://mkv-pastes.com/?v=4470")
+        provs = [p for p, _ in res.movie_links]
+        urls = [u for _, u in res.movie_links]
+        self.assertEqual(provs, ["1fichier", "mega", "mediafire", "pixeldrain"])
+        self.assertFalse(any("header_outside" in u or "footer_outside" in u or "mega1link" in u for u in urls))
+
+        # Variante sin clase .tab_content, solo id="tab1" con <div> internos anidados
+        nested_tab_id_only_html = (
+            '<div id="nav"><a href="https://gofile.io/d/nav_trap">Nav Trap</a></div>'
+            '<div id="tab1">'
+            '<div class="box"><p>Espejos:</p></div>'
+            '<a href="https://megaup.net/nested_mu/Archivo.rar">MegaUp</a>'
+            "</div>"
+            '<div class="footer"><a href="https://pixeldrain.com/u/footer_pd_trap">Footer Trap</a></div>'
+        )
+        res2 = mega_mkv.parse_pastesmkv_html(nested_tab_id_only_html, paste_url="https://mkv-pastes.com/?v=4471")
+        self.assertEqual(res2.movie_links, [("megaup", "https://megaup.net/nested_mu/Archivo.rar")])
+
 
 if __name__ == "__main__":
     unittest.main()

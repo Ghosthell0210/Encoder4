@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 from dataclasses import dataclass, field
 import html as html_lib
+from html.parser import HTMLParser
 import json
 import logging
 import re
@@ -1013,36 +1014,98 @@ def _normalize_paste_link_key(url: str) -> str:
     return f"{netloc}{path}?{p.query}#{p.fragment}"
 
 
+def _extract_balanced_div_blocks(
+    html_src: str,
+    *,
+    class_re: str = "",
+    id_re: str = "",
+) -> list[str]:
+    """Extrae el contenido interno de los <div> que cumplen class_re/id_re respetando <div> anidados."""
+    if not html_src:
+        return []
+    cls_pat = re.compile(class_re, re.I) if class_re else None
+    id_pat = re.compile(id_re, re.I) if id_re else None
+
+    line_starts = [0]
+    for idx, ch in enumerate(html_src):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def _abs_pos(pos: tuple[int, int]) -> int:
+        ln, col = pos
+        base = line_starts[ln - 1] if 1 <= ln <= len(line_starts) else len(html_src)
+        return min(len(html_src), base + max(0, col))
+
+    blocks: list[str] = []
+
+    class _BalancedDivParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.in_target = False
+            self.depth = 0
+            self.start_inner = 0
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() != "div":
+                return
+            if not self.in_target:
+                attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+                matched = False
+                if cls_pat is not None and cls_pat.search(attr_map.get("class", "")):
+                    matched = True
+                if not matched and id_pat is not None and id_pat.search(attr_map.get("id", "")):
+                    matched = True
+                if matched:
+                    raw_tag = self.get_starttag_text() or ""
+                    self.start_inner = _abs_pos(self.getpos()) + len(raw_tag)
+                    self.in_target = True
+                    self.depth = 1
+            else:
+                self.depth += 1
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() != "div" or not self.in_target:
+                return
+            self.depth -= 1
+            if self.depth <= 0:
+                end_pos = _abs_pos(self.getpos())
+                blocks.append(html_src[self.start_inner:end_pos])
+                self.in_target = False
+                self.depth = 0
+
+    parser = _BalancedDivParser()
+    parser.feed(html_src)
+    parser.close()
+    if parser.in_target:
+        tail = re.split(
+            r'<div[^>]*class=["\'][^"\']*footer[^"\']*["\']|<strong>\s*<table[^>]*>.*?report\.php',
+            html_src[parser.start_inner:],
+            maxsplit=1,
+            flags=re.S | re.I,
+        )[0]
+        blocks.append(tail)
+    return blocks
+
+
 def _extract_legacy_tab_zone(body_html: str) -> tuple[str, bool]:
-    """Extrae el bloque #tab1 / .tab_content / .tab_container en plantillas legacy (ej. mkv-pastes.com)."""
+    """Extrae el bloque #tab1 / .tab_content / .tab_container en plantillas legacy respetando <div> anidados."""
+    src = body_html or ""
+    tab_contents = _extract_balanced_div_blocks(src, class_re=r"\btab_content\b")
+    if tab_contents:
+        return "\n".join(tab_contents), True
+    tab_ids = _extract_balanced_div_blocks(src, id_re=r"^tab\d+$")
+    if tab_ids:
+        return "\n".join(tab_ids), True
+    tab_containers = _extract_balanced_div_blocks(src, class_re=r"\btab_container\b")
+    if tab_containers:
+        return "\n".join(tab_containers), True
     trimmed = re.split(
         r'<div[^>]*class=["\'][^"\']*footer[^"\']*["\']|<strong>\s*<table[^>]*>.*?report\.php',
-        body_html or "",
+        src,
         maxsplit=1,
         flags=re.S | re.I,
     )[0]
-    tab_contents = re.findall(
-        r'<div[^>]*class=["\'][^"\']*tab_content[^"\']*["\'][^>]*>(.*?)</div>',
-        trimmed,
-        flags=re.S | re.I,
-    )
-    if tab_contents:
-        return "\n".join(tab_contents), True
-    m_tab_id = re.search(
-        r'<div[^>]*id=["\']tab\d+["\'][^>]*>(.*?)</div>',
-        trimmed,
-        flags=re.S | re.I,
-    )
-    if m_tab_id:
-        return m_tab_id.group(1), True
-    m_cont = re.search(
-        r'<div[^>]*class=["\'][^"\']*tab_container[^"\']*["\'][^>]*>(.*)',
-        trimmed,
-        flags=re.S | re.I,
-    )
-    if m_cont:
-        return m_cont.group(1), True
-    return body_html, False
+    return trimmed, False
 
 
 def parse_pastesmkv_html(paste_html: str, paste_url: str = "") -> ParsedPasteResult:

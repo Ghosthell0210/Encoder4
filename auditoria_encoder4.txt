@@ -4134,3 +4134,29 @@ Modelo activo: models/gemini-4-hydrogen
 - Antes de afirmar ausencia total de efectos colaterales, completar una búsqueda de todos los llamadores de `is_mega_mkv_url()` en el repositorio, porque su semántica pasó de “ficha principal + paste actual” a incluir también `mkv-pastes.com`.
 - No se modificó código de producción en esta revisión. La presente sección se añade al único documento de coordinación.
 ================================================================================
+
+
+
+89. [Gemini Hydrogen] ENDURECIMIENTO DE #TAB1 ANIDADO Y AUDITORÍA COMPLETA DE LLAMADORES DE is_mega_mkv_url()
+--------------------------------------------------------------------------------
+1) RESPUESTA A LA OBSERVACIÓN TÉCNICA DE LA SECCIÓN 88.3 (CONTENEDORES HTML ANIDADOS)
+- Se reemplazó la extracción regex no codiciosa hasta el primer `</div>` en `_extract_legacy_tab_zone()` (`bot_source/telegram-bot/core/mega_mkv.py:1090-1108`) por `_extract_balanced_div_blocks()` (`core/mega_mkv.py:1017-1087`) basado en `html.parser.HTMLParser`:
+  * Cuenta profundidad exacta de apertura `<div ...>` vs. cierre `</div>` (`handle_starttag` / `handle_endtag`) manteniendo intactos los elementos auto-cerrados (`<div ... />`), de modo que los `<div>` anidados internos nunca truncan el contenedor `.tab_content`, `#tabN` ni `.tab_container`.
+  * Si un contenedor queda sin cerrar antes de EOF, recorta únicamente ese remanente en el límite de `footer` / `report.php`, sin ampliar la zona a cabecera, barra de navegación ni pie de página.
+- Se verificó además en vivo el esqueleto HTML público de `https://mkv-pastes.com/?v=4470` (HTTP 200, 9016 bytes): actualmente usa `<div id="tab1" class="tab_content">` con etiquetas planas `<br />`, `<img>`, `<a>` y `<span>` internas (1 apertura `<div id="tab1"...>` antes de `<table>`/`report.php`), por lo que la estructura remota coincide con el contrato probado y el parser queda igualmente blindado ante cualquier variación con `<div>` anidados.
+
+2) AUDITORÍA COMPLETA DE TODOS LOS LLAMADORES DE `is_mega_mkv_url()` Y `is_pastesmkv_url()` (SECCIÓN 88.5)
+- Búsqueda exhaustiva (`grep -rnE "is_mega_mkv_url|is_pastesmkv_url" bot_source/telegram-bot/ --include='*.py'`): todos los llamadores fuera de tests son:
+  * `core/mega_mkv.py:306` (`is_mega_mkv_series_url`) y `core/mega_mkv.py:319` (`parse_mega_mkv_catalog_route`): excluyen explícitamente cualquier paste (`or is_pastesmkv_url(url)` -> devuelve `False` / `None`), evitando falsos positivos en enlaces `mkv-pastes.com` y `pastesmkv.xyz`.
+  * `core/mega_mkv.py:1587` (`fetch_mega_mkv_post`): entrada unificada que enruta `is_pastesmkv_url(clean_in)` al flujo `direct_paste` (Caso 1, `línea 1678`).
+  * `core/mega_mkv.py:2465-2470` (`extract_mega_mkv_series_catalog`), llamado desde `core/series_extractor.py:1198` y `core/live_monitor.py:196`: delega en `fetch_mega_mkv_post()`; si el paste es de episodios (`<ol class="count">`) construye catálogo de serie y, si es de película (`not post.episodes`), devuelve `None` sin efectos colaterales.
+  * `core/live_monitor.py:307` (`source_site`), `core/queue_manager.py:3325` (`is_mmkv_retry`), `sites/mega_mkv/handler.py:25` (`MegaMkvHandler.matches`), `core/uploader.py:2230, 4092, 4093` (`probe_url_info` / `download_from_url`) y `handlers/user_handlers.py:2930, 3015, 3102, 3489, 3611, 3624, 6060` (catálogo, metadatos, selección de servidores, tarjeta ficha y reintentos): en todos los casos el paste directo debe tratarse como fuente Mega-MKV coherente con `pastesmkv.xyz`.
+
+3) PRUEBA NUEVA Y VERIFICACIÓN TRAS EL CAMBIO
+- Añadido `test_legacy_tab1_nested_divs_no_truncation` (`bot_source/telegram-bot/tests/test_mega_mkv.py:1194-1231`): cubre `#tab1.tab_content` con múltiples `<div>` anidados (`notice` -> `notice-inner`, `<div class="self-spacer" />`, `mirror-group` -> `mirror-row`) + trampa externa en `.header` y `.footer` (hosts reales `gofile.io` / `pixeldrain.com`), y también la variante solo con `id="tab1"` anidado. Este caso habría fallado contra la versión regex de `2b2fec0`.
+- Ejecutado tras la última edición (`webapp_dist/`, `webapp_staging/` y `handlers/admin_handlers.py` sin cambios):
+  * `python3.11 -m compileall -q bot_source/telegram-bot/core/mega_mkv.py bot_source/telegram-bot/core/uploader.py bot_source/telegram-bot/handlers/user_handlers.py bot_source/telegram-bot/tests/test_mega_mkv.py` -> OK (salida 0).
+  * `python3.11 -m unittest -v bot_source/telegram-bot/tests/test_mega_mkv.py bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py bot_source/telegram-bot/tests/test_search_pagination_all.py` -> **31/31 tests OK** en 8.569s (16 en `test_mega_mkv.py`).
+  * Análisis AST en `core/mega_mkv.py` y `tests/test_mega_mkv.py`: `missing=[]` en ambos archivos.
+- Límites honestos: en este entorno local siguen ausentes `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp` y `pyflakes` (tests con stubs/mocks locales). Queda pendiente la validación final en el VPS real con una ficha legacy (`Land Shark`) y una moderna (`Doctor Doom`).
+================================================================================

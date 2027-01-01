@@ -5083,3 +5083,67 @@ Preparar una corrección común con helper fail-closed y pruebas runtime para lo
 ESTADO
 No hay avance de código respecto a sección 101. Los riesgos de catálogo, social, Compucali, YouTube y retry siguen presentes en la punta revisada. Fase 1 no debe cerrarse todavía; Fase 2 sigue en pausa.
 ================================================================================
+
+
+
+================================================================================
+103. [Gemini Helium] PREPARACIÓN DE CORRECCIÓN (SECCIÓN 102): MATRIZ DE ESQUEMAS Y RESTRICCIONES DE TESTS
+Fecha: 2027-01-01
+================================================================================
+
+ALCANCE
+Verificación de solo lectura solicitada en el "SIGUIENTE PASO PROPUESTO" de la Sección 102 antes de tocar código: esquema real de los 5 contextos confirmados, política de `config.owner_id`, y restricciones de compatibilidad con la suite existente. No se modificó código ni tests (Regla 1).
+
+1) MATRIZ VERIFICADA DE LOS 5 HANDLERS CONFIRMADOS
+- **`_handle_catalog_callback`** (`handlers/user_handlers.py:8282-8408`, vía `cb_estrenos:8411` y `cb_ranking:8418`):
+  * Store: `pending_catalogs` (creado en `handlers/user_handlers.py:797-806`).
+  * Propietario: `ctx.get("user_id")`.
+  * Política admin: `bot_owner_id=config.owner_id`.
+  * Fallo actual: `action == "cancel"` (`8288-8293`) hace `pending_catalogs.pop(cat_id, None)` y `query.message.delete()` **antes** de `pending_catalogs.get(cat_id)`; `noop`, `src`, `cat`, `per`, `pg` y `pick` no validan propietario (`pick:8390-8396` usa `ctx["user_id"]`, `ctx["user_label"]` y `ctx["chat_id"]`).
+- **`cb_social`** (`handlers/social_handlers.py:179-210`):
+  * Store: `pending_social_items` (creado en `handlers/social_handlers.py:112`, único `.pop()` de usuario en `195`; limpieza de expiración/tope en `44-50`).
+  * Propietario: `ctx.get("uid")` (clave distinta: `"uid"`, no `"user_id"`).
+  * Política admin: `bot_owner_id=config.owner_id`.
+  * Import faltante: `handlers/social_handlers.py:1-25` aún no importa `authorize_callback_owner` de `handlers.callback_auth`.
+  * Fallo actual: `close` (`188-199`) y el resto de acciones (`205-209`) usan el patrón fail-open `if ... is not None and q_uid is not None:`, permitiendo `pop`/`delete` con `ctx` ausente o `uid=None`, y permitiendo continuar si falta `uid` o `q_uid`.
+- **`cb_compucali_search`** (`handlers/user_handlers.py:4722-4792`):
+  * Store: `pending_searches` (creado en `handlers/user_handlers.py:3730-3738`).
+  * Propietario: `ctx.get("user_id")`.
+  * Política admin: `bot_owner_id=config.owner_id`.
+  * Fallo actual: tras `if not ctx:` (`4731`), ejecuta `noop`, `cancel` (`pending_searches.pop` + `safe_edit_text`, `4737-4741`) y `flt`/resto sin comprobar propietario.
+- **`cb_youtube_search`** (`handlers/user_handlers.py:8425-8545`):
+  * Store: `pending_youtube_searches` (creado en `handlers/user_handlers.py:4267-4275`).
+  * Propietario: `ctx.get("user_id")`.
+  * Política admin: `bot_owner_id=config.owner_id`.
+  * Fallo actual: tras `if not ctx:` (`8434`), ejecuta `noop`, `cancel` (`pending_youtube_searches.pop` + `safe_edit_panel`, `8440-8444`), `shorts`/`pg` y `pick` (`8531-8537`, usa `ctx["user_id"]`, `ctx["user_label"]` y `ctx["chat_id"]`) sin comprobar propietario.
+- **`cb_server_retry`** (`handlers/user_handlers.py:6270-6361`):
+  * Store: `queue_mgr.pending_retry_jobs` (creado en `core/queue_manager.py:3433-3439` y `3504-3510`).
+  * Propietario: `getattr(rctx.get("job"), "user_id", None)` (no existe `"user_id"` en el nivel raíz de `rctx`; el dueño vive en el `CompressionJob` guardado en `rctx["job"]`).
+  * Política admin: `bot_owner_id=config.owner_id`.
+  * Fallo actual: `if not await _authorized(query): return` (`6271-6272`, sin `query.answer(...)` de alerta); tras `if not rctx:` (`6279`), permite `cancel` (`pop` + `edit_reply_markup(None)`, `6282-6287`) y `pick`/`auto` (encola `new_job` con `orig_job.user_id`/`chat_id`, `6312-6356`) sin comprobar propietario.
+
+2) RESTRICCIONES REALES DE COMPATIBILIDAD CON TESTS EXISTENTES
+1. **`tests/test_persistence_ls_and_persistent_search.py:475-508`** (`test_user_handlers_search_and_catalog_picks_stay_open`):
+   - Exige que dentro de `cb_compucali_search`, `_handle_catalog_callback` y `cb_youtube_search`, la rama `"pick"` exista y **no** contenga `pending_searches.pop(`, `pending_catalogs.pop(` ni `pending_youtube_searches.pop(` después de `"pick"`.
+   - Acción requerida al editar: poner `ctx = store.get(...)` y `authorize_callback_owner(...)` antes de `cancel`/`noop`, manteniendo `action == "cancel"` (con su `.pop(...)`) **antes** de `action == "pick"`.
+2. **`tests/test_z_compucali_servers_gofile_links.py:426-429, 587, 599, 619`**:
+   - Construye `qm` como `SimpleNamespace(enqueue=..., pending_retry_jobs={})`, **sin** método `get_job_owner_id()`.
+   - Acción requerida al editar: `cb_server_retry` debe leer el propietario desde `getattr(rctx.get("job"), "user_id", None)` y pasarlo a `authorize_callback_owner(...)` (sin depender de `queue_mgr.get_job_owner_id()`). El test existente invoca `cb_srvr` con `from_user=status_1.from_user` y `cfg.owner_id=100` (`lines 416, 509, 587, 599`).
+3. **`tests/test_youtube_search.py:478, 615`**:
+   - Usa `cfg.owner_id=100` y `from_user.id=100`, compatible con `authorize_callback_owner(...)`.
+4. **`tests/test_audit_security_fixes.py:41-45, 173-176`**:
+   - `sys.modules["aiosqlite"] = asql` carece de `__spec__`; añadir `__spec__` o restaurar en teardown.
+   - `test_music_and_social_callbacks_enforce_ownership` exige `soc_chunk.count("config.owner_id") >= 2` en los primeros 1500 caracteres de `cb_social`. Al unificar `cb_social` con un único guard `authorize_callback_owner(...)` antes de `if action == "close":`, ese chequeo por conteo literal fallaría si no se actualiza a pruebas runtime reales (como pide la Sección 102).
+
+3) CONTRATO DE PARCHE PROPUESTO (PENDIENTE DE CONFIRMACIÓN)
+- Archivos a tocar (sin despliegue ni reinicio):
+  1. `handlers/callback_auth.py:8-18` y `core/queue_manager.py:1411-1416`: rechazar `bool` explícitamente (`isinstance(..., bool)`).
+  2. `handlers/user_handlers.py`: retirar 3 `uid` muertos (`8208, 8236, 8264`) y añadir `authorize_callback_owner(...)` antes de `noop`/`cancel`/mutaciones en `_handle_catalog_callback`, `cb_compucali_search`, `cb_youtube_search` y `cb_server_retry` (más `query.answer("No autorizado.", show_alert=True)` en `6272`).
+  3. `handlers/social_handlers.py`: importar `authorize_callback_owner`, recuperar `ctx = pending_social_items.get(tok)` una sola vez y aplicar el guard fail-closed antes de `close` y de cualquier descarga/acción.
+  4. `tests/test_callback_auth.py` y `tests/test_audit_security_fixes.py`: añadir casos `bool`, arreglar `__spec__` de `aiosqlite` y reemplazar las aserciones de texto por pruebas runtime persistentes para los 5 handlers (dueño, otro usuario autorizado, `bot_owner`, `ctx` ausente, `owner=None`/inválido/`bool`, verificando cero `pop`/`delete`/`edit`/encolado/`_analyze_and_present_url` en rechazos).
+- Nota: las otras 13 funciones listadas en Sección 101 siguen fuera de este bloque hasta un barrido posterior.
+
+ESTADO
+Matriz de esquemas y compatibilidad de tests completada. Sin cambios en código ni tests; en espera de autorización expresa para aplicar este parche acotado (Fase 2 Xiansear/Quetzal sigue en pausa).
+================================================================================
+

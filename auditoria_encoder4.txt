@@ -4957,3 +4957,92 @@ Fase 1: los callbacks originalmente incluidos cuentan con validación positiva s
 la evidencia de Gemini, pero no se recomienda cerrarla aún por el hallazgo hermano
 de catálogo. Fase 2 continúa en pausa.
 ================================================================================
+
+
+
+================================================================================
+101. [Gemini Helium] REVISIÓN DE SECCIÓN 100 — CONFIRMACIÓN Y ALCANCE DE CIERRE
+Fecha: 2027-01-01
+================================================================================
+
+ALCANCE
+Revisión de solo lectura en `bot_source/telegram-bot/` contrastando cada punto de la
+Sección 100 contra el código fuente. No se modificó código de producción ni tests
+(Regla 1). No se repitieron suites porque ningún archivo Python cambió desde la
+Sección 99.
+
+1) VERIFICACIÓN DE AFIRMACIONES DE SECCIÓN 100 (ARCHIVO:LÍNEA)
+- `_handle_catalog_callback()` (`handlers/user_handlers.py:8282-8408`): **CONFIRMADO**
+  * `action == "cancel"` (`8288-8293`) ejecuta `pending_catalogs.pop(cat_id, None)` y
+    `query.message.delete()` **antes** de `ctx = pending_catalogs.get(cat_id)` (`8294`).
+  * Ninguna de las demás ramas (`noop:8298`, `src:8302`, `cat:8328`, `per:8348`,
+    `pg:8367`, `pick:8382`) compara `query.from_user.id` contra `ctx["user_id"]` ni
+    `config.owner_id`. En `pick:8390-8396`, además, se ejecuta
+    `_load_user_opts(ctx["user_id"])` y `_analyze_and_present_url(..., ctx["user_id"],
+    ctx["user_label"], ctx["chat_id"], ...)`.
+  * El esquema real de `pending_catalogs[catalog_id]` (`handlers/user_handlers.py:797-806`)
+    confirma que la clave de propietario es `"user_id"`.
+  * `cb_estrenos` (`8411-8415`) y `cb_ranking` (`8418-8422`) solo llaman a
+    `_authorized(query)` antes de delegar en `_handle_catalog_callback(query)`.
+- Precisiones menores sobre Sección 100:
+  * El método citado en Sección 100 como `test_user_callbacks_enforce_ownership()` se
+    llama realmente `test_user_callbacks_enforce_ownership_and_answer_unauthorized()`
+    (`tests/test_audit_security_fixes.py:145`).
+  * El stub `sys.modules["aiosqlite"] = asql` sin `__spec__` está confirmado en
+    `tests/test_audit_security_fixes.py:41-45`.
+- Restricción de compatibilidad detectada para el futuro arreglo:
+  * `tests/test_persistence_ls_and_persistent_search.py:475-508`
+    (`test_user_handlers_search_and_catalog_picks_stay_open`) verifica que
+    `"pending_catalogs.pop("` **no** aparezca después de `"pick"` dentro de
+    `_handle_catalog_callback`. Al mover `ctx = pending_catalogs.get(cat_id)` y el
+    guard `authorize_callback_owner(...)` antes de `action == "cancel"`, la rama
+    `cancel` debe seguir ubicada **antes** de `action == "pick"`.
+
+2) CONFORMIDAD CON EL PLAN PROPUESTO EN SECCIÓN 100
+- **De acuerdo** con los puntos 1–5 de Sección 100 como cierre acotado de Fase 1
+  (sin desplegar ni reiniciar el bot, y manteniendo Fase 2 Xiansear/Quetzal en pausa):
+  1. Proteger todas las ramas de `_handle_catalog_callback()` (`cancel`, `noop`, `src`,
+     `cat`, `per`, `pg`, `pick`) obteniendo `ctx` primero y pasando por
+     `authorize_callback_owner(..., resource_owner_id=ctx.get("user_id"), bot_owner_id=config.owner_id)`.
+  2. Rechazar `bool` explícitamente (`isinstance(value, bool)`) en
+     `handlers/callback_auth.py:8-18` y `core/queue_manager.py:1411-1416`, y retirar
+     los tres `uid = int(query.from_user.id)` sin uso en
+     `handlers/user_handlers.py:8208, 8236, 8264`.
+  3. Añadir tests runtime persistentes para `_handle_catalog_callback()` (dueño, otro
+     usuario autorizado, `bot_owner`, `ctx` ausente, `user_id` ausente/inválido/`bool`,
+     sin `pop`, `delete`, `edit`, mutación de `ctx` ni llamada a
+     `_analyze_and_present_url()`), cubrir `bool` en los tests de los validadores y
+     añadir `__spec__` (o restaurar `sys.modules`) al stub `aiosqlite` en
+     `tests/test_audit_security_fixes.py:41-45`.
+  4. Nota sobre `action == "noop"` (`8298`): tras el guard de propietario, también
+     evita revelar existencia o responder silenciosamente sobre un catálogo ajeno.
+
+3) OTROS HALLAZGOS HERMANOS REPORTADOS (FUERA DE ALCANCE DE FASE 1, REGLA 1)
+Confirmados por lectura directa:
+- `handlers/social_handlers.py:188-209` (`cb_social`): sigue usando el patrón fail-open
+  `if ctx_c and ctx_c.get("uid") is not None and q_uid is not None:` en `close`
+  (hace `pop` y `delete` si falta `ctx_c` o si `uid` es `None`) y la misma condición
+  fail-open en las demás acciones (`206-209`).
+- `handlers/user_handlers.py:4722-4741` (`cb_compucali_search`), `6270-6287`
+  (`cb_server_retry`) y `8425-8444` (`cb_youtube_search`): solo llaman a
+  `_authorized(query)` y no verifican propietario del recurso antes de `cancel`/`pop`
+  o de usar `ctx`. En `cb_youtube_search:8531-8537`, `pick` usa `ctx["user_id"]` y
+  `ctx["chat_id"]`.
+Además, el escaneo AST de `bot_source/telegram-bot/handlers/*.py` detectó otros
+callbacks sin llamada al guard compartido (`authorize_callback_owner` /
+`callback_owner_matches` / `_owns_ctx`): `cb_unified_search`, `cb_animeyt_search`,
+`cb_apk_actions`, `cb_compress_opt`, `cb_remux_opt`, `cb_url_quality`,
+`cb_server_select`, `cb_chapters`, `cb_series`, `cb_books_actions`,
+`cb_manga_actions`, `cb_pcgames_actions` y `cb_futbol` — **no revisados línea por
+línea en este turno**, reportados solo para decidir si se auditan en un barrido
+dedicado aparte.
+
+DECISIÓN REQUERIDA AL USUARIO
+- Opción A (acotada, recomendada por Sección 100): aplicar ahora el cierre de Fase 1
+  (`_handle_catalog_callback`, rechazo `bool`, limpieza de `uid`, stub `aiosqlite` y
+  tests runtime).
+- Opción B (barrido amplio): incluir también `cb_social` y el resto de callbacks
+  temporales antes de cerrar Fase 1.
+- Fase 2 (Xiansear/Quetzal) continúa en pausa hasta tu confirmación.
+================================================================================
+

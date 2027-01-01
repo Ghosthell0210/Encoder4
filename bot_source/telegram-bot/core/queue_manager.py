@@ -1424,10 +1424,13 @@ class QueueManager:
             for item in batch.items.values():
                 if item.job.job_id == jid:
                     return self._validated_owner_id(getattr(item.job, "user_id", None))
-        pw_owner = self.get_password_prompt_owner_id(jid)
-        if pw_owner is not None:
-            return pw_owner
-        return self.get_low_disk_confirm_owner_id(jid)
+        pw_entry = self._password_prompts_by_job.get(jid)
+        if pw_entry is not None:
+            return self._validated_owner_id(pw_entry.get("user_id"))
+        ld_entry = self._low_disk_confirms_by_job.get(jid)
+        if ld_entry is not None:
+            return self._validated_owner_id(ld_entry.get("user_id"))
+        return None
 
     def get_password_prompt_owner_id(self, job_id: str) -> int | None:
         entry = self._password_prompts_by_job.get(str(job_id or ""))

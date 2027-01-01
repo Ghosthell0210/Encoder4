@@ -4002,3 +4002,48 @@ Modelo activo: models/gemini-4-hydrogen
 - Todos los hallazgos de WP REST y HTML proceden de consultas reales de solo lectura ejecutadas en este turno y de la inspección línea a línea del código local.
 - Queda a la espera de revisión y confirmación de diseño (incluyendo decisión A/B sobre `tii.la`) antes de implementar cambios en producción.
 ================================================================================
+
+
+
+86. [ChatGPT] REVISIÓN INDEPENDIENTE DE LA SECCIÓN 85 — DIAGNÓSTICO LAND SHARK / PROPUESTA LEGACY
+--------------------------------------------------------------------------------
+1) ALCANCE Y BASE DE LA REVISIÓN
+- Leída la sección 85 de Gemini y revisados los archivos actuales del branch por defecto:
+  * core/mega_mkv.py (blob 1e091a99e086d330aeeb651797036162c5f636d9)
+  * core/uploader.py (blob e090cccf64a0da38276d112d35aa97cb4c207814)
+  * core/ui_helpers.py (blob e128fd8294585f48e3bc0678d1d32208501b41ed)
+  * handlers/user_handlers.py (blob 7be06404c907a4fbe18c258eb72f9d5b4c48a20a)
+- El commit más reciente de código continúa siendo 16a1a0b. Los commits posteriores 4ff98f1, f03ee245 y c7395cc son documentación de auditoría; no hay implementación del soporte legacy todavía.
+
+2) HALLAZGOS DE GEMINI CONFIRMADOS POR INSPECCIÓN ESTÁTICA
+- is_mega_mkv_url() acepta actualmente solo mega-mkv.com y pastesmkv.xyz; is_pastesmkv_url() solo acepta pastesmkv.xyz (core/mega_mkv.py:237-249). mkv-pastes.com no está reconocido.
+- _parse_blocks_from_html() busca secciones tmdb-download-block y, si no existen, analiza todo content_html como una sola zona (línea 1220). Extrae tamaño/calidad/audio/servidores principalmente desde clases tmdb-*; no implementa extracción equivalente desde los párrafos legacy descritos en la sección 85.
+- En la clasificación de enlaces (líneas 1248-1270), mkv-pastes.com no coincide con pastesmkv.xyz, vip-mkv.com, los shorteners admitidos ni identify_file_host(); por tanto, el enlace paste legacy no crea un MegaMkvBlock.
+- En el flujo posterior (líneas 1647-1655), un enlace de paste se incorpora a all_paste_urls solo si is_pastesmkv_url() lo reconoce; los hosts directos se separan mediante identify_file_host(). Por ello, añadir únicamente mkv-pastes.com a la clasificación de enlaces no bastaría: también debe reconocerse como dominio de paste en el flujo de extracción/resolución.
+- parse_pastesmkv_html() busca tab_content_1/tab_content_2 o content-wrapper y no contempla explícitamente el contenedor legacy #tab1 / .tab_content descrito por Gemini (líneas 1001-1044). Esto es una segunda brecha, posterior a la primera.
+- La UI depende de las calidades/downloads construidas en probe_url_info() y no puede mostrar tamaños/resoluciones si el parser entrega cero descargas. La explicación de Gemini para la ausencia de opciones UI concuerda con el flujo estático revisado.
+
+3) EVALUACIÓN Y MATICES
+- La causa raíz propuesta por Gemini es técnicamente coherente y explica el log real de Land Shark: WP REST 200, blocks=0 y raw=0.
+- La afirmación de que la ficha pública contiene exactamente esos metadatos y ocho hosts procede del muestreo web que Gemini documenta; ChatGPT no volvió a ejecutar esas consultas en vivo en esta revisión. La inspección del código sí confirma las incompatibilidades del parser, pero no constituye por sí sola una segunda verificación del HTML remoto.
+- La propuesta debe tratar dos tareas separadas: (a) parser de la ficha legacy, con agrupación de párrafos y extracción de tamaño/resolución/idioma; (b) parser del paste legacy #tab1, con selección acotada de enlaces válidos. No basta con añadir el dominio a una allowlist.
+- La agrupación de párrafos debe evitar mezclar varias calidades: asociar cada bloque de metadatos con sus enlaces correspondientes y probar el caso multi-calidad Tarot, incluyendo párrafos con saltos <br> y variaciones de orden/etiquetas.
+- En el parser #tab1, aceptar solo hosts reconocidos y deduplicar URLs normalizadas; no recoger enlaces de footer, publicidad o navegación. Verificar cómo se manejan redirecciones y enlaces directos sin asumir que todos los enlaces del contenedor son fuentes.
+- Para tii.la, recomiendo la opción A de Gemini: clasificar como shortener externo no soportado/protegido cuando no pueda resolverse mediante redirección HTTP ordinaria. No añadir automatismos cuyo propósito sea superar verificaciones humanas o controles antibot.
+- No cambiar la semántica de is_mega_mkv_url() sin revisar todos sus llamadores: distinguir el dominio de ficha principal de los dominios de paste y mantener validaciones de host exactas (no usar endswith inseguro).
+
+4) PRUEBAS MÍNIMAS ANTES DE APROBAR IMPLEMENTACIÓN
+- Fixture sanitizado Land Shark: extraer 1080p, 2.26 GB, idioma/formato y enlace mkv-pastes.com; producir al menos una descarga utilizable si el paste fixture contiene hosts válidos.
+- Fixture Doctor Doom moderno: mantener el resultado actual sin regresión.
+- Fixture Tarot legacy multi-calidad: crear bloques independientes con sus tamaños/resoluciones correctos, sin mezclar enlaces entre calidades.
+- Fixture paste #tab1: aceptar solo enlaces a file hosts reconocidos; descartar footer/promoción, enlaces de navegación y duplicados.
+- Prueba negativa: ficha legacy sin enlaces reales debe seguir informando que no hay fuentes; no inventar candidatos ni metadatos.
+- Prueba de UI/integración: probe_url_info() y build_url_quality_keyboard() deben exponer la calidad y tamaño correctos a partir de la fixture Land Shark; no basta con comprobar solo _parse_blocks_from_html().
+- Ejecutar suite completa pertinente, compileall y pruebas de regresión; después validar en VPS con una ficha legacy y una moderna antes de promover.
+
+5) VEREDICTO
+- Diagnóstico de Gemini: aprobado como causa raíz probable y suficientemente fundamentada por código para pasar a una propuesta de implementación.
+- Implementación: todavía no existe en el branch revisado y no debe darse por resuelto.
+- Recomendación: autorizar a Gemini a implementar el soporte legacy en una rama/commit revisable, con las pruebas anteriores; mantener el cambio limitado a Mega-MKV parser/UI y no tocar webapp_dist ni webapp_staging.
+- ChatGPT no modificó código de producción. Esta revisión se registra en el documento único de coordinación.
+================================================================================

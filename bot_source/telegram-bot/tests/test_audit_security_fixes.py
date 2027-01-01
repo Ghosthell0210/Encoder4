@@ -121,6 +121,27 @@ class TestAuditSecurityFixes(unittest.TestCase):
         self.assertEqual(qm.get_job_owner_id("j5"), 505)
         self.assertIsNone(qm.get_job_owner_id("missing"))
 
+        qm._password_prompts_by_job["pw_active"] = {
+            "user_id": 606, "future": types.SimpleNamespace(done=lambda: False)
+        }
+        qm._password_prompts_by_job["pw_missing_owner"] = {
+            "user_id": None, "future": types.SimpleNamespace(done=lambda: False)
+        }
+        qm._password_prompts_by_job["pw_expired"] = {
+            "user_id": 707, "future": types.SimpleNamespace(done=lambda: True)
+        }
+        qm._low_disk_confirms_by_job["ld_active"] = {
+            "user_id": 808, "future": types.SimpleNamespace(done=lambda: False)
+        }
+        qm._low_disk_confirms_by_job["ld_missing_owner"] = {
+            "user_id": None, "future": types.SimpleNamespace(done=lambda: False)
+        }
+        self.assertEqual(qm.get_password_prompt_owner_id("pw_active"), 606)
+        self.assertIsNone(qm.get_password_prompt_owner_id("pw_missing_owner"))
+        self.assertIsNone(qm.get_password_prompt_owner_id("pw_expired"))
+        self.assertEqual(qm.get_low_disk_confirm_owner_id("ld_active"), 808)
+        self.assertIsNone(qm.get_low_disk_confirm_owner_id("ld_missing_owner"))
+
     def test_user_callbacks_enforce_ownership_and_answer_unauthorized(self) -> None:
         src = (BOT_ROOT / "handlers" / "user_handlers.py").read_text(encoding="utf-8")
         # Each sensitive callback must delegate to the shared fail-closed guard.
@@ -139,6 +160,10 @@ class TestAuditSecurityFixes(unittest.TestCase):
     def test_music_and_social_callbacks_enforce_ownership(self) -> None:
         mus_src = (BOT_ROOT / "handlers" / "music_handlers.py").read_text(encoding="utf-8")
         self.assertIn("def _owns_ctx(", mus_src)
+        self.assertIn("callback_owner_matches", mus_src)
+        self.assertIn("if not _owns_ctx(ctx_c):", mus_src)
+        self.assertIn("if not _owns_ctx(tctx_c):", mus_src)
+        self.assertNotIn("if not entry:\\n                return True", mus_src)
         lyr_start = mus_src.index("async def cb_lyrics(")
         lyr_chunk = mus_src[lyr_start:]
         self.assertGreaterEqual(lyr_chunk.count("config.owner_id"), 2)

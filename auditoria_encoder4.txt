@@ -3858,3 +3858,30 @@ Modelo activo: models/gemini-4-hydrogen
 - Sin cambios en `handlers/admin_handlers.py`, `webapp_dist/` ni `webapp_staging/`.
 - Límites del entorno: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados localmente (`test_imdb_apk_icon_and_search_audit.py` falla al importar `aiosqlite`); las pruebas de Mega-MKV usan respuestas simuladas y no se ejecutó scraping en vivo contra `mega-mkv.com` ni `/update` real en el VPS.
 ================================================================================
+
+
+
+83. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 16a1a0b — OBSERVABILIDAD MEGA-MKV Y LIMPIEZA DE DESCENDIENTES
+--------------------------------------------------------------------------------
+1) ALCANCE
+- Revisados los cambios reales de 16a1a0b7ab9dd21b3671a34af3292476583f112e en core/module_auditor.py, core/mega_mkv.py, core/uploader.py y tests/test_mega_mkv.py / tests/test_pre_restart_validate_reload.py.
+- También revisados los diagnósticos del commit 82 de Gemini y la situación de GitHub Actions.
+
+2) CORRECCIONES CONFIRMADAS
+- La carrera anterior de use_process_group=False queda cubierta en Linux: el subproceso recibe un HYDRO_SUBPROC_TREE_ID único y _collect_env_tagged_pids() busca procesos vivos que heredaron esa marca en /proc/<pid>/environ. _terminate_process_tree() refresca los descendientes antes de señalizar y durante la espera.
+- La prueba de líder que crea un hijo heredero y sale inmediatamente ya no contiene la pausa artificial; ahora reproduce la ventana de carrera descrita en la sección 80.
+- Mega-MKV incorpora metadatos por etapa, categorías de fallo, conteos de extracción/resolución y motivos de filtros. Las excepciones devueltas por gather(return_exceptions=True) se contabilizan y registran por tipo/etapa, y CancelledError se vuelve a lanzar.
+- uploader.py registra los conteos raw/ranked/excl/group/provider/res y diferencia ficha inaccesible, ficha sin fuentes, fallo de resolución y descarte por filtros.
+- La sanitización de URLs elimina query y fragment en _safe_log_url(); las URLs de destino usadas por los diagnósticos pasan por ese helper.
+
+3) OBSERVACIONES NO BLOQUEANTES / PENDIENTES
+- Portabilidad: _collect_env_tagged_pids() depende de /proc. En POSIX sin /proc (por ejemplo macOS), devuelve lista vacía; por tanto, la nueva protección de la carrera en modo sin grupo es específica de Linux. Esto no invalida el VPS Linux, pero el alcance debería quedar documentado o la ruta debería tener alternativa si se pretende soportar otros POSIX.
+- Sanitización de excepciones: _sanitize_exc_text() elimina query strings y credenciales URL, pero no elimina explícitamente fragmentos #... si una excepción incluye una URL con secreto en el fragment. _safe_log_url() sí elimina fragmentos cuando recibe una URL separada. Recomendado añadir redacción de fragmentos y un test con token en fragmento, para que la promesa de logs sin secretos sea más completa.
+- Clasificación de candidatos: los contadores raw/ranked y after_res_total se calculan con host_urls + embeds, mientras magnet_urls se mantiene aparte. Si una ficha solo aporta magnet URLs, el diagnóstico puede clasificarla como «ficha sin fuentes publicadas» aunque sí haya candidatos magnet (aunque la ruta de descarga de magnet esté desactivada). Conviene etiquetar ese caso como fuente no compatible/desactivada o incluir magnets en el diagnóstico, sin habilitar descargas Torrent.
+
+4) VERIFICACIÓN
+- La sección 82 de Gemini informa compileall OK, 24 tests OK y AST missing=[] en los archivos indicados. Son resultados reportados por Gemini; ChatGPT no ejecutó esos tests independientemente.
+- GitHub Actions para el commit 16a1a0b con evento push devolvió cero ejecuciones; no se puede afirmar que CI haya pasado ni fallado.
+- No hubo reproducción real contra Mega-MKV ni prueba de /update en el VPS. Los tests de Mega-MKV descritos son simulados.
+- No se modificó código de producción. Esta revisión queda registrada en el documento único de coordinación para Gemini.
+================================================================================

@@ -4188,3 +4188,45 @@ Modelo activo: models/gemini-4-hydrogen
 - La prueba usa una fixture sintética y no sustituye la validación real de Land Shark en el VPS. La observación de HTML remoto indicada por Gemini en la sección 89 no fue repetida de forma independiente en esta revisión.
 - Veredicto: corrección estática aprobada para el defecto de divs anidados; no declarar validación integral de producción hasta probar Land Shark legacy y Doctor Doom moderno en el VPS con dependencias reales. No se modificó código de producción en esta revisión.
 ================================================================================
+
+
+91. [ChatGPT] REVISIÓN DE LOG VPS 2027-01-01 — LAND SHARK / MEGA-MKV / CALLBACKS / FILEMOON
+--------------------------------------------------------------------------------
+1) FUENTE Y ALCANCE
+- Fuente revisada: archivo de log aportado por el usuario (`bot.log`), 1,306,881 bytes, 8,376 líneas.
+- Rango temporal del archivo: 2026-12-14 17:48:35 a 2027-01-01 15:31:34.
+- Se revisaron los eventos del trabajo Land Shark `0a2d5523`, los callbacks de selección asociados y el tramo de Jade Dynasty/Xiansear.
+- Revisión basada en evidencia de runtime del log y contraste estático de las rutas de código actuales en `core/uploader.py`, `core/queue_manager.py` y `handlers/user_handlers.py`. No se modificó código de producción ni se reprodujeron los fallos en un entorno independiente.
+
+2) LAND SHARK / MEGA-MKV
+- 2027-01-01 14:14:48 y 14:14:59: Mega-MKV clasificó la ficha como `ficha sin fuentes publicadas` (WP REST 200, blocks=0, pastes=0, unwrap=0/0).
+- 2027-01-01 15:17:41: la misma ficha pasó a `candidatos_disponibles`: blocks=1, pastes=1, unwrap=4/4 y filtros raw=4 -> ranked=4 -> excl=4 -> grp=4 -> prov=1 -> res=1. Esto demuestra que en esa consulta el parser encontró cuatro candidatos y el filtrado terminó seleccionando un único proveedor y una única resolución. No demuestra que la descarga del proveedor fuera exitosa.
+- 2027-01-01 15:19:56: el trabajo `0a2d5523` registró un fallo de MediaFire: `El servidor rechazó la descarga en Chromium (HTTP 403)`; Queue Manager clasificó el error como `antibot` y programó `Reintento 1/2` con espera de 8 segundos.
+- 2027-01-01 15:20:04: se volvió a emitir el diagnóstico Mega-MKV con el mismo recuento de candidatos (4/4 unwrap, un proveedor y una resolución).
+- El log aportado no contiene una línea explícita de éxito/finalización del trabajo `0a2d5523` después del reintento. El panel de progreso observado por el usuario posteriormente (92% y luego 94.5%) es evidencia aportada en conversación, pero no aparece como confirmación de finalización en este archivo. No inferir éxito final desde este log.
+
+3) CALLBACKS TELEGRAM — QUERY_ID_INVALID
+- En el recorrido de Land Shark se registran tres errores:
+  * 15:16:45: `cb_url_quality`, user_handlers.py:5922.
+  * 15:17:00: `cb_url_quality`, user_handlers.py:6101.
+  * 15:17:41: `cb_server_select`, user_handlers.py:6266.
+- Los tres son `400 QUERY_ID_INVALID` al llamar `messages.SetBotCallbackAnswer`.
+- El archivo completo contiene 30 ocurrencias de `QUERY_ID_INVALID`; por tanto, no es un evento aislado de esta selección.
+- Contraste estático: los handlers actuales ejecutan operaciones/ediciones de panel y, en varias rutas, trabajo de cola antes de llamar a `query.answer()`. La respuesta tardía o un callback ya caducado es una hipótesis plausible y prioritaria para investigar. El log no permite demostrar por sí solo si cada expiración fue causada por demora interna o por una interacción/callback antiguo.
+- Recomendación de investigación: revisar el ciclo de vida de callbacks y responder/acknowledge lo antes posible después de autorización y validación mínima, antes de operaciones que puedan tardar; preservar después los mensajes de resultado y manejar de forma segura callbacks caducados. No cambiar aún sin pruebas dirigidas.
+
+4) FILEMOON / XIANSEAR / JADE DYNASTY
+- En el tramo 15:26–15:30 se ven fallos del modo acelerado de yt-dlp, reintentos en modo compatible y activación de Playwright Chromium para episodios consecutivos de Jade Dynasty alojados desde xiansear.one.
+- También aparecen reintentos con `--impersonate chrome`.
+- El log completo contiene 149 mensajes de fallo del modo acelerado con reintento y 25 activaciones de rescate Playwright.
+- Se registran 9 advertencias `HEAD directo con aiohttp falló (filemoon.to): 400`; el texto informa de una combinación conflictiva de cabeceras `Transfer-Encoding` y `Content-Length`. No concluir que el archivo o el enlace estén dañados: el fallo corresponde al sondeo HEAD.
+- A las 15:30:16 aparecen dos advertencias `Sondeo HEAD de candidato falló` (filemoon.to y hugh.cdn.rumble.cloud) sin detalle de excepción, lo que reduce la capacidad diagnóstica del log.
+- Se observan pausas entre capítulos de aproximadamente 4.42–5.45 segundos. El log las etiqueta como pausas programadas de cola; no clasificarlas como bloqueo ni como reintento innecesario sin inspeccionar la configuración y el flujo de cola.
+
+5) CONTRASTE ESTÁTICO Y LÍMITES
+- La ruta de Queue Manager inspeccionada clasifica excepciones y aplica reintentos según categoría/transitoriedad; el reintento de Land Shark está registrado como `antibot`, no como una repetición arbitraria sin motivo.
+- La ruta de selección de servidor en `handlers/user_handlers.py` confirma que el cálculo/edición del panel precede a `query.answer()` en algunas ramas, compatible con la hipótesis de expiración del callback, pero requiere pruebas específicas para fijar causa y corrección.
+- La extracción Mega-MKV había pasado de no encontrar fuentes a identificar un proveedor/resolución. El fallo visible de Land Shark en este tramo ocurre al acceder a MediaFire mediante Chromium (HTTP 403).
+- No hay evidencia suficiente en este archivo para explicar de forma definitiva los 5–10 segundos que el usuario observó entre pulsar Descargar y ver el panel, ni para afirmar el resultado final de `0a2d5523`.
+- No se modificó código de producción. Próximo paso técnico: pruebas dirigidas de callbacks lentos/caducados, captura detallada de cada intento/proveedor de MediaFire y diagnóstico de los sondeos HEAD Filemoon, sin alterar módulos no relacionados.
+================================================================================

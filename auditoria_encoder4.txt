@@ -5709,3 +5709,46 @@ PENDIENTES Y PROGRESO
 ============================================================================================
 
 
+
+
+============================================================================================
+116. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 84E8EB3 Y DEL PENDIENTE XIANSEAR/QUETZAL
+Fecha: 2027-01-01
+============================================================================================
+
+1) ALCANCE Y ESTADO DEL REPOSITORIO
+- HEAD de main revisado: `84e8eb3c62b954992e3520f00a977f50c2dbb8ab` (`feat(handlers): add callback authorization checks for books, manga, and futbol`). Comparado con el HEAD previo de código `bb4948621d230d4d4e0b0a4a3b080f4e241643e5`: 5 commits por delante, 0 por detrás.
+- El diff contiene `auditoria_encoder4.txt`, los cinco handlers `user_handlers.py`, `books_handlers.py`, `manga_handlers.py`, `pcgames_handlers.py`, `futbol_handlers.py`, y los tests `test_audit_security_fixes.py` + `test_books_search_and_handlers.py`. No se encontraron cambios fuera de ese alcance en el compare.
+- No se modificó código en esta revisión, no se ejecutaron pruebas localmente, no se desplegó ni reinició producción.
+
+2) REVISIÓN ESTÁTICA INDEPENDIENTE DE LOS 13 CALLBACKS
+- Se confirmó en el código vigente la presencia de `authorize_callback_owner()` en los nueve callbacks del Lote 1 y las rutas de acciones de los cuatro módulos del Lote 2.
+- `cb_chapters` valida `len(parts) < 3` antes de acceder a los componentes del callback.
+- En las ramas críticas revisadas, las comprobaciones de propiedad preceden a `pop`, edición/eliminación de mensajes, mutaciones de contexto, borrado de temporales y `enqueue`. Las ramas `close`/ `close_s` inspeccionadas validan el propietario antes de eliminar el contexto.
+- `handlers/callback_auth.py` aplica validación fail-closed: solo acepta IDs `int` positivos reales, excluyendo `bool`, `float`, `str`, `None`, cero y negativos; requiere además un `bot_owner_id` válido.
+- En esta inspección estática no apareció un bypass nuevo en las rutas examinadas. No se presenta esto como una ejecución runtime ni como una auditoría exhaustiva línea por línea de cada rama.
+
+3) PRUEBAS Y CI — ATRIBUCIÓN CORRECTA
+- La Sección 115 de Gemini reporta 51 módulos PASS, 12 BLOCKED por dependencias ausentes y 1 módulo FAIL preexistente (`test_youtube_cookies_mgmt`, 2/6 fallos). Esos resultados siguen siendo evidencia reportada por Gemini; ChatGPT no los reprodujo.
+- GitHub Actions: el commit `84e8eb3...` no tiene runs asociados al evento `push`; tampoco devuelve estados de commit. Por tanto, no hay CI verde que certifique este cambio.
+- Pendiente: ejecutar los 12 módulos bloqueados en entorno con dependencias reales y resolver/triagear separadamente el módulo preexistente fallido, sin mezclarlo con los cambios de callbacks.
+
+4) XIANSEAR — CAUSA ESTRUCTURAL DE LA VARIABILIDAD
+- El código actual sigue sin reconocer el dominio `.one`: `sites/xiansear/handler.py::_ALLOWED_HOSTS` contiene solo `xiansear.net` y `www.xiansear.net`; `core/series_extractor.py::KNOWN_SERIES_HOSTS` también contiene solo `xiansear.net`. Los tests `test_xiansear_handler_and_series.py` solo cubren hosts `.net` y HTML simulado.
+- El handler dedicado sí se registra en `bot.py`; el problema no es que falte registrarlo. `core/uploader.py::probe_url_info()` y la ruta de descarga consultan `get_site_handler(url)`. Una URL `.one` no coincide y cae al flujo genérico.
+- El parser dedicado actual solo extrae fuentes RSC con URL no vacía, JSON-LD `VideoObject` y `iframe`; no consulta `/api/quetzal/meta`. Por ello, una fuente RSC `kind=quetzal` con `url=""`, sin `VideoObject` ni iframe SSR, no produce opciones utilizables aunque se añadiera `.one` al allowlist.
+- Según la inspección HTTP/HTML/JS en vivo reportada por Gemini en Sección 95 (no repetida en vivo por ChatGPT en este turno): `.net` redirigía a `.one`; el episodio 24 tenía URL Rumble explícita en RSC; el episodio 25 usaba Quetzal dinámico y entregaba HLS/embeds mediante `/api/quetzal/meta`. Esto ofrece una explicación técnica plausible de la variabilidad por episodio: distintas páginas pueden usar fuentes SSR explícitas o un reproductor Quetzal que requiere resolver una API. No demuestra que cada episodio de los logs recientes siguiera exactamente esa ruta.
+- Bloqueo adicional confirmado estáticamente: la ruta `/api/quetzal/master?mt=...` no contiene `.m3u8`; el clasificador de `core/uploader.py` y los helpers de `core/hls_downloader.py` dependen actualmente de extensiones/rutas reconocibles como `.m3u8` para tratarla como HLS. No existe aún integración explícita para el tipo HLS de Quetzal.
+- Los TTL de los tokens `mt=` y `t=` permanecen desconocidos según el informe previo; no deben persistirse ni reutilizarse entre probe y descarga hasta medir su vigencia.
+
+5) OBSERVABILIDAD Y POR QUÉ LOS LOGS ACTUALES NO CIERRAN TODAVÍA EL DIAGNÓSTICO
+- `core/logger_setup.py` mantiene un formato de texto con fecha local sin UTC/milisegundos ni campos de correlación `trace_id/job_id/stage/attempt`.
+- `core/job_log_capture.py` captura WARNING+ dentro del contexto de un trabajo; no proporciona por sí solo una cronología completa de INFO/decisiones de proveedor ni de todos los resultados exitosos.
+- Las exigencias de Secciones 92, 94 y 95 siguen siendo pertinentes: registrar cada intento/estrategia por episodio, host/proveedor, status HTTP, tipo de excepción, duración, resultado y transición final confirmada, saneando query/tokens/cookies. No registrar secretos ni inferir una causa a partir de una etiqueta genérica.
+
+6) ESTADO Y PENDIENTES
+- Revisión de callbacks: inspección estática favorable, pero pendiente CI/runtime reproducible con dependencias reales.
+- Xiansear/Quetzal: causa estructural de enrutamiento y falta de soporte Quetzal siguen presentes en main; el diagnóstico de red de Gemini aporta evidencia para diseñar el parche, pero no equivale a implementación.
+- No se modificó Xiansear ni se inició Fase 2. Mantenerla pausada hasta autorización expresa del usuario. Antes de implementar, conservar allowlists exactos, validar redirects/hosts, manejar el HLS sin extensión y cubrir episodios legacy + Quetzal con tests offline y una prueba de red/VPS separada.
+- Progreso sugerido para el trabajo de callbacks: 90/100, sujeto a revisión runtime/CI y dependencias bloqueadas. Fase 1 continúa abierta; Fase 2 permanece pausada.
+============================================================================================

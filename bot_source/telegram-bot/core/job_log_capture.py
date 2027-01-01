@@ -144,8 +144,8 @@ class JobIssueCollector:
             )
             for stale in files[max_files:]:
                 stale.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            logging.getLogger(__name__).warning("No se pudieron limpiar logs antiguos en %s: %s", job_logs_dir, exc)
         return report_path
 
 
@@ -163,8 +163,8 @@ def _is_benign_runtime_warning(source: str, levelno: int, message: str) -> bool:
         try:
             if int(m.group(1)) <= 10:
                 return True
-        except ValueError:
-            pass
+        except ValueError as exc:
+            sys.stderr.write(f"[job_log_capture] Warning parseando espera MTProto: {exc}\n")
     low_src = source.lower()
     low_msg = message.lower()
     if "hydrogram.session" in low_src and "waiting for" in low_msg and "second" in low_msg:

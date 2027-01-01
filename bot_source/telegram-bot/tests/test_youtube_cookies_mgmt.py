@@ -159,15 +159,22 @@ class TestYouTubeCookiesManagement(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(target.exists())
 
     def test_blocked_message_mentions_command_without_paths_or_tokens(self) -> None:
-        for raw in (
-            "Provided cookies are no longer valid",
-            "ERROR: https://example.com/v?token=TOPSECRET Sign in to confirm you're not a bot",
-            "Login required to view this video",
-        ):
-            msg = youtube_fallback.format_youtube_blocked_message(raw)
-            self.assertIn("/setytcookies", msg)
-            self.assertNotIn("data/youtube_cookies.txt", msg)
-            self.assertNotIn("TOPSECRET", msg)
+        expired_msg = youtube_fallback.format_youtube_blocked_message("Provided cookies are no longer valid")
+        self.assertIn("/setytcookies", expired_msg)
+        self.assertNotIn("data/youtube_cookies.txt", expired_msg)
+
+        challenge_msg = youtube_fallback.format_youtube_blocked_message(
+            "ERROR: https://example.com/v?token=TOPSECRET Sign in to confirm you're not a bot"
+        )
+        self.assertIn("no demuestra por sí solo que la IP esté bloqueada", challenge_msg)
+        self.assertNotIn("/setytcookies", challenge_msg)
+        self.assertNotIn("data/youtube_cookies.txt", challenge_msg)
+        self.assertNotIn("TOPSECRET", challenge_msg)
+
+        login_msg = youtube_fallback.format_youtube_blocked_message("Login required to view this video")
+        self.assertIn("verificación de edad o cuenta", login_msg)
+        self.assertNotIn("/setytcookies", login_msg)
+        self.assertNotIn("data/youtube_cookies.txt", login_msg)
 
     async def test_probe_url_info_tries_cookies_first_then_clean_cookieless_retry(self) -> None:
         calls: list[tuple[str | None, Path | None]] = []
@@ -245,7 +252,9 @@ class TestYouTubeCookiesManagement(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls[0], (None, ck_path))
         tail = calls[1 + len(uploader._YOUTUBE_FALLBACK_CLIENTS) :]
-        self.assertEqual(tail, [("android_vr", None), ("android_vr", None)])
+        # Comparación controlada sin cookies usa cliente por defecto (None);
+        # el reintento post-update usa android_vr sin cookies expiradas.
+        self.assertEqual(tail, [(None, None), ("android_vr", None)])
 
     def test_doctor_report_includes_youtube_cookies_status_redacted(self) -> None:
         doc = {

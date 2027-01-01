@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -28,8 +29,8 @@ class _HydrogramWaitFilter(logging.Filter):
             try:
                 if int(m.group(1)) <= 10:
                     return False
-            except ValueError:
-                pass
+            except ValueError as exc:
+                sys.stderr.write(f"[logger_setup] Warning parseando espera de Hydrogram: {exc}\n")
         return True
 
 

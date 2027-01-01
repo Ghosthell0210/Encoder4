@@ -793,6 +793,19 @@ class TestAuditSecurityFixes(unittest.TestCase):
                         self.assertNotIn(tok, stores[store_key], f"owner/admin should cancel {tok}")
                     self.assertFalse(temp_dir.exists(), "bot_owner cancel should remove owned temp_dir")
 
+                    # Verify _authorized(query) failures answer with show_alert=True (no silent return)
+                    db.is_authorized.return_value = False
+                    for fn, data in (
+                        (cb_opt, "opt:cancel:o1"),
+                        (cb_rmx, "rmx:cancel:r1"),
+                        (cb_urlq, "urlq:cancel:w1"),
+                        (cb_srv, "srv:cancel:w1"),
+                        (cb_chap, "chap:cancel:w1"),
+                    ):
+                        q_unauth = _FakeQuery(303, data)
+                        await fn(u_app, q_unauth)
+                        self.assertEqual(q_unauth.answers, [("No autorizado.", True)], f"{data} must alert on unauthorized")
+
             asyncio.run(_exercise())
         finally:
             sys.meta_path[:] = orig_meta

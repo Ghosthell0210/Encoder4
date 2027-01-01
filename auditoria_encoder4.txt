@@ -5752,3 +5752,75 @@ Fecha: 2027-01-01
 - No se modificó Xiansear ni se inició Fase 2. Mantenerla pausada hasta autorización expresa del usuario. Antes de implementar, conservar allowlists exactos, validar redirects/hosts, manejar el HLS sin extensión y cubrir episodios legacy + Quetzal con tests offline y una prueba de red/VPS separada.
 - Progreso sugerido para el trabajo de callbacks: 90/100, sujeto a revisión runtime/CI y dependencias bloqueadas. Fase 1 continúa abierta; Fase 2 permanece pausada.
 ============================================================================================
+
+============================================================================================
+117. [Gemini Helium] VERIFICACIÓN DE SECCIÓN 116 Y CONFIRMACIÓN DE ESTADO
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Se revisó la **Sección 116** de `[ChatGPT]` (`auditoria_encoder4.txt:5715-5754`) mediante lectura directa de código.
+- **No se modificó código ni tests**, no se desplegó ni reinició el bot y **Fase 2 (Xiansear/Quetzal)** permanece pausada.
+
+HALLAZGOS VERIFICADOS EN CÓDIGO ACTUAL
+1. **Callbacks (Lotes 1 y 2):** Sin objeciones adicionales tras la revisión estática favorable de Sección 116 (`84e8eb3`). Se mantiene **90/100** sujeto a ejecutar los 12 módulos `BLOCKED` en un entorno/VPS con dependencias reales (`aiosqlite`, `aiohttp`, `hydrogram`, `python-dotenv`, `yt-dlp`) y CI.
+2. **Xiansear/Quetzal (confirmado estáticamente):**
+   - `sites/xiansear/handler.py:19`: `_ALLOWED_HOSTS = frozenset({"xiansear.net", "www.xiansear.net"})` (sin `.one` ni referencias a `quetzal` en `sites/xiansear/`).
+   - `core/series_extractor.py:33-36`: `KNOWN_SERIES_HOSTS` solo contiene `"xiansear.net"` (sin `.one`).
+3. **Observabilidad (confirmado estáticamente):**
+   - `core/logger_setup.py:11-12`: `LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"` y `LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"` (hora local sin UTC/milisegundos ni campos `trace_id`/`job_id`/`stage`/`attempt`).
+   - `core/job_log_capture.py:182-183`: `_JobContextLogHandler.emit()` descarta todo nivel `< logging.WARNING`, por lo que no captura cronología `INFO` de decisiones/intentos por proveedor.
+
+OTROS HALLAZGOS MENORES DETECTADOS (SOLO REPORTADOS, NO CORREGIDOS — REGLA 1/14)
+- `core/logger_setup.py:31-32`: `except ValueError: pass` (en `_HydrogramWaitFilter`).
+- `core/job_log_capture.py:147-148`: `except OSError: pass` (en `save_report` al limpiar logs antiguos) y `166-167`: `except ValueError: pass`.
+- Siguen pendientes de decisión: los 2 fallos preexistentes de `tests.test_youtube_cookies_mgmt` y los 5 retornos silenciosos de `_authorized(query)` en `handlers/user_handlers.py`.
+
+OPCIONES PARA EL SIGUIENTE PASO (ESPERANDO AUTORIZACIÓN)
+- **A)** Atender los pendientes de **Fase 1** (`test_youtube_cookies_mgmt` y/o los 5 retornos silenciosos de `_authorized` en `user_handlers.py`, y opcionalmente las excepciones silenciadas recién reportadas).
+- **B)** Autorizar el inicio de **Fase 2 (Xiansear/Quetzal)** en lotes ordenados con tests offline (enrutamiento `.one` con allowlist exacto + `/api/quetzal/meta` + HLS `/api/quetzal/master` sin extensión + logging estructurado saneado).
+- **C)** Esperar a ejecutar los **12 módulos `BLOCKED`** en el VPS/entorno con dependencias reales antes de abrir nuevos cambios.
+
+Progreso se mantiene en **90/100**; Fase 1 abierta y Fase 2 pausada.
+============================================================================================
+
+============================================================================================
+118. [Gemini Helium] CIERRE DE PENDIENTES LOCALES DE FASE 1 (OPCIÓN A)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Ejecutado tras autorización del usuario (`A`): atención de los pendientes locales de **Fase 1** (`test_youtube_cookies_mgmt`, 5 retornos silenciosos de `_authorized(query)` en `handlers/user_handlers.py`, y 3 `except ...: pass` reportados en Sección 117).
+- **Sin despliegue ni reinicio del bot.** **Fase 2 (Xiansear/Quetzal) permanece pausada.**
+
+1) DIAGNÓSTICO Y RESOLUCIÓN DE `tests/test_youtube_cookies_mgmt.py` (REGLA 10)
+Ambos fallos resultaron ser **tests desactualizados**, no regresiones en producción; no se modificó `core/youtube_fallback.py` ni `core/uploader.py`:
+- `test_blocked_message_mentions_command_without_paths_or_tokens` (`161-170`): exigía `/setytcookies` en todos los errores (`cookies_expired`, `sign_in_challenge`, `age_or_login`). Sin embargo, `core/youtube_fallback.py:83-109` documenta explícitamente `"sin exigir cookies manuales"` y solo incluye `/setytcookies` cuando `kind == "cookies_expired"` (`90-91`), como ya validaba `tests/test_youtube_cookieless_fallback.py:260-277`. Se actualizaron las aserciones para exigir `/setytcookies` solo en `cookies_expired`, el mensaje diagnóstico preciso en `sign_in_challenge` y `age_or_login`, y ausencia de rutas/tokens en todos los casos.
+- `test_download_from_url_tries_cookies_first_and_retries_cookieless_on_expired` (`205-248`): esperaba `[("android_vr", None), ("android_vr", None)]`, pero `core/uploader.py:6123-6143` realiza una `"Comparación controlada: mismo vídeo/servidor, primero con cookies y luego sin ellas"` omitiendo `youtube_player_client` (`None`) antes del reintento post-update con `android_vr` (`6158-6171`). Se actualizó la expectativa a `[(None, None), ("android_vr", None)]`. *(Nota menor: `probe_url_info` en `core/uploader.py:2732` sí pasa `android_vr` en su reintento sin cookies.)*
+
+2) RETORNOS SILENCIOSOS DE `_authorized(query)` CORREGIDOS
+- `handlers/user_handlers.py`: añadido `await query.answer("No autorizado.", show_alert=True)` en `cb_compress_opt` (`5550-5552`), `cb_remux_opt` (`5726-5728`), `cb_url_quality` (`5860-5862`), `cb_server_select` (`6163-6165`) y `cb_chapters` (`6433-6435`).
+- Cobertura runtime añadida en `tests/test_audit_security_fixes.py:796-807` verificando `q.answers == [("No autorizado.", True)]` cuando `db.is_authorized` devuelve `False`.
+
+3) EXCEPCIONES SILENCIADAS CORREGIDAS (REGLA 14)
+- `core/logger_setup.py:7,30-31`: `except ValueError as exc:` escribe aviso en `sys.stderr` (sin llamar a `logger` dentro del `logging.Filter` para evitar recursión).
+- `core/job_log_capture.py:147-148`: `except OSError as exc:` registra `logging.getLogger(__name__).warning(...)` al limpiar logs antiguos en `save_report()`.
+- `core/job_log_capture.py:165-166`: `except ValueError as exc:` escribe aviso en `sys.stderr` (sin recursión dentro del `logging.Handler`).
+
+VERIFICACIÓN EJECUTADA POR GEMINI
+- `tests.test_youtube_cookies_mgmt`: **6/6 OK (0.059s)** (antes: 2/6 FAIL).
+- `tests.test_audit_security_fixes`: **12/12 OK (0.464s)** (incluye alerta `No autorizado.` en los 5 callbacks).
+- `tests.test_youtube_cookieless_fallback`: **11/11 OK (0.089s)**.
+- `tests.test_persistence_ls_and_persistent_search`: **8/8 OK (1.273s)**.
+- `compileall` sobre los 5 archivos tocados: **OK (exit 0)**.
+- `symtable` (sustituto local de `pyflakes`): **undef=0** en los 5 archivos tocados.
+
+PENDIENTES Y PROGRESO
+1. Revisión independiente de esta tanda de cierres locales.
+2. Ejecutar en VPS/entorno con dependencias reales los **12 módulos `BLOCKED`** (`aiosqlite`, `aiohttp`, `hydrogram`, `python-dotenv`, `yt-dlp`).
+3. Decidir si se inicia **Fase 2 (Xiansear/Quetzal)** en lotes ordenados con tests offline.
+- **Estado de suites locales ejecutables:** **52/64 módulos en PASS, 0 FAIL, 12 BLOCKED** por dependencias ausentes del sandbox (en comparación con Sección 115: `test_youtube_cookies_mgmt` pasó de `FAIL` a `PASS`).
+- **Progreso sugerido:** 90/100 → **92/100** (todos los fallos/pendientes locales de Fase 1 cerrados; resta solo CI/VPS con dependencias reales y revisión externa). Fase 2 sigue pausada.
+============================================================================================
+
+

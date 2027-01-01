@@ -5548,6 +5548,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^opt:"))
     async def cb_compress_opt(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) != 3:
@@ -5724,6 +5725,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^rmx:"))
     async def cb_remux_opt(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) < 3:
@@ -5858,6 +5860,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^urlq:"))
     async def cb_url_quality(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) < 3:
@@ -6161,6 +6164,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^srv:"))
     async def cb_server_select(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) < 3:
@@ -6431,6 +6435,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^chap:"))
     async def cb_chapters(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) < 3:

@@ -26,6 +26,7 @@ except ImportError:
     InputTextMessageContent = None  # type: ignore
 
 from config import BotConfig
+from handlers.callback_auth import authorize_callback_owner
 from core.archive_tools import (
     WorkspaceEntry,
     collect_candidate_archive_passwords,
@@ -8067,8 +8068,12 @@ def register_user_handlers(
             await query.answer("Carpeta expirada. Envía el enlace nuevamente.", show_alert=True)
             return
         ctx_owner = ctx.get("user_id")
-        if ctx_owner is not None and int(ctx_owner) != int(query.from_user.id) and int(query.from_user.id) != int(config.owner_id):
-            await query.answer("No tienes permiso para gestionar esta carpeta.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx_owner,
+            bot_owner_id=config.owner_id,
+            unauthorized_message="No tienes permiso para gestionar esta carpeta.",
+        ):
             return
 
         folder: HostFolder = ctx["folder"]
@@ -8202,8 +8207,14 @@ def register_user_handlers(
         _, act, job_id = parts
         uid = int(query.from_user.id)
         job_owner = queue_mgr.get_job_owner_id(job_id)
-        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
-            await query.answer("No tienes permiso para modificar este trabajo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=job_owner,
+            bot_owner_id=config.owner_id,
+            resource_exists=job_owner is not None,
+            expired_message="El trabajo ya no existe o expiró.",
+            unauthorized_message="No tienes permiso para modificar este trabajo.",
+        ):
             return
         if act == "cancel":
             ok = queue_mgr.cancel_job(job_id)
@@ -8223,9 +8234,15 @@ def register_user_handlers(
             return
         _, act, job_id = parts
         uid = int(query.from_user.id)
-        job_owner = queue_mgr.get_job_owner_id(job_id)
-        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
-            await query.answer("No tienes permiso para responder a este trabajo.", show_alert=True)
+        prompt_owner = queue_mgr.get_password_prompt_owner_id(job_id)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=prompt_owner,
+            bot_owner_id=config.owner_id,
+            resource_exists=prompt_owner is not None,
+            expired_message="La solicitud de contraseña expiró o ya no existe.",
+            unauthorized_message="No tienes permiso para responder a este trabajo.",
+        ):
             return
         if act == "skip":
             ok = queue_mgr.resolve_password_prompt_by_job(job_id, None)
@@ -8245,9 +8262,15 @@ def register_user_handlers(
             return
         _, act, job_id = parts
         uid = int(query.from_user.id)
-        job_owner = queue_mgr.get_job_owner_id(job_id)
-        if job_owner is not None and job_owner != uid and uid != int(config.owner_id):
-            await query.answer("No tienes permiso para confirmar este trabajo.", show_alert=True)
+        confirm_owner = queue_mgr.get_low_disk_confirm_owner_id(job_id)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=confirm_owner,
+            bot_owner_id=config.owner_id,
+            resource_exists=confirm_owner is not None,
+            expired_message="La confirmación expiró o ya no existe.",
+            unauthorized_message="No tienes permiso para confirmar este trabajo.",
+        ):
             return
         if act == "yes":
             ok = queue_mgr.resolve_low_disk_confirm_by_job(job_id, True)

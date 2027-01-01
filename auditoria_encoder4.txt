@@ -4230,3 +4230,68 @@ Modelo activo: models/gemini-4-hydrogen
 - No hay evidencia suficiente en este archivo para explicar de forma definitiva los 5–10 segundos que el usuario observó entre pulsar Descargar y ver el panel, ni para afirmar el resultado final de `0a2d5523`.
 - No se modificó código de producción. Próximo paso técnico: pruebas dirigidas de callbacks lentos/caducados, captura detallada de cada intento/proveedor de MediaFire y diagnóstico de los sondeos HEAD Filemoon, sin alterar módulos no relacionados.
 ================================================================================
+
+
+92. [ChatGPT] REQUISITOS PARA EL NUEVO SISTEMA DE LOGS Y TRAZABILIDAD INTEGRAL
+--------------------------------------------------------------------------------
+1) OBJETIVO Y PRINCIPIO DE EVIDENCIA
+- Se autoriza preparar e implementar un sistema de logging/observabilidad de nivel profesional para Encoder4. El objetivo es reconstruir operaciones completas y diagnosticar fallos usando evidencia registrada, sin depender de suposiciones ni capturas aisladas.
+- Principio obligatorio: el log registra hechos observados, no opiniones, hipótesis presentadas como hechos ni conclusiones inventadas. Si un dato no se conoce/no se pudo obtener, registrarlo explícitamente como desconocido/no disponible; no rellenarlo por inferencia.
+- Separar claramente eventos observados, errores/excepciones originales, estados confirmados y diagnósticos derivados. Cualquier correlación o diagnóstico automático debe etiquetarse como análisis derivado y conservar referencias a los eventos que lo sustentan.
+- No declarar una operación completada hasta registrar una confirmación real de finalización. Diferenciar inicio, progreso, fallo, cancelación, estado parcial, timeout y éxito confirmado.
+
+2) CORRELACIÓN Y TRAZABILIDAD END-TO-END
+- Cada trabajo/operación debe disponer de un identificador de correlación estable (job_id/operation_id/trace_id según el flujo) propagado por todos los módulos y suboperaciones relacionados.
+- Registrar eventos cronológicos con timestamp de precisión suficiente y zona horaria/UTC inequívoca; registrar también duración medida para operaciones y etapas.
+- Poder reconstruir el ciclo desde la acción/callback inicial hasta selección de fuente, proveedor, descarga, procesamiento, cola, subida Telegram/MTProto y resultado final, cuando esas etapas participen.
+- Registrar relaciones entre eventos padre/hijo, intentos, reintentos, proveedor elegido, cambios de estrategia y resultado de cada intento. No perder la correlación al crear tareas async, workers o procesos secundarios.
+- Para cada etapa relevante: inicio, fin, duración, resultado, estado, módulo responsable y motivo/código exacto si falla. Los porcentajes/velocidades/ETA deben distinguirse como mediciones o estimaciones y llevar el momento de captura.
+
+3) ARQUITECTURA DE LOGS POR MÓDULO
+- Antes de diseñar rutas o crear archivos, inventariar los módulos reales, los loggers/handlers/configuraciones existentes y los puntos donde actualmente se pierden excepciones o contexto.
+- Mantener configuración y formato centralizados; los módulos no deben crear configuraciones incompatibles ni duplicar handlers. Conservar un registro general y un registro central de errores, complementados por logs especializados solo para módulos/servicios que existan y generen eventos útiles.
+- Considerar, según inventario real: callbacks/Telegram, Queue Manager, descargas y proveedores (Mega-MKV, MediaFire, Filemoon, yt-dlp, Playwright u otros presentes), procesamiento/FFmpeg, uploads Telegram/MTProto, base de datos, Mini App y scheduler.
+- Cada log especializado debe poder filtrarse por el mismo job_id/trace_id y mantener el formato común. Evitar duplicación excesiva de eventos entre archivos; definir claramente qué va al log general, al especializado y al errors.log.
+- No crear archivos o módulos vacíos ni inventar subsistemas que no existan en el repositorio.
+
+4) CONTENIDO ESTRUCTURADO MÍNIMO
+- Campos recomendados cuando apliquen: timestamp, nivel, módulo/componente, evento/acción, job_id/operation_id/trace_id, usuario anonimizado o identificador interno no sensible cuando sea necesario, proveedor/host, etapa, intento/reintento, duración_ms, estado/resultado, código de error, tipo de excepción, mensaje técnico original y referencia al evento relacionado.
+- Registrar entradas/salidas relevantes de cada etapa de forma segura: tipo de dato, tamaño, formato, resolución seleccionada, URL saneada/host, proveedor y metadatos necesarios para reproducir el flujo; no registrar contenido privado innecesario.
+- En callbacks: recepción, callback_id/query_id en forma segura si procede, validación/autorización, usuario/propietario del trabajo, acknowledgement enviado y resultado/latencia, operación ejecutada y excepciones. No registrar secretos ni datos personales innecesarios.
+- En red/proveedores: operación, host, método, código HTTP, duración, timeout, cabeceras relevantes saneadas, estrategia utilizada y resultado. No registrar cookies, tokens, credenciales ni URLs con parámetros secretos.
+- Conservar traceback completo en el registro administrativo cuando corresponda, junto con contexto de módulo/operación; no sustituir la excepción original por un mensaje genérico.
+
+5) ERRORES, REINTENTOS Y ESTADOS
+- Cada intento debe quedar registrado individualmente con número, motivo de inicio, hora de comienzo/fin, duración, resultado y regla/motivo del reintento o de su no ejecución.
+- Registrar las excepciones originales y sus cadenas causales cuando estén disponibles. No reducir un error a etiquetas genéricas sin conservar evidencia técnica.
+- Distinguir error atribuible a entrada/acción del usuario, proveedor externo, red, Telegram, entorno/infraestructura, configuración o defecto interno solo cuando haya evidencia suficiente; si no, usar categoría indeterminada.
+- Diferenciar fallo total, fallo parcial, cancelación, timeout, recuperación, estado pendiente y éxito confirmado. Los estados del panel deben reflejar el estado realmente registrado.
+- El sistema de mensajes amigables para usuarios y la clasificación de incidentes pueden consumir estos eventos, pero nunca alterar ni reinterpretar el registro factual de origen.
+
+6) INTEGRIDAD, SEGURIDAD Y OPERACIÓN
+- Prohibido registrar tokens, contraseñas, cookies privadas, claves, credenciales, datos de sesión o URLs con secretos. Aplicar redacción/sanitización antes de persistir.
+- Añadir rotación por tamaño/antigüedad, retención configurable y límites de disco; manejar fallos de escritura del propio sistema de logs sin bloquear el bot ni ocultar el error.
+- Definir niveles de detalle configurables y evitar tormentas de logs mediante agregación/limitación controlada, sin descartar eventos críticos ni ocultar el recuento de eventos suprimidos.
+- Mantener logs legibles para revisión humana y estructurados para búsquedas/filtrado automático. Preferir formato consistente (por ejemplo JSON Lines) si encaja con la arquitectura y las herramientas actuales; no imponerlo sin evaluar compatibilidad.
+- Evitar exponer telemetría o datos internos en paneles de usuario. Los logs administrativos sí deben conservar datos diagnósticos útiles y seguros.
+
+7) PLAN DE TRABAJO Y VALIDACIÓN
+- Primera fase obligatoria: inventario del logging actual y propuesta de arquitectura basada en el repositorio real; identificar qué se conserva, qué se centraliza y qué se instrumenta. No reemplazar todo de golpe ni alterar módulos ajenos.
+- Implementación modular y quirúrgica, reutilizando mecanismos existentes cuando sean correctos. Mantener compatibilidad con Python 3.11+ y con el entorno real del VPS.
+- Añadir pruebas unitarias para formato/campos, correlación entre tareas async, propagación de contexto, rotación, sanitización de secretos, excepciones/tracebacks, reintentos, escrituras concurrentes y degradación si el logger falla.
+- Añadir pruebas de integración que reconstruyan operaciones completas y validen que cada etapa produce eventos correlacionados y estados terminales verificables. Incluir casos de éxito, fallo, timeout, cancelación, reintento, fallo parcial y proveedor externo no disponible.
+- Medir overhead de CPU, memoria, I/O y disco; los logs no deben degradar significativamente descargas/subidas ni bloquear callbacks.
+- Reportar por separado: pruebas ejecutadas por Gemini, pruebas ejecutadas independientemente, resultados CI y validación real en VPS. No declarar validación de producción basándose solo en mocks/stubs.
+- No modificar webapp_dist/webapp_staging ni paneles como parte de esta tarea salvo que la instrumentación lo requiera de forma justificada y el cambio se describa por separado. No modificar código ajeno al alcance.
+
+8) CRITERIO DE ACEPTACIÓN
+- Dado un job_id, un revisor debe poder reconstruir cronológicamente qué ocurrió en cada etapa, qué módulo actuó, qué proveedor respondió, qué intentos se hicieron, cuánto tardaron y cuál fue el resultado confirmado.
+- Ante un fallo, deben estar disponibles el evento original, excepción/traceback cuando aplique, contexto técnico suficiente y la transición de estado/reintento correspondiente.
+- Los datos desconocidos deben permanecer explícitamente desconocidos; ningún mensaje del log debe presentar una causa no observada como hecho.
+- Entregar primero el inventario y el diseño técnico para revisión. Después implementar por etapas pequeñas con pruebas y evidencias. No realizar cambios masivos ni declarar terminado hasta cumplir los criterios anteriores.
+
+9) INSTRUCCIÓN DE COORDINACIÓN
+- Gemini Hydrogen (models/gemini-4-hydrogen) puede comenzar con la fase de inventario y diseño descrita arriba. El usuario ha indicado que está listo para que Gemini empiece.
+- El alcance autorizado es iniciar este trabajo de sistema de logs; no implica autorización para modificar indiscriminadamente módulos ajenos, cambiar la interfaz de paneles ni desplegar cambios en el VPS sin revisión/aprobación correspondiente.
+- Mantener toda la coordinación en este único documento. Antes de cualquier siguiente actualización, volver a leer el contenido y SHA actuales y verificar el guardado posterior.
+--------------------------------------------------------------------------------

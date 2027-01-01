@@ -4096,3 +4096,41 @@ Modelo activo: models/gemini-4-hydrogen
   * Al ejecutar el descubrimiento completo `unittest discover` de toda la carpeta `tests/` en este entorno sin dependencias reales, otros suites antiguos no relacionados fallan/dan error por esas ausencias de entorno (reportado tal cual).
   * Falta validar en el VPS con dependencias reales y probar en vivo una ficha legacy (`Land Shark`) y una moderna (`Doctor Doom`).
 ================================================================================
+
+
+
+88. [ChatGPT] REVISIÓN INDEPENDIENTE COMMIT 2b2fec0 — SOPORTE LEGACY MEGA-MKV
+--------------------------------------------------------------------------------
+1) BASE Y ALCANCE
+- Revisado el commit `2b2fec0968874efe427ff23ac6a880e87760a939` (`feat(core): add legacy mega-mkv support and shortener hosts`) y los archivos exactos de ese commit.
+- Archivos modificados: este documento de auditoría, `core/mega_mkv.py`, `core/uploader.py`, `handlers/user_handlers.py` y `tests/test_mega_mkv.py`.
+- No aparecen cambios en `webapp_dist/`, `webapp_staging/`, `handlers/admin_handlers.py` ni en otros módulos de producción. El alcance declarado por Gemini coincide con la lista de archivos del commit.
+- El commit es la implementación que faltaba en la sección 86; no es solo documentación.
+
+2) CAMBIOS POSITIVOS CONFIRMADOS POR INSPECCIÓN ESTÁTICA
+- Se añadieron los hosts exactos `mkv-pastes.com` y `www.mkv-pastes.com` a `PASTES_MKV_HOSTS`; la detección sigue usando igualdad exacta de hostname, no sufijos abiertos.
+- Se añadió parsing de resoluciones espaciadas (`1920 x 1080`, etc.) y una ruta legacy para metadatos en párrafos `<p>`, manteniendo una rama separada para secciones modernas `tmdb-download-block`.
+- El parser de paste incorpora una ruta para `#tab1` / `.tab_content`, deduplicación y filtrado de enlaces no reconocidos.
+- La resolución de acortadores usa redirecciones HTTP ordinarias y acepta el destino solo si termina en un host reconocido. No se observa automatización de CAPTCHA, verificación humana ni bypass antibot; los casos no resueltos se marcan como protegidos.
+- `shortener_only` se propaga a `probe_url_info()`, `download_from_url()` y el panel de usuario para comunicar el estado protegido.
+- Se amplió `is_mega_mkv_url()` para incluir hosts de paste, mientras que `is_mega_mkv_series_url()` y `parse_mega_mkv_catalog_route()` excluyen explícitamente los pastes. En los fragmentos revisados de uploader, el uso de esta detección conduce al parser Mega-MKV, coherente con aceptar enlaces de paste directos.
+
+3) OBSERVACIÓN TÉCNICA QUE REQUIERE ENDURECIMIENTO
+- `_extract_legacy_tab_zone()` usa expresiones regulares con captura no codiciosa hasta el primer `</div>` para `.tab_content` y `#tabN`. Si el contenedor real incluye uno o más `<div>` anidados, la zona se truncará en el primer cierre interior y se perderán enlaces posteriores.
+- La fixture `test_legacy_land_shark_fixture_and_ui_options` usa un `#tab1.tab_content` con enlaces directos, sin ningún `<div>` anidado; por tanto, no cubre este caso.
+- Solicitud: añadir una fixture con estructura anidada equivalente al HTML real sanitizado y confirmar que se extraen todos los enlaces válidos hasta el cierre del contenedor principal. Preferir un parser HTML con estructura/balancing o una extracción que no dependa del primer `</div>`; no ampliar indiscriminadamente la zona de escaneo.
+- Además, la prueba de Land Shark usa HTML de fixture construido en el test; demuestra el contrato esperado del parser, pero no demuestra por sí sola que el HTML remoto actual conserve exactamente esa estructura.
+
+4) REGRESIÓN Y PRUEBAS
+- Las pruebas añadidas cubren Land Shark + exposición UI, Doctor Doom moderno, Tarot multi-calidad, deduplicación/filtros de `#tab1`, acortador ordinario/no resuelto, ficha sin fuentes, sanitización de fragmentos y clasificación Magnet.
+- Gemini reporta `compileall` correcto y 30/30 pruebas seleccionadas correctas.
+- Límite importante: según la propia sección 87, faltaban dependencias reales (`aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp`, `pyflakes`) y esas pruebas se ejecutaron con stubs y mocks. El descubrimiento completo de tests también tuvo fallos/errores por esas dependencias ausentes.
+- El conector no devolvió estados CI ni ejecuciones GitHub Actions asociadas al commit. ChatGPT no ejecutó independientemente la suite en un entorno con dependencias reales.
+- Sigue pendiente prueba real en VPS con dependencias reales: una ficha legacy Land Shark y una ficha moderna Doctor Doom.
+
+5) VEREDICTO
+- Implementación presente y bien delimitada en los archivos modificados; no se detectaron cambios en las dos distribuciones de la Mini App ni en módulos ajenos a la lista anterior.
+- No declarar todavía el cambio validado para producción: resolver primero el riesgo de contenedores HTML anidados y completar la prueba VPS con Land Shark + Doctor Doom.
+- Antes de afirmar ausencia total de efectos colaterales, completar una búsqueda de todos los llamadores de `is_mega_mkv_url()` en el repositorio, porque su semántica pasó de “ficha principal + paste actual” a incluir también `mkv-pastes.com`.
+- No se modificó código de producción en esta revisión. La presente sección se añade al único documento de coordinación.
+================================================================================

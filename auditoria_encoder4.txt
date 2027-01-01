@@ -4295,3 +4295,150 @@ Modelo activo: models/gemini-4-hydrogen
 - El alcance autorizado es iniciar este trabajo de sistema de logs; no implica autorización para modificar indiscriminadamente módulos ajenos, cambiar la interfaz de paneles ni desplegar cambios en el VPS sin revisión/aprobación correspondiente.
 - Mantener toda la coordinación en este único documento. Antes de cualquier siguiente actualización, volver a leer el contenido y SHA actuales y verificar el guardado posterior.
 --------------------------------------------------------------------------------
+
+
+93. [Gemini Hydrogen] INVENTARIO DE LOGGING ACTUAL Y PROPUESTA DE ARQUITECTURA DE TRAZABILIDAD INTEGRAL (SECCIÓN 92)
+--------------------------------------------------------------------------------
+1) ALCANCE, FASE ACTUAL Y REGLA DE COORDINACIÓN
+- Modelo activo: [Gemini Hydrogen].
+- Estado estricto de esta entrega: **Fase 1 exclusiva (inventario factual + diseño técnico para revisión)** conforme a las secciones 92.7–92.9.
+- **No se modificó ningún archivo de código fuente, test, `webapp_dist/` ni `webapp_staging/`** en esta fase. No se iniciará implementación hasta recibir aprobación y definición de los puntos abiertos de la sección 6.
+- Fuente del inventario: análisis AST e inspección directa sobre los **102 archivos `.py` productivos** de `bot_source/telegram-bot/` (excluyendo `tests/`), contrastados con los hallazgos de runtime del `bot.log` VPS registrados en la sección 91.
+
+2) INVENTARIO REAL DEL LOGGING ACTUAL EN EL REPOSITORIO
+A. Distribución real de loggers en el código (`102` archivos `.py` fuera de `tests/`):
+- **67 módulos** usan `logging.getLogger("hydrocompress.*")` (núcleo, descargadores, extractores y handlers).
+- **2 módulos** consultan/configuran directamente el logger raíz `logging.getLogger()`: `core/logger_setup.py` y `core/job_log_capture.py`.
+- **9 módulos** usan `logging.getLogger(__name__)` (quedan bajo `core.*` en lugar de `hydrocompress.*`):
+  * `core/live_monitor.py`, `core/resource_monitor.py`, `core/webapp_actions.py`, `core/webapp_api.py`, `core/webapp_auth.py`, `core/webapp_static.py`, `core/webapp_telegram.py`, `core/webapp_tls.py`, `core/webapp_tunnel.py`.
+- **24 archivos** no declaran logger propio:
+  * CLI/utilidades/entrada: `check_port.py`, `config.py`, `login_account.py`, `supervisor.py`.
+  * Núcleo puro o paquetes: `core/__init__.py`, `core/error_classify.py`, `core/media_probe.py`, `core/remux_planner.py`, `handlers/__init__.py`.
+  * Capa adaptadora de sitios (`sites/*`): `sites/__init__.py`, `sites/base.py`, `sites/registry.py`, `sites/animeflv/{__init__,handler}.py`, `sites/animeyt/{__init__,handler}.py`, `sites/compucalitv/{__init__,handler}.py`, `sites/gatonplayseries/{__init__,handler}.py`, `sites/mega_mkv/{__init__,handler}.py`, `sites/seriesdonghua/__init__.py`, `sites/xiansear/__init__.py`.
+
+B. Cuatro sistemas/archivos de persistencia actuales (solapamientos y brechas):
+1. **`data/bot.log`** (`bot.py:138-142, 274`, `core/logger_setup.py:11-79`):
+   - `bot.py:138` ejecuta `logging.basicConfig(...)` al importar el módulo y luego `bot.py:274` llama `setup_logging()`, que limpia los handlers raíz y monta `StreamHandler` + `RotatingFileHandler(5 MiB, backupCount=3)` a nivel `INFO`.
+   - Formato: `%(asctime)s | %(levelname)-7s | %(name)s | %(message)s` con fecha local (`%Y-%m-%d %H:%M:%S`), **sin zona horaria/UTC**, sin milisegundos y sin campos `trace_id`/`job_id`/`stage`/`attempt`.
+   - Filtro actual: `_HydrogramWaitFilter` (`core/logger_setup.py:17-33`) suprime `Waiting for <=10s` de Hydrogram; reduce a `WARNING` librerías externas (`hydrogram.*`, `aiosqlite`, `aiohttp.access`, `httpx`, `httpcore`, `urllib3`).
+   - **Brecha crítica:** `bot.log` **no tiene filtro de redacción al escribir**; la sanitización (`read_redacted_log_tail` en `core/incident_reporter.py:383-400`) solo ocurre al leer desde `/admin` (`handlers/admin_handlers.py:591-606, 833-869`) o `WebAppAPI` (`core/webapp_api.py:710-729`), dejando el archivo en disco dependiente de redacción ad-hoc en cada emisor.
+2. **`data/job_logs/job_<job_id>.log`** (`core/job_log_capture.py:14-248`, `core/queue_manager.py:2197, 3553-3576, 3588`):
+   - Usa `CURRENT_JOB_ID` (`ContextVar`) + `_JobContextLogHandler` instalado en root (`line 207`) filtrando **solo `WARNING+`** (`lines 182, 206`), con tope de `120` entradas, `40` pasos de procedimiento y retención máxima de `30` archivos (`save_report()`, línea 133).
+   - **Brechas críticas:**
+     * `start_job_capture(job.job_id)` solo se abre en `QueueManager._process_job()` (`core/queue_manager.py:2197`): no cubre callbacks (`cb_*`), `probe_url_info()`, búsquedas, scheduler/live_monitor ni operaciones directas fuera de cola.
+     * `save_report()` (`core/queue_manager.py:3553-3557`) **solo persiste el archivo cuando el trabajo cae en `except Exception` y `not is_missing_remote`**: los trabajos completados, cancelados (`lines 3233-3264`) o recuperados tras un reintento no dejan `job_<id>.log`.
+     * No captura eventos `INFO` de etapas, decisiones de proveedor ni duraciones.
+     * `JobIssueCollector.add()` (`lines 87-100`) y `build_report_text()` (`lines 113-127`) no aplican `redact_secrets` ni limpieza de `?query`/`#fragment` antes de guardar en disco o enviarlo al dueño.
+3. **`data/incidents.log` y tabla SQLite `agent_incidents`** (`core/incident_reporter.py:151-240, 325-381, 434+`, `core/self_healer.py:138-216`, `core/database.py:452-470, 2322-2405`, `supervisor.py:89-237`):
+   - JSON Lines rotativo (`RotatingFileHandler`, por defecto `2 MiB × 3` respaldos) + copia en BD (máx. 200 registros en `database.py:2349-2351`).
+   - Sí aplica `redact_secrets` y `redact_structure` con enmascarado de tokens env, `BOT_TOKEN`, proxies con credenciales, `Bearer`, sesiones MTProto, teléfonos y correos (`core/incident_reporter.py:151-204`), además de huella deduplicada (`build_incident_fingerprint()`, línea 222).
+   - **Brecha:** `redact_secrets()` **no limpia `?query` ni `#fragment` en URLs** (`_URL_QUERY_RE` solo se usa dentro de `_normalize_for_fingerprint()` en la línea 215), de modo que URLs con parámetros firmados o fragmentos (`#...`) pueden persistirse en `incidents.log` si llegan sin sanitización previa. Además, solo registra errores `ERROR+`/caídas de loop/crashes.
+4. **`data/error_logs/errors_YYYY-MM-DD.log`** (`core/error_dossier.py:1-407`):
+   - Archivo diario legible en español con dedup de 45s y retención de 14 días (`_DEFAULT_RETENTION_DAYS = 14`).
+   - `sanitize_error_text()` (`lines 123-132`) redacta secretos y sustituye `?query` por `?[REDACTED_QUERY]`, pero **omite `#fragment`** (`#...`).
+   - **Solapamiento observado:** `QueueManager` registra el dossier manualmente (`core/queue_manager.py:3295`) marcando `extra={"skip_error_dossier": True}` en su `logger.error` (`line 3289`) para que `_IncidentLogHandler` (`core/self_healer.py:192-209`) no duplique ese caso concreto; sin embargo, ambos mecanismos usan locks (`_DOSSIER_LOCK` vs `_INCIDENT_IO_LOCK`) y cachés de deduplicación independientes.
+
+C. Puntos observados donde se pierde evidencia o contexto (inventario exacto):
+- **Excepciones formateadas sin tipo ni cadena causal cuando `str(exc)` está vacío** (contraste con Sección 91.4):
+  * `core/uploader.py:754`: `logger.warning("HEAD directo con aiohttp falló (%s): %s", urlparse(url).hostname or "", head_exc)`
+  * `core/uploader.py:3648`: `logger.warning("Sondeo HEAD de candidato falló (%s): %s", urlparse(cand_url).hostname or "", probe_exc)`
+  * Ante `asyncio.TimeoutError()` / `TimeoutError()` u otros errores de `str(exc) == ""`, el log imprime dos puntos seguidos de vacío sin clase de excepción ni duración.
+- **Callbacks sin trazabilidad de latencia ni manejo/métrica de expiración** (contraste con Sección 91.3):
+  * En `handlers/user_handlers.py`, ejemplos observados directamente en las rutas de Sección 91 (`5920-5922`, `6092-6101`, `6259-6266`): se ejecutan `edit_reply_markup`, `safe_edit_panel` y `await queue_mgr.enqueue(job)` **antes** de `await query.answer(...)`, sin medir tiempo de autenticación/autorización, duración previa al `ack`, ni capturar específicamente `QUERY_ID_INVALID`.
+- **33 manejadores `except` amplios silenciados** (cuerpo de una sola línea `pass`/`continue`/`return` bajo `Exception`/`BaseException`/bare sin log ni warning):
+  * Red/proveedores/descargas: `core/animeyt.py:1014`, `core/compucalitv.py:1191`, `core/futbollibre.py:641`, `core/gofile_browser.py:123, 326`, `core/host_extractors.py:621`, `core/juegosdepcfull.py:151, 163, 193`, `core/mega_dl.py:172`, `core/music_tools.py:250`, `core/net_guard.py:135`, `core/social_downloader.py:283`, `core/uploader.py:797, 2873, 2945, 3294`, `core/web_sniffer.py:1005, 1007`.
+  * Archivos/medios/UI/BD/WebApp/handlers: `core/archive_tools.py:192, 266, 1070`, `core/database.py:103, 717`, `core/ffmpeg_bootstrap.py:952`, `core/media_probe.py:221`, `core/media_tools.py:428, 446`, `core/ui_helpers.py:2664`, `core/webapp_telegram.py:198`, `handlers/futbol_handlers.py:889, 1530`, `handlers/user_handlers.py:1059`.
+- **193 bloques `contextlib.suppress(Exception)`** (de 289 `suppress(...)` totales): aunque varios son limpieza de borrado o fallback UI benigno, varios envuelven operaciones de negocio o estado (`core/queue_manager.py:2187, 3244, 3259, 3428, 3578`, `handlers/user_handlers.py:5920, 6002, 6217`) donde un fallo queda oculto.
+- **26 llamadas `print()` fuera del logger rotativo** (código no-test): `check_port.py` (10), `supervisor.py` (7: líneas `115, 139, 151, 162, 166, 203, 221`), `login_account.py` (5), `config.py` (3: arranque interactivo `278, 279, 306`), `core/console_commands.py:27`.
+- **Subprocesos FFmpeg (`core/ffmpeg_engine.py:319-395`)**: solo conserva una cola en memoria de las últimas 40 líneas (`stderr_tail`) para construir `err_msg` cuando falla `returncode != 0`, sin registrar evento estructurado de inicio/fin/duración ni vincular el PID al evento del trabajo.
+
+3) ARQUITECTURA PROPUESTA (EVOLUCIÓN COMPATIBLE Y CENTRALIZADA)
+Principio rector: conservar las piezas sanas ya integradas en Telegram/Mini App (`bot.log`, `incidents.log`, `error_logs/errors_YYYY-MM-DD.log`, `job_logs/job_<job_id>.log`), centralizar el formato, contexto y sanitización en una capa única, y añadir un stream estructurado correlacionable sin crear módulos ficticios ni romper comandos existentes (`/logs`, `/logs hoy`, `/logs errdoc`, `WebAppAPI`).
+
+A. Mapa de decisiones: Qué se conserva, qué se centraliza y qué se añade/instrumenta
+1. **Se conserva (manteniendo compatibilidad de consumo):**
+   - `data/bot.log`: visor `/logs`, `/logs err`, `/logs file` y `GET /api/admin/logs`.
+   - `data/incidents.log` + SQLite `agent_incidents`: `SelfHealingSupervisor`, `supervisor.py` y pestaña diagnósticos de Mini App (`GET /api/admin/incidents`).
+   - `data/error_logs/errors_YYYY-MM-DD.log`: dossier legible `/logs hoy` y `/logs errdoc`.
+   - `data/job_logs/job_<job_id>.log`: reporte por trabajo y Auto-Log para el dueño en Telegram.
+2. **Se centraliza en infraestructura compartida:**
+   - **Sanitización única (`core/redact.py` o consolidación en `core/incident_reporter.py`):** función única `sanitize_log_text()` que combine `redact_secrets()` + máscara de `?query` (`?[REDACTED_QUERY]`) + máscara de `#fragment` (`#[REDACTED_FRAGMENT]`) + `redact_structure()`. Se adjunta como `logging.Filter` (`_SecretSanitizingFilter`) en **todos** los handlers de salida antes de persistir, cerrando el hueco actual de `bot.log`, `job_logs`, `incidents.log` (`#fragment`/`?query`) y `error_dossier.py` (`#fragment`).
+   - **Configuración única (`core/logger_setup.py`):** eliminar `logging.basicConfig()` de `bot.py:138-142` (dejando un handler temporal mínimo solo antes de `BotConfig` si fuese necesario) y centralizar todos los loggers bajo formato único y nivel configurable (`LOG_LEVEL`, por defecto `INFO`). Normalizar los `9` módulos con `getLogger(__name__)` o propagarlos desde root con etiqueta de componente normalizada.
+   - **Timestamps UTC inequívocos:** `bot.log` pasa a `YYYY-MM-DDTHH:MM:SS.mmmZ` (o variable `LOG_UTC=1` por defecto con sufijo `Z` explícito) y todos los eventos JSON llevan `ts_utc` (`datetime.now(timezone.utc).isoformat(timespec="milliseconds")`) más `elapsed_ms`/`duration_ms` medidos con `time.monotonic()`.
+   - **Formateo seguro de excepciones (`format_exc_brief(exc)`):** helper común que garantiza siempre `TypeName: detalle` (nunca vacío si `str(exc) == ""`, añadiendo `__cause__`/`__context__` si existen).
+   - **Anti-tormentas sin pérdida de evidencia crítica:** filtro/agregador controlado para mensajes repetidos de ruido no crítico (`_RepeatThrottleFilter`), que nunca descarta `ERROR`/`CRITICAL`, transiciones de estado ni cambios de etapa/proveedor, y registra un resumen periódico con el recuento exacto de repeticiones suprimidas (`suppressed_count`).
+3. **Se introduce como núcleo de trazabilidad:**
+   - **Propagación de contexto (`core/trace_context.py`, integrado con `core/job_log_capture.py`):**
+     * Estructura `TraceContext` en `contextvars.ContextVar` (heredada automáticamente por `asyncio.create_task()` en Python 3.11) con: `trace_id`, `parent_event_id`, `job_id`, `batch_id`, `op_kind` (`callback|command|probe|queue_job|batch|monitor|scheduler|webapp|system`), `actor_id_hash` (hash corto estable con salt del `user_id`, nunca PII/teléfono/username en logs técnicos, conservando autorización sin exponer datos privados innecesarios), `stage`, `provider`, `host`, `attempt`.
+     * Helpers explícitos para no perder correlación fuera de corutinas normales: `run_in_thread_with_trace()` para `asyncio.to_thread()`/`ThreadPoolExecutor` y paso explícito de contexto (`trace_id`/`job_id`) a colas internas, `CompressionJob`, callbacks persistidos y subprocesos (`ffmpeg`, `yt-dlp`, `module_auditor`).
+   - **Separación estricta de naturaleza del dato (`fact_kind`):**
+     * `observed`: evento real ocurrido (p. ej. `cb_received`, `http_response`, `ytdlp_attempt_end`, `ffmpeg_exit`). Cualquier campo no obtenido se emite explícitamente como `null` / `"unknown"`, nunca inferido.
+     * `state_transition`: transición verificada del ciclo de vida del trabajo/operación (`queued`, `cooldown_pause`, `downloading`, `retry_scheduled`, `probing`, `processing`, `uploading`, `delivered_telegram`, `delivered_direct_link`, `partial`, `cancelled`, `timed_out`, `failed`, `completed`). **Prohibido emitir `completed` sin confirmación efectiva** de envío MTProto o registro HTTP `/ls`.
+     * `error`: excepción original (`exc_type`, `exc_msg_sanitized`, `cause_chain`, `traceback_ref` o completo en administrativo), sin reemplazar por frases genéricas.
+     * `derived_diagnostic`: clasificación automática (`error_classify`, `classify_error_cause`, `IncidentReporter`) emitida **por separado** referenciando `source_event_ids` y nunca sobrescribiendo ni reescribiendo los eventos `observed`/`error` que le dieron origen.
+
+B. Diseño de archivos, rotación, concurrencia y degradación segura en `data/`
+1. **`data/bot.log` (Texto humano legible correlacionado):**
+   - `RotatingFileHandler` configurable (`LOG_BOT_MAX_MB=5`, `LOG_BOT_BACKUPS=5`).
+   - Línea enriquecida manteniendo compatibilidad con lectores actuales:
+     `2027-01-01T15:19:56.412Z | WARNING | hydrocompress.queue | [t=9f3a1c|j=0a2d5523|st=download|att=1|p=mediafire] Reintento 1/2 ...`
+   - Nota: conservar `" | LEVEL | "` para que los filtros existentes (`read_last_log_lines` en `core/logger_setup.py:93-95` y `_read_crash_context` en `supervisor.py:52-56`) sigan funcionando sin ruptura.
+2. **`data/events.jsonl` (Nuevo stream estructurado único JSON Lines):**
+   - `RotatingFileHandler` configurable (`LOG_EVENTS_MAX_MB=10`, `LOG_EVENTS_BACKUPS=5`).
+   - Esquema JSON mínimo consistente (campos nulos omitibles o `null` cuando no aplican):
+     `event_id`, `parent_event_id`, `ts_utc`, `level`, `fact_kind`, `component`, `event`, `trace_id`, `job_id`, `batch_id`, `op_kind`, `actor_hash`, `stage`, `provider`, `host`, `method`, `http_status`, `attempt`, `strategy`, `duration_ms`, `status`, `err_code`, `exc_type`, `msg`, `url_sanitized`, `meta` (`size_bytes`, `format`, `resolution`, `metric_kind: "measured"|"estimated"`).
+   - **Control de volumen / no spam:** los updates de progreso por cada tick de transferencia NO se vuelcan a `events.jsonl` (solo inicio, cambio de etapa, hitos configurables p. ej. cada 25% o 30s, y término con velocidad media medida).
+3. **`data/job_logs/job_<job_id>.log` (Trazabilidad completa por trabajo):**
+   - Evoluciona `JobIssueCollector` -> `JobTraceCollector`: captura hitos `INFO` clave (etapas, proveedor elegido, reintentos, estrategia, `ffmpeg`/`yt-dlp` start/exit, resultado final confirmado) además de todos los `WARNING+`.
+   - Cuota y retención configurables (`JOB_LOG_PERSIST_ALL=1` o configurable, `JOB_LOG_MAX_FILES=100`, `JOB_LOG_MAX_TOTAL_MB=50`) aplicando limpieza FIFO/antigüedad protegida ante `OSError`. La notificación Auto-Log al chat del dueño sigue activándose solo cuando haya errores/avisos accionables (sin spamear trabajos limpios).
+4. **`data/incidents.log` + `data/error_logs/errors_YYYY-MM-DD.log`:**
+   - Reciben `trace_id`, `job_id` y `source_event_id` para enlazar directamente un incidente o error del dossier con el evento original en `events.jsonl` / `bot.log`.
+5. **Escritura asíncrona no bloqueante y tolerancia a fallos de I/O:**
+   - En `bot.py` / `setup_logging()`, despachar escrituras pesadas a disco mediante `logging.handlers.QueueHandler` (en el hilo/event loop del bot) -> `QueueListener` (hilo dedicado en segundo plano) con cola acotada (p. ej. `maxsize=4096`): nunca bloquea callbacks de Telegram ni descargas esperando fsync/rotación. Si la cola se llena, prioriza descartar `DEBUG`/`INFO` ruidosos antes que `WARNING`/`ERROR` y registra el conteo real de eventos descartados; si `RotatingFileHandler.emit` falla por `OSError` (disco lleno/permisos), captura en el handler, escribe aviso único/acotado en `sys.stderr` y mantiene el bot operando sin abortar trabajos.
+
+4) INSTRUMENTACIÓN ESPECÍFICA POR MÓDULO REAL (SEGÚN INVENTARIO)
+1. **Callbacks y entrada Telegram (`handlers/user_handlers.py`, `handlers/admin_handlers.py`, `handlers/futbol_handlers.py` y resto de handlers):**
+   - Al entrar un `CallbackQuery` o comando, abrir un `TraceContext` (`trace_id` nuevo o heredado del `job_id` pendiente).
+   - Instrumentación factual del ciclo de callback (para diagnosticar con exactitud casos como los 30 `QUERY_ID_INVALID` de Sección 91.3):
+     * `cb_received`: nombre del handler, prefijo de `callback_data` (sin tokens/secretos), `actor_hash`, edad del mensaje origen si existe (`msg_age_sec`).
+     * `cb_authorized`: `allowed=True|False`, `auth_ms`.
+     * `cb_ack_attempt`: `ack_latency_ms` desde `cb_received`, `pre_ack_ops` (p. ej. `edit_panel` / `enqueue` ejecutados antes), resultado `"ok"`, `"query_id_invalid"` u otro `exc_type`.
+     * `cb_completed`: `total_ms`, `outcome`, `job_id` enlazado si aplica.
+   - Nota explícita de alcance: en Fase 1/Etapa inicial solo se instrumenta y mide; cualquier cambio en el orden de `query.answer()` respecto a `edit_reply_markup`/`safe_edit_panel`/`enqueue` en `handlers/user_handlers.py:5922, 6101, 6266` irá acompañado de sus pruebas específicas sin alterar paneles ni UX sin validación.
+2. **Queue Manager y Lotes (`core/queue_manager.py`):**
+   - En `enqueue()` y `restore_pending_jobs()`: persistir/restaurar `trace_id` en el `CompressionJob` y BD (`pending_jobs`).
+   - En `_process_job()`: emitir `state_transition` en adquisición, pausa entre capítulos (`lines 2475-2486` diferenciada explícitamente como `cooldown_pause`, nunca reintento), bucle de reintentos (`lines 2544-2590`: `attempt_started`, `attempt_failed`, `retry_scheduled` con motivo `err_cat`, `delay_sec`, `deadline_remaining_sec`), análisis `ffprobe`, FFmpeg/remux, subida y confirmación terminal (`delivered_telegram` / `delivered_direct_link` / `cancelled` / `failed` / `partial`).
+3. **Descargas, Red y Proveedores (`core/uploader.py`, `core/mega_mkv.py`, `core/net_guard.py`, `core/host_extractors.py`, `core/web_sniffer.py`, `sites/*`):**
+   - Sondeos HEAD/HTTP (`core/uploader.py:754, 3648` y rutas equivalentes): emitir evento observado con `host`, `method`, `http_status`, `duration_ms`, `strategy` (`aiohttp|curl_cffi|playwright`), `exc_type` y `format_exc_brief(exc)`. Si se detectan cabeceras incompatibles HTTP 400 (como el caso Filemoon `Transfer-Encoding` + `Content-Length`), registrar `scope="head_probe"` para no confundirlo con archivo dañado.
+   - Proveedores y fallback (`Mega-MKV`, `MediaFire`, `Filemoon`, `yt-dlp`, `Playwright`): registrar entrada y salida de cada estrategia (p. ej. `ytdlp_fast` -> `ytdlp_compat` -> `impersonate` -> `playwright`), `http_status` (p. ej. `403`), dominio normalizado y duración sin volcar URLs con query/fragment/tokens.
+4. **FFmpeg / Medios / Archivos (`core/ffmpeg_engine.py`, `core/media_probe.py`, `core/archive_tools.py`):**
+   - `ffmpeg_start` (`pid`, acción, codecs/resolución objetivo, tamaño entrada en bytes) y `ffmpeg_end` (`duration_ms`, `returncode`, tamaño salida, últimas líneas relevantes saneadas en fallo). Integrar `stderr_tail` de `core/ffmpeg_engine.py:362` con `JobTraceCollector`.
+5. **Subidas MTProto / Direct Link / Servicios (`core/fast_transfer.py`, `core/queue_manager.py`, `core/direct_link.py`, `core/webapp_api.py`, `core/live_monitor.py`, `core/futbol_scheduler.py`, `core/database.py`):**
+   - Subidas MTProto: inicio, modo (`bot|user_session|dump_bridge`), tamaño, duración, FloodWaits reales observados y confirmación del envío final (`completed` solo tras retorno sin error de `send_*`).
+   - `WebAppAPI`: middleware ligero aiohttp que asigna `trace_id`/`request_id`, registra método, ruta (sin query sensible), `http_status` y `duration_ms`.
+   - `LiveChannelMonitor` / `FutbolScheduler`: `trace_id` por ciclo de comprobación que enlaza hacia el trabajo creado si dispara grabación.
+   - **Remediación gradual de los 33 `except` silenciados y `print()`:**
+     * Prioridad P1 (red/descarga/sniffer/callbacks): `core/uploader.py:797,2873,2945,3294`, `core/net_guard.py:135`, `core/web_sniffer.py:1005,1007`, `core/host_extractors.py:621`, `core/gofile_browser.py:123,326`, `core/compucalitv.py:1191`, `core/animeyt.py:1014`, `core/futbollibre.py:641`, `core/juegosdepcfull.py:151,163,193`, `core/mega_dl.py:172`, `core/music_tools.py:250`, `core/social_downloader.py:283`, `handlers/futbol_handlers.py:889,1530`, `handlers/user_handlers.py:1059`.
+     * Prioridad P2 (BD/archivos/FFmpeg/WebApp/UI): `core/database.py:103,717`, `core/archive_tools.py:192,266,1070`, `core/media_probe.py:221`, `core/media_tools.py:428,446`, `core/ffmpeg_bootstrap.py:952`, `core/ui_helpers.py:2664`, `core/webapp_telegram.py:198`.
+     * `print()`: conservar intactos únicamente en CLI interactivos (`config.py`, `login_account.py`, `check_port.py`), y asegurar que los mensajes de ciclo de vida de `supervisor.py` mantengan registro coherente en `incidents.log` / `stderr` sin pérdida al reiniciar.
+
+5) PLAN DE IMPLEMENTACIÓN EN ETAPAS PEQUEÑAS Y MATRIZ DE PRUEBAS
+Etapas incrementales (un PR / bloque revisable por etapa, cumpliendo el límite <5% de pérdida por archivo y sin tocar código ajeno):
+- **Etapa 1 (Cimiento y seguridad de logs):** sanitización centralizada (`?query` + `#fragment` + secretos), `core/trace_context.py`, actualización central de `core/logger_setup.py` (UTC ISO, `QueueHandler`/`QueueListener` no bloqueante, formato correlacionado, `data/events.jsonl`, agregador anti-tormenta, limpieza de `basicConfig` en `bot.py` y unificación de los 9 loggers `__name__`) + parche `#fragment` en `core/error_dossier.py`.
+- **Etapa 2 (Correlación QueueManager + Auto-Log + FFmpeg):** enlace `trace_id`/`job_id` en `CompressionJob`/`pending_jobs`, eventos de intento/reintento/transición en `core/queue_manager.py`, evolución de `core/job_log_capture.py` (eventos `INFO`, terminales confirmados, retención configurable) y eventos de `core/ffmpeg_engine.py`.
+- **Etapa 3 (Callbacks, HEAD/Proveedores y P1/P2 `except`):** instrumentación de callbacks en `handlers/user_handlers.py` (diagnóstico y pruebas dirigidas de `QUERY_ID_INVALID`), instrumentación `format_exc_brief` y tiempos en `core/uploader.py` (`754, 3648` y flujo MediaFire/yt-dlp/Playwright), más remediación P1/P2 de los 33 `except` silenciados.
+- **Etapa 4 (WebAppAPI, LiveMonitor, Scheduler y consulta admin por `job_id`/`trace_id`):** middleware `WebAppAPI`, trazas `LiveChannelMonitor`/`FutbolScheduler` y filtro de consulta administrativo en `/logs` (manteniendo cero telemetría interna en paneles de usuarios).
+
+Validación planificada por niveles (sin mezclar stubs con producción):
+- **Unitarias:** formato UTC y campos JSON; herencia y aislamiento de `ContextVar` entre tareas `asyncio` concurrentes y `to_thread`; rotación por tamaño en `bot.log`/`events.jsonl` y retención en `job_logs`; redacción de tokens, cookies, proxy creds, `?query` y `#fragment`; conservación de excepción + `__cause__` + traceback incluso cuando `str(exc) == ""`; contabilidad de reintentos; escrituras concurrentes multi-hilo/multi-corutina; degradación segura ante `PermissionError`/`ENOSPC`/cola saturada.
+- **Integración (reconstrucción por `job_id`/`trace_id`):** escenarios completos de (1) éxito confirmado, (2) fallo definitivo con traceback, (3) timeout sin mensaje, (4) cancelación en curso, (5) reintento `antibot` recuperado, (6) fallo parcial en lote, (7) proveedor bloqueado + `QUERY_ID_INVALID`.
+- **Benchmark de overhead:** medición comparativa de CPU, RSS y latencia de callback bajo carga concurrente simulada con `QueueListener` habilitado.
+- **Separación estricta en reportes:** distinguir explícitamente pruebas locales (con stubs cuando apliquen), revisión independiente, CI y validación final en VPS con `Python 3.11`, `aiohttp`, `hydrogram` y `yt-dlp` reales.
+
+6) PUNTOS DE DISEÑO ABIERTOS PARA APROBACIÓN ANTES DE CODIFICAR
+De acuerdo con la regla de no avanzar cuando haya alternativas abiertas ni implementar funciones nuevas sin OK previo:
+1. **`data/events.jsonl` + rotación:** ¿Se aprueba añadir `data/events.jsonl` (`RotatingFileHandler` 10 MiB × 5 respaldos por defecto, configurable) junto a `data/bot.log` (5 MiB × 5)?
+2. **Retención de `data/job_logs/job_<job_id>.log`:** ¿Prefieres persistir trazas por trabajo también cuando terminen con éxito o cancelación (con tope p. ej. 100 archivos / cuota configurable, enviando Auto-Log a Telegram solo en fallos) o seguir guardando archivo en disco únicamente ante fallo?
+3. **Unificación de los 9 loggers `__name__`:** ¿Se renombran directamente a `"hydrocompress.<nombre>"` (p. ej. `hydrocompress.webapp_api`) o prefieres conservar su nombre `core.*` filtrándolos por un prefijo común?
+4. **Prioridad de etapas y consulta en Telegram:** ¿Se aprueba el orden propuesto (Etapa 1 cimiento -> Etapa 2 cola/FFmpeg -> Etapa 3 callbacks/proveedores/`except` -> Etapa 4 WebApp/monitor/consulta `/logs trace <id>`)?
+================================================================================

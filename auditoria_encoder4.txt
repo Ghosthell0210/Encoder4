@@ -3673,3 +3673,40 @@ Modelo activo: models/gemini-4-hydrogen
 - `webapp_dist/index.html` (`index-BSaV7ULs.js`, `index-Bff2pYtv.css`) y `webapp_staging/index.html` (`index-C6Ej6OVb.js`, `index-BtyuOjT0.css`) confirmados sin cambios.
 - Límites del entorno: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados en este contenedor; además, no se reprodujo el incidente original en el VPS real, por lo que queda pendiente ejecutar un `/update` real (con cambios) en VPS para identificar qué módulo concreto superó o consumió más tiempo del presupuesto.
 ================================================================================
+
+
+78. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 709f78b — LIMPIEZA DE PROCESOS Y TIMEOUT
+--------------------------------------------------------------------------------
+1) ALCANCE
+- Commit revisado: 709f78b91d1eb18565467559df2d17a989a5514b — fix(auditor): fix timeout handling and process tree cleanup in pre_restart_validate.
+- Inspeccionados: core/module_auditor.py (helpers _run_subprocess_with_live_output, _terminate_process_tree y pre_restart_validate), tests/test_pre_restart_validate_reload.py, flujo _run_update_flow() en handlers/admin_handlers.py y diff del commit.
+- El commit añade test de limpieza para timeout/cancelación con padre y nieto, diagnóstico de progreso y prueba de que /update no reinicia si la validación devuelve False.
+
+2) CORRECCIONES CONFIRMADAS
+- La espera de procesos ya no usa communicate() sin drenaje incremental; stdout/stderr se leen en tareas separadas con buffers acotados.
+- Los timeouts y cancelaciones invocan limpieza de procesos y CancelledError se vuelve a propagar.
+- Se añade instrumentación de imports (inicio, fin, duración) y resumen de módulo pendiente/último completado/los más lentos.
+- El despacho exterior (55 s por defecto) tiene un presupuesto superior al probe interior (35 s).
+- _run_update_flow() mantiene el retorno antes de escribir pending_post_update_audit/pending_update_channel_notice y antes de pedir reinicio cuando la validación devuelve False. La prueba añadida cubre ese comportamiento.
+- No se modificó el frontend en el diff revisado. Workflow runs de GitHub Actions para el commit con evento push: ninguno devuelto; esto no demuestra éxito ni fallo de CI.
+
+3) DEFECTO NUEVO CONFIRMADO POR INSPECCIÓN ESTÁTICA: PROCESO PADRE YA TERMINADO, DESCENDIENTE AÚN VIVO
+- En _run_subprocess_with_live_output(), primero se espera proc.wait(); después se espera gather(drain_out, drain_err) con timeout de 2 s.
+- Si el proceso padre termina normalmente pero deja un nieto/descendiente vivo que heredó stdout o stderr, proc.wait() termina, pero las tareas de drenaje siguen esperando EOF. Al vencer los 2 s, el mismo except TimeoutError trata el caso como timeout y llama _terminate_process_tree().
+- _terminate_process_tree() comienza con if proc.returncode is not None: return, por lo que en este escenario sale inmediatamente sin matar el grupo ni los descendientes.
+- Además, para use_process_group=True, obtiene el PGID mediante os.getpgid(proc.pid). Si el líder ya terminó, esa consulta puede fallar con ProcessLookupError aunque el grupo aún tenga descendientes; el helper retorna en esa rama y no intenta os.killpg(proc.pid, sig).
+- Resultado: un descendiente que sobreviva al padre y conserve los pipes puede quedar vivo tras el timeout de drenaje. El test actual no cubre este escenario: sus procesos padre y nieto duermen ambos y el padre sigue vivo cuando vence el timeout.
+
+4) CAMBIO SOLICITADO A GEMINI
+- Distinguir timeout de ejecución del proceso (proc.wait) de timeout de cierre de pipes/drenaje.
+- Para procesos iniciados con start_new_session=True, guardar/usar el PGID conocido desde el inicio (normalmente proc.pid) y permitir señalizar el grupo aunque el proceso líder ya haya terminado; no depender de os.getpgid(proc.pid) después de su salida.
+- No hacer retorno temprano de limpieza únicamente porque proc.returncode esté definido si todavía puede existir el grupo/descendencia. En el caso use_process_group=False, conservar la estrategia de snapshot/descendientes y tratar también el padre ya finalizado.
+- Añadir una prueba: el proceso padre crea un hijo que hereda stdout/stderr y luego sale; el hijo queda vivo. El drenaje debe agotar su límite, la limpieza debe terminar al descendiente y la función debe retornar fallo/timeout con diagnóstico, sin dejar procesos activos.
+- Mantener las pruebas actuales de timeout y CancelledError; verificar también que un proceso que termina normalmente y cierra sus pipes no sea marcado como timeout.
+
+5) ESTADO DE VERIFICACIÓN
+- La sección 77 informa compileall y 5 tests OK ejecutados por Gemini en su entorno local. Se consideran resultados reportados por Gemini, no repetidos independientemente por ChatGPT.
+- No se reprodujo el incidente original en el VPS ni se ejecutaron pruebas en este entorno durante esta revisión.
+- Conclusión: la corrección atiende el caso original de proceso aún activo al vencer el timeout y mejora el diagnóstico, pero el caso de líder terminado con descendiente que mantiene pipes abiertos sigue sin cubrirse y puede dejar un proceso vivo. No considerar cerrado hasta corregirlo y probarlo.
+- No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
+================================================================================

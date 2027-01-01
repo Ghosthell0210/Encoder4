@@ -264,6 +264,137 @@ class PreRestartValidateDiskReloadTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_dead_leader_with_inheriting_child_is_cleaned_and_normal_exit_passes(self) -> None:
+        """Si el líder sale pero un hijo mantiene stdout/stderr abiertos, debe vencer drenaje, matar al hijo y fallar; un cierre normal no es timeout."""
+        import json
+        import os
+        import time
+
+        def _is_alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            stat_path = Path(f"/proc/{pid}/stat")
+            if stat_path.is_file():
+                try:
+                    raw = stat_path.read_text(encoding="utf-8")
+                    rparen = raw.rfind(")")
+                    if rparen != -1 and raw[rparen + 2 : rparen + 3] == "Z":
+                        return False
+                except OSError:
+                    return False
+            return True
+
+        def _wait_dead(pids: list[int], timeout_s: float = 3.0) -> bool:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if not any(_is_alive(p) for p in pids):
+                    return True
+                time.sleep(0.05)
+            return not any(_is_alive(p) for p in pids)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+
+                # 1) use_process_group=True: líder sale inmediatamente tras crear hijo que hereda stdout/stderr
+                pids_pg = base / "pids_pg.json"
+                orphan_pg_script = (
+                    "import json, os, subprocess, sys\n"
+                    "from pathlib import Path\n"
+                    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"Path({str(pids_pg)!r}).write_text(json.dumps({{'parent': os.getpid(), 'child': child.pid}}))\n"
+                    "print('__HYDRO_IMPORT_START__:core.fast_done', flush=True)\n"
+                    "print('__HYDRO_IMPORT_DONE__:core.fast_done:5', flush=True)\n"
+                    "sys.exit(0)\n"
+                )
+                timed_out, rc, out_lines, err_lines = await module_auditor._run_subprocess_with_live_output(
+                    [sys.executable, "-c", orphan_pg_script],
+                    cwd=base,
+                    timeout_sec=5.0,
+                    drain_timeout_sec=0.4,
+                    kill_grace_sec=0.3,
+                    use_process_group=True,
+                )
+                self.assertTrue(timed_out)
+                self.assertEqual(rc, 0)
+                self.assertTrue(any("core.fast_done" in ln for ln in out_lines))
+                self.assertTrue(any("pipes stdout/stderr" in ln for ln in err_lines), err_lines)
+                pg_pids = json.loads(pids_pg.read_text(encoding="utf-8"))
+                self.assertTrue(_wait_dead([pg_pids["parent"], pg_pids["child"]]), f"Hijo heredero (pg) sigue vivo: {pg_pids}")
+
+                # 2) pre_restart_validate() exterior: auditor en disco devuelve True y sale dejando hijo con pipes abiertos
+                pids_val = base / "pids_val.json"
+                core_dir = base / "core"
+                core_dir.mkdir(parents=True, exist_ok=True)
+                (core_dir / "__init__.py").write_text("", encoding="utf-8")
+                (core_dir / "module_auditor.py").write_text(
+                    textwrap.dedent(
+                        f"""
+                        import json, os, subprocess, sys
+                        from pathlib import Path
+
+                        async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
+                            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                            Path({str(pids_val)!r}).write_text(json.dumps({{"parent": os.getpid(), "child": child.pid}}))
+                            return True, []
+                        """
+                    ).lstrip(),
+                    encoding="utf-8",
+                )
+                ok, errs = await module_auditor.pre_restart_validate(
+                    base,
+                    probe_timeout_sec=2.0,
+                    dispatch_timeout_sec=5.0,
+                )
+                self.assertFalse(ok, f"No debía devolver True si quedó descendiente con pipes abiertos: {errs}")
+                joined = "\n".join(errs)
+                self.assertIn("pipes stdout/stderr", joined)
+                val_pids = json.loads(pids_val.read_text(encoding="utf-8"))
+                self.assertTrue(_wait_dead([val_pids["parent"], val_pids["child"]]), f"Hijo heredero (outer) sigue vivo: {val_pids}")
+
+                # 3) use_process_group=False (nivel 2): líder crea hijo heredero, da margen al muestreo y sale
+                pids_nogrp = base / "pids_nogrp.json"
+                orphan_nogrp_script = (
+                    "import json, os, subprocess, sys, time\n"
+                    "from pathlib import Path\n"
+                    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"Path({str(pids_nogrp)!r}).write_text(json.dumps({{'parent': os.getpid(), 'child': child.pid}}))\n"
+                    "time.sleep(0.3)\n"
+                    "sys.exit(0)\n"
+                )
+                timed_out_ng, rc_ng, _out_ng, err_ng = await module_auditor._run_subprocess_with_live_output(
+                    [sys.executable, "-c", orphan_nogrp_script],
+                    cwd=base,
+                    timeout_sec=5.0,
+                    drain_timeout_sec=0.4,
+                    kill_grace_sec=0.3,
+                    use_process_group=False,
+                )
+                self.assertTrue(timed_out_ng)
+                self.assertEqual(rc_ng, 0)
+                self.assertTrue(any("pipes stdout/stderr" in ln for ln in err_ng), err_ng)
+                ng_pids = json.loads(pids_nogrp.read_text(encoding="utf-8"))
+                self.assertTrue(_wait_dead([ng_pids["parent"], ng_pids["child"]]), f"Hijo heredero (sin grupo) sigue vivo: {ng_pids}")
+
+                # 4) Cierre normal cerrando pipes NO se marca como timeout
+                ok_to, ok_rc, ok_out, ok_err = await module_auditor._run_subprocess_with_live_output(
+                    [sys.executable, "-c", "print('clean_exit_ok', flush=True)"],
+                    cwd=base,
+                    timeout_sec=5.0,
+                    drain_timeout_sec=1.0,
+                    use_process_group=True,
+                )
+                self.assertFalse(ok_to)
+                self.assertEqual(ok_rc, 0)
+                self.assertEqual(ok_out, ["clean_exit_ok"])
+                self.assertEqual(ok_err, [])
+
+        asyncio.run(_run())
+
     def test_import_progress_formatter_and_update_flow_blocks_restart_on_failure(self) -> None:
         """El formateador reporta módulo colgado/más lentos y /update no marca auditoría ni reinicia si falla validación."""
         from unittest.mock import AsyncMock, patch

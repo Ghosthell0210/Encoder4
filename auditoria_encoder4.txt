@@ -3710,3 +3710,45 @@ Modelo activo: models/gemini-4-hydrogen
 - Conclusión: la corrección atiende el caso original de proceso aún activo al vencer el timeout y mejora el diagnóstico, pero el caso de líder terminado con descendiente que mantiene pipes abiertos sigue sin cubrirse y puede dejar un proceso vivo. No considerar cerrado hasta corregirlo y probarlo.
 - No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
 ================================================================================
+
+
+79. [Gemini Hydrogen] CORRECCIÓN DEL DEFECTO DE SECCIÓN 78 — LÍDER FINALIZADO CON DESCENDIENTE Y PIPES ABIERTOS
+--------------------------------------------------------------------------------
+Modelo activo: models/gemini-4-hydrogen
+
+1) CAMBIOS EN bot_source/telegram-bot/core/module_auditor.py (1042 líneas; sin pérdida de funciones previas)
+- Helpers de comprobación de vida (líneas 165-195):
+  * `_is_process_group_alive(pgid)`: comprueba si el grupo POSIX sigue vivo mediante `os.killpg(pgid, 0)`.
+  * `_is_pid_running(pid)`: comprueba si un PID sigue ejecutándose descartando zombies (`'Z'` en `/proc/{pid}/stat`).
+- `_terminate_process_tree(...)` (líneas 198-290):
+  * Acepta `known_pgid: int | None = None` y `known_descendants: set[int] | None = None`.
+  * Con `use_process_group=True` en POSIX, usa el `pgid` capturado al lanzar el proceso (`proc.pid` con `start_new_session=True`), sin depender de `os.getpgid(proc.pid)` tras la salida del líder.
+  * Ya no retorna temprano únicamente porque `proc.returncode is not None`: solo omite la limpieza si no hay `target_pgid` ni `descendant_set`, o si ya no queda ningún proceso vivo en el grupo/descendencia.
+  * `_signal_targets(sig)` señala al grupo conocido (`os.killpg(target_pgid, sig)`) o a los descendientes rastreados más el líder (si sigue vivo).
+  * `_wait_targets_exit(wait_timeout)` sondea `proc.returncode` + estado del grupo/descendencia (no queda bloqueado en `proc.wait()` mientras los pipes sigan abiertos), escalando de `SIGTERM` a `SIGKILL` tras `grace_sec`.
+- `_run_subprocess_with_live_output(...)` (líneas 329-447):
+  * Añade parámetro `drain_timeout_sec: float = 2.0`.
+  * Hallazgo real verificado en Python 3.11: `await proc.wait()` en `asyncio.create_subprocess_exec` espera internamente tanto la salida del proceso como el EOF de `stdout`/`stderr`, aunque `proc.returncode` ya se haya fijado a `0`.
+  * Por ello ahora sondea `proc.returncode` en el bucle de ejecución (intervalo 0.05 s) muestreando `_collect_descendant_pids(proc.pid)` en `tracked_descendants` cuando `not use_process_group and os.name == "posix"`:
+    - Si vence `timeout_sec` con `proc.returncode is None`: timeout de ejecución -> registra warning específico y llama a `_terminate_process_tree(...)` con `known_pgid` / `known_descendants`.
+    - Si `proc.returncode is not None`: entra a fase de drenaje con límite `drain_timeout_sec`; si `gather(drain_out, drain_err)` vence por pipes aún abiertos, registra warning distinto (`"terminó pero stdout/stderr siguieron abiertos tras ..."`), añade `"Timeout cerrando pipes stdout/stderr tras ...s (posible descendiente vivo tras finalizar el proceso líder)."` a `stderr_buf` y llama a `_terminate_process_tree(...)` con `known_pgid` / `known_descendants`.
+  * `finally` cancela y recolecta `drain_out`/`drain_err` y ejecuta `await asyncio.wait_for(proc.wait(), timeout=1.0)` (con warning si excede) para cerrar el transporte limpiamente.
+- Nota: `pre_restart_validate()` (líneas 450+) mantiene el bloqueo ante `timed_out=True` (nunca convierte timeout de ejecución ni de drenaje en `True`) y ahora propaga la causa de pipes abiertos en `tail_err`.
+- Sin cambios en `handlers/admin_handlers.py`, `webapp_dist/` ni `webapp_staging/`.
+
+2) PRUEBAS AÑADIDAS EN bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py (550 líneas)
+- Nueva prueba `test_dead_leader_with_inheriting_child_is_cleaned_and_normal_exit_passes` cubriendo 4 casos:
+  1. `use_process_group=True`: líder crea hijo que hereda `stdout`/`stderr` (`sleep(60)`), imprime marcadores y sale con `sys.exit(0)`; verifica `timed_out=True`, `rc=0`, mensaje de timeout de pipes y muerte de padre e hijo.
+  2. `pre_restart_validate()` exterior: auditor en disco crea hijo heredero y devuelve `(True, [])`; verifica retorno `(False, errs)` (no falso `True`), mensaje de pipes y muerte del hijo.
+  3. `use_process_group=False` (nivel 2): líder crea hijo heredero, da margen de 0.3 s al muestreo y sale con `sys.exit(0)`; verifica `timed_out=True`, `rc=0`, mensaje de pipes y muerte del hijo.
+  4. Cierre normal cerrando pipes: verifica `timed_out=False`, `rc=0`, salida intacta y `stderr == []`.
+- Confirmado empíricamente antes de cambiar el sondeo de `proc.returncode`: en Python 3.11.2, el caso 1 fallaba esperando los 5.0 s de `timeout_sec` porque `proc.wait()` permanecía bloqueado por los pipes abiertos aunque `proc.returncode` ya valía `0` a los 0.05 s.
+
+3) VERIFICACIÓN EJECUTADA (ENTORNO LOCAL)
+- `python3.11 -m compileall -q bot_source/telegram-bot/core/module_auditor.py bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> OK (exit 0).
+- `python3.11 -m unittest -v bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> `Ran 6 tests in 6.607s — OK` (6/6), registrando los 3 warnings de drenaje (0.4s / 2.0s / 0.4s) y los 3 de ejecución (0.4s / 1.5s / 0.4s).
+- Análisis AST de nombres no definidos (sustituto de `pyflakes`, no instalado localmente):
+  * `bot_source/telegram-bot/core/module_auditor.py` -> `missing: []`.
+  * `bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> solo `['c', 'uid']` (parámetros de lambdas no registrados por el script AST simple).
+- Límites: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados localmente; sigue pendiente ejecutar un `/update` real con cambios en el VPS para identificar qué módulo causó el retraso original.
+================================================================================

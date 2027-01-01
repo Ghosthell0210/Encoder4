@@ -162,81 +162,132 @@ def _collect_descendant_pids(root_pid: int) -> list[int]:
     return descendants
 
 
+def _is_process_group_alive(pgid: int) -> bool:
+    """Indica si algún proceso del grupo PGID sigue vivo en POSIX."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Comprueba si un PID sigue en ejecución (descarta zombies 'Z' en Linux)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8")
+            rparen = raw.rfind(")")
+            if rparen != -1 and raw[rparen + 2 : rparen + 3] == "Z":
+                return False
+        except OSError:
+            return False
+    return True
+
+
 async def _terminate_process_tree(
     proc: asyncio.subprocess.Process,
     *,
     grace_sec: float = _PRE_RESTART_KILL_GRACE_SEC,
     use_process_group: bool = True,
+    known_pgid: int | None = None,
+    known_descendants: set[int] | None = None,
 ) -> None:
-    """Termina el subproceso (su grupo o sus descendientes) esperando su cierre sin dejar huérfanos."""
-    if proc.returncode is not None:
-        return
+    """Termina el subproceso y su grupo o descendencia aunque el proceso líder ya haya terminado."""
+    grace = max(0.2, float(grace_sec))
+    target_pgid: int | None = None
+    if use_process_group and os.name == "posix":
+        target_pgid = known_pgid if known_pgid is not None else proc.pid
 
-    def _signal_group_or_proc(sig: int) -> None:
-        if use_process_group and os.name == "posix":
+    descendant_set: set[int] = set(known_descendants or ())
+    if not use_process_group and os.name == "posix" and proc.returncode is None:
+        descendant_set.update(_collect_descendant_pids(proc.pid))
+
+    if proc.returncode is not None:
+        if target_pgid is None and not descendant_set:
+            return
+        if target_pgid is not None and not _is_process_group_alive(target_pgid):
+            return
+        if target_pgid is None and not any(_is_pid_running(dpid) for dpid in descendant_set):
+            return
+
+    def _signal_targets(sig: int) -> bool:
+        """Envía la señal al grupo (PGID conocido) o a descendientes + líder; devuelve True si hubo blancos."""
+        signaled_group = False
+        if target_pgid is not None and os.name == "posix":
             try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, sig)
-                return
+                os.killpg(target_pgid, sig)
+                return True
             except ProcessLookupError:
-                return
+                signaled_group = False
             except (PermissionError, OSError) as exc:
-                logger.warning("No se pudo enviar señal %s al grupo de procesos (pid=%s): %s", sig, proc.pid, exc)
+                logger.warning("No se pudo enviar señal %s al grupo de procesos (pgid=%s): %s", sig, target_pgid, exc)
+                if proc.returncode is not None:
+                    return False
+
         if os.name == "posix":
-            # Cuando corre dentro del grupo del padre (nivel 2), señala primero a los nietos
-            # para evitar huérfanos si el nivel 2 expira antes que el despacho exterior.
-            for dpid in reversed(_collect_descendant_pids(proc.pid)):
+            if proc.returncode is None:
+                descendant_set.update(_collect_descendant_pids(proc.pid))
+            for dpid in reversed(sorted(descendant_set)):
                 try:
                     os.kill(dpid, sig)
+                    signaled_group = True
                 except ProcessLookupError:
                     continue
                 except OSError as exc:
                     logger.warning("No se pudo enviar señal %s al descendiente pid=%s: %s", sig, dpid, exc)
-        try:
-            if sig == signal.SIGTERM:
-                proc.terminate()
-            else:
-                proc.kill()
-        except ProcessLookupError:
-            return
-        except OSError as exc:
-            logger.warning("No se pudo enviar señal %s al proceso pid=%s: %s", sig, proc.pid, exc)
 
-    descendant_snapshot: list[int] = (
-        _collect_descendant_pids(proc.pid) if (not use_process_group and os.name == "posix") else []
-    )
-    _signal_group_or_proc(signal.SIGTERM)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=max(0.2, float(grace_sec)))
-        if not use_process_group and os.name == "posix":
-            for dpid in reversed(descendant_snapshot):
-                try:
-                    os.kill(dpid, signal.SIGKILL)
-                except ProcessLookupError:
-                    continue
-                except OSError as exc:
-                    logger.warning("No se pudo matar descendiente residual pid=%s: %s", dpid, exc)
-        return
-    except TimeoutError:
-        pass
-
-    if not use_process_group and os.name == "posix":
-        for dpid in _collect_descendant_pids(proc.pid):
-            if dpid not in descendant_snapshot:
-                descendant_snapshot.append(dpid)
-    _signal_group_or_proc(signal.SIGKILL)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
-    except TimeoutError:
-        logger.warning("Subproceso de validación (pid=%s) no terminó tras SIGKILL.", proc.pid)
-    if not use_process_group and os.name == "posix":
-        for dpid in reversed(descendant_snapshot):
+        if proc.returncode is None:
             try:
-                os.kill(dpid, signal.SIGKILL)
+                if sig == signal.SIGTERM:
+                    proc.terminate()
+                else:
+                    proc.kill()
+                signaled_group = True
             except ProcessLookupError:
-                continue
+                pass
             except OSError as exc:
-                logger.warning("No se pudo matar descendiente residual pid=%s: %s", dpid, exc)
+                logger.warning("No se pudo enviar señal %s al proceso pid=%s: %s", sig, proc.pid, exc)
+        return signaled_group
+
+    async def _wait_targets_exit(wait_timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.1, float(wait_timeout))
+        while True:
+            if target_pgid is not None and os.name == "posix":
+                alive = (proc.returncode is None) or _is_process_group_alive(target_pgid)
+            elif not use_process_group and os.name == "posix":
+                alive = (proc.returncode is None) or any(_is_pid_running(dpid) for dpid in descendant_set)
+            else:
+                alive = proc.returncode is None
+            if not alive:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+
+    _signal_targets(signal.SIGTERM)
+    if await _wait_targets_exit(grace):
+        return
+
+    if not use_process_group and os.name == "posix" and proc.returncode is None:
+        descendant_set.update(_collect_descendant_pids(proc.pid))
+    _signal_targets(signal.SIGKILL)
+    if not await _wait_targets_exit(3.0):
+        logger.warning(
+            "Subproceso/grupo de validación (pid=%s, pgid=%s) no terminó tras SIGKILL.",
+            proc.pid,
+            target_pgid,
+        )
 
 
 def _format_import_progress_lines(stdout_lines: list[str], *, timed_out: bool, timeout_sec: float) -> list[str]:
@@ -281,6 +332,7 @@ async def _run_subprocess_with_live_output(
     cwd: Path,
     env: dict[str, str] | None = None,
     timeout_sec: float,
+    drain_timeout_sec: float = 2.0,
     max_lines: int = 200,
     kill_grace_sec: float = _PRE_RESTART_KILL_GRACE_SEC,
     use_process_group: bool = True,
@@ -293,10 +345,13 @@ async def _run_subprocess_with_live_output(
     }
     if env is not None:
         kwargs["env"] = env
-    if use_process_group and os.name == "posix":
+    started_new_session = bool(use_process_group and os.name == "posix")
+    if started_new_session:
         kwargs["start_new_session"] = True
 
     proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+    known_pgid: int | None = proc.pid if started_new_session else None
+    tracked_descendants: set[int] = set()
     stdout_buf: deque[str] = deque(maxlen=max_lines)
     stderr_buf: deque[str] = deque(maxlen=max_lines)
 
@@ -313,24 +368,81 @@ async def _run_subprocess_with_live_output(
     drain_err = asyncio.create_task(_drain(proc.stderr, stderr_buf))
     timed_out = False
     try:
-        await asyncio.wait_for(proc.wait(), timeout=max(0.2, float(timeout_sec)))
-        await asyncio.wait_for(asyncio.gather(drain_out, drain_err), timeout=2.0)
-    except TimeoutError:
-        timed_out = True
-        logger.warning("Subproceso de validación (pid=%s) excedió %.1fs; terminando árbol de procesos.", proc.pid, timeout_sec)
-        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+        # En Python 3.11 asyncio, proc.wait() también espera el EOF de stdout/stderr.
+        # Sondear proc.returncode permite distinguir cuándo el líder ya salió dejando pipes abiertos.
+        exec_deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while proc.returncode is None:
+            if not use_process_group and os.name == "posix":
+                for dpid in _collect_descendant_pids(proc.pid):
+                    tracked_descendants.add(dpid)
+            if time.monotonic() >= exec_deadline:
+                break
+            await asyncio.sleep(0.05)
+
+        if proc.returncode is None:
+            timed_out = True
+            logger.warning(
+                "Subproceso de validación (pid=%s) excedió %.1fs; terminando árbol de procesos.",
+                proc.pid,
+                timeout_sec,
+            )
+            await _terminate_process_tree(
+                proc,
+                grace_sec=kill_grace_sec,
+                use_process_group=use_process_group,
+                known_pgid=known_pgid,
+                known_descendants=tracked_descendants,
+            )
+        else:
+            drain_limit = max(0.2, float(drain_timeout_sec))
+            try:
+                await asyncio.wait_for(asyncio.gather(drain_out, drain_err), timeout=drain_limit)
+            except TimeoutError:
+                timed_out = True
+                logger.warning(
+                    "Subproceso de validación (pid=%s, rc=%s) terminó pero stdout/stderr siguieron abiertos tras %.1fs; terminando descendientes.",
+                    proc.pid,
+                    proc.returncode,
+                    drain_limit,
+                )
+                stderr_buf.append(
+                    f"Timeout cerrando pipes stdout/stderr tras {drain_limit:.1f}s (posible descendiente vivo tras finalizar el proceso líder)."
+                )
+                await _terminate_process_tree(
+                    proc,
+                    grace_sec=kill_grace_sec,
+                    use_process_group=use_process_group,
+                    known_pgid=known_pgid,
+                    known_descendants=tracked_descendants,
+                )
     except asyncio.CancelledError:
-        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+        await _terminate_process_tree(
+            proc,
+            grace_sec=kill_grace_sec,
+            use_process_group=use_process_group,
+            known_pgid=known_pgid,
+            known_descendants=tracked_descendants,
+        )
         raise
     except Exception as exc:
         logger.warning("Error ejecutando subproceso de validación (pid=%s): %s", proc.pid, exc)
-        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+        await _terminate_process_tree(
+            proc,
+            grace_sec=kill_grace_sec,
+            use_process_group=use_process_group,
+            known_pgid=known_pgid,
+            known_descendants=tracked_descendants,
+        )
         raise
     finally:
         for task in (drain_out, drain_err):
             if not task.done():
                 task.cancel()
         await asyncio.gather(drain_out, drain_err, return_exceptions=True)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except TimeoutError:
+            logger.warning("Cierre final del transporte de subproceso (pid=%s) excedió 1.0s.", proc.pid)
 
     return timed_out, proc.returncode, list(stdout_buf), list(stderr_buf)
 

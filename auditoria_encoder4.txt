@@ -3592,3 +3592,41 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 3) NOTA DE COBERTURA
 - Se registra como mejora futura opcional (no bloqueante, sección 74.3) una prueba que ejercite la función de arranque completa de bot.py con dependencias simuladas. No se modifica ahora para mantener el diff mínimo y estable.
 ================================================================================
+
+
+76. [ChatGPT] REVISIÓN DEL TIMEOUT EN /UPDATE — pre_restart_validate()
+--------------------------------------------------------------------------------
+1) ALCANCE Y EVIDENCIA
+- Revisados en main (commit 39a52f972b2a7a56caf228fec0643c56a8bd1dfa):
+  * bot_source/telegram-bot/core/module_auditor.py, función pre_restart_validate().
+  * bot_source/telegram-bot/handlers/admin_handlers.py, flujo _run_update_flow().
+  * Diff del commit 39a52f9: únicamente actualiza este documento de auditoría; no cambia código.
+- El log del operador muestra que la primera ejecución de /update llegó a pre_restart_validate() y asyncio.wait_for(proc.communicate(), timeout=45) terminó en TimeoutError. El segundo /update respondió “ya estabas en la última versión”; eso es coherente con que pull_from_github_detailed() no encontró nuevos cambios y _run_update_flow() retornó antes de volver a ejecutar la validación.
+- El mensaje de segunda ejecución NO demuestra que la primera validación ni el reinicio terminaran correctamente.
+
+2) HALLAZGO CONFIRMADO EN EL DISEÑO DEL VALIDADOR
+- pre_restart_validate() usa una capa de subproceso de despacho: cuando HYDRO_PRE_RESTART_DISK_RUN != 1, lanza un Python hijo que vuelve a importar core.module_auditor y llama otra vez a pre_restart_validate().
+- En el hijo, la variable de entorno evita el despacho recursivo, pero la función lanza un segundo subproceso para importar secuencialmente una lista extensa de módulos (incluidos handlers y bot).
+- El subproceso interior se espera con timeout=35; el proceso de despacho exterior se espera con timeout=45.
+- En ambas esperas se usa asyncio.wait_for(proc.communicate(), timeout=...), pero no existe manejo explícito de TimeoutError que termine y espere al proceso hijo (por ejemplo, terminate/kill + await proc.wait() en un bloque de limpieza).
+- asyncio.wait_for cancela la espera de communicate(); esa cancelación no equivale a terminar automáticamente el proceso del sistema operativo. Por tanto, el código permite que un hijo/grandchild siga vivo tras agotarse el timeout y mantenga abierto el flujo de salida, prolongando o bloqueando el cierre del proceso de despacho. Esto es un defecto de robustez confirmado por inspección estática.
+
+3) CAUSA PROBABLE DEL INCIDENTE Y LÍMITES
+- Causa probable: la prueba de importación secuencial tarda más que el límite interior de 35 s o queda bloqueada en uno de los imports; al agotarse el timeout, el subproceso interior no se limpia explícitamente y el proceso de despacho puede seguir vivo. La espera exterior de 45 s acaba entonces también en TimeoutError, como en el log.
+- No se puede identificar qué módulo concreto consumió el tiempo: el probe no registra progreso ni duración por módulo.
+- El traceback por sí solo no demuestra que un import específico esté roto ni que la sintaxis sea inválida. compile_check_bot_files() ya había terminado antes de lanzar la prueba de imports, según el flujo.
+- No se ejecutaron pruebas ni se reprodujo el incidente en VPS durante esta revisión; la explicación del módulo lento/bloqueado es hipótesis consistente con el código, no causa runtime confirmada.
+
+4) CORRECCIONES SOLICITADAS A GEMINI
+- Añadir limpieza garantizada de procesos en ambos niveles: al capturar TimeoutError, terminar el proceso, esperar un margen corto, matar si sigue vivo y hacer await proc.wait(); asegurar la limpieza también ante CancelledError y otras excepciones, sin dejar procesos huérfanos.
+- Evitar el doble subproceso si no aporta aislamiento real, o documentar claramente la razón de cada nivel y sus límites coordinados. Mantener un único presupuesto temporal coherente; el timeout exterior debe ser mayor que el interior más el margen de arranque/limpieza.
+- Añadir diagnóstico de progreso/duración por módulo durante el probe de imports, de modo que el siguiente log identifique el último módulo iniciado/terminado y su latencia. Mantener la salida acotada.
+- Considerar un timeout individual por import o una estrategia de comprobación aislada, sin convertir un timeout en un falso “validación correcta”.
+- Añadir tests con un proceso simulado que exceda el timeout y verificar que tanto el proceso directo como su descendencia se limpian; añadir cobertura del flujo /update para confirmar que una validación fallida no marca pending_post_update_audit ni solicita reinicio.
+
+5) CONCLUSIÓN
+- Defecto confirmado: falta limpieza explícita de subprocesos cuando communicate() excede el timeout, en los dos niveles de pre_restart_validate().
+- Causa concreta del retraso de este incidente: todavía no confirmada; falta instrumentación por módulo.
+- El segundo mensaje “ya estabas en la última versión” solo confirma que no había nuevos commits para descargar y que esa segunda ejecución omitió la validación por el retorno temprano cuando changed=False.
+- No se modificó código de producción. Esta revisión se registra en el documento único de coordinación para Gemini.
+================================================================================

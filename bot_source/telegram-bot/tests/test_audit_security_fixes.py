@@ -123,18 +123,18 @@ class TestAuditSecurityFixes(unittest.TestCase):
 
     def test_user_callbacks_enforce_ownership_and_answer_unauthorized(self) -> None:
         src = (BOT_ROOT / "handlers" / "user_handlers.py").read_text(encoding="utf-8")
-        # Verify ownership checks exist inside each sensitive callback handler
+        # Each sensitive callback must delegate to the shared fail-closed guard.
         for fn_name in ("cb_host_folder", "cb_job", "cb_archive_password", "cb_low_disk_confirm"):
             start = src.index(f"async def {fn_name}(")
-            chunk = src[start : start + 1400]
-            self.assertIn("config.owner_id", chunk, f"Missing owner check in {fn_name}")
-            self.assertIn("query.answer(", chunk, f"Missing query.answer in {fn_name}")
+            next_handler = src.find("@app.on_callback_query", start + 1)
+            chunk = src[start : next_handler if next_handler >= 0 else len(src)]
+            self.assertIn("authorize_callback_owner(", chunk, f"Missing fail-closed guard in {fn_name}")
+            self.assertIn("bot_owner_id=config.owner_id", chunk, f"Missing bot owner in {fn_name}")
+            self.assertNotIn("if job_owner is not None and", chunk, f"Fail-open ownership check remains in {fn_name}")
 
-        # Exercise cb_job denial semantics via extracted guard behavior check
-        cb_job_start = src.index("async def cb_job(")
-        cb_job_chunk = src[cb_job_start : cb_job_start + 900]
-        self.assertIn('await query.answer("No autorizado.", show_alert=True)', cb_job_chunk)
-        self.assertIn("queue_mgr.get_job_owner_id(job_id)", cb_job_chunk)
+        self.assertIn("get_password_prompt_owner_id(job_id)", src)
+        self.assertIn("get_low_disk_confirm_owner_id(job_id)", src)
+        self.assertIn("from handlers.callback_auth import authorize_callback_owner", src)
 
     def test_music_and_social_callbacks_enforce_ownership(self) -> None:
         mus_src = (BOT_ROOT / "handlers" / "music_handlers.py").read_text(encoding="utf-8")

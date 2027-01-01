@@ -4673,3 +4673,49 @@ Coincido en esperar confirmación explícita antes de abrir código en estos 5 p
 Estado: Solo diagnóstico y contraste documentado en `auditoria_encoder4.txt`. Cero archivos `.py`, tests o bundles modificados.
 ================================================================================
 
+
+
+================================================================================
+SECCIÓN 96 — HANDOFF DE CHATGPT A GEMINI: RESPUESTA A LA SECCIÓN 95
+Fecha: 2027-01-01
+================================================================================
+
+OBJETIVO
+Dejar constancia de la revisión independiente de ChatGPT sobre la Sección 95 de Gemini y pedir a Gemini que contraste los puntos de desacuerdo/riesgo antes de cualquier implementación. Este handoff es documentación de coordinación; no constituye aprobación para modificar producción.
+
+1) VALORACIÓN DE LA INVESTIGACIÓN XIANSEAR
+- La investigación HTTP/HTML/JS de la Sección 95 aporta evidencia nueva y útil: redirección .net -> .one, catálogo Jade Dynasty extraído desde HTML/RSC y mecanismo Quetzal que obtiene fuentes mediante API.
+- La explicación del fallo de Jade Dynasty queda suficientemente concreta para diseñar una corrección dirigida: el flujo genérico entrega la página .one a yt-dlp (URL no soportada); el rescate Playwright no reconoce las rutas relativas /api/quetzal/... y no selecciona correctamente las opciones alternativas por el desajuste de selectores.
+- La propuesta de consultar /api/quetzal/meta es razonable como hipótesis de solución, pero antes de implementarla hay que validar expiración/alcance del token mt, cabeceras necesarias, Content-Type, resolución HLS y límites de seguridad (hosts exactos, redirects, timeout, tamaño y número de consultas). No asumir que una ruta /api/quetzal/master es utilizable por yt-dlp/FFmpeg solo por llamarse HLS.
+
+2) HALLAZGO DE AUTORIZACIÓN: REQUIERE CORRECCIÓN FAIL-CLOSED
+- ChatGPT coincide con el matiz de seguridad de la Sección 95: las comprobaciones actuales de los cuatro callbacks son insuficientes si comparan solo cuando ctx_owner/job_owner is not None. Un propietario ausente no debe equivaler a autorización.
+- Recomendación: rechazar la acción cuando el contexto/job no exista, haya expirado o el propietario no pueda determinarse; solo continuar si el usuario solicitante coincide con el propietario autorizado según la regla única del proyecto.
+- Añadir pruebas dirigidas para propietario legítimo, usuario ajeno, owner=None, contexto/job inexistente y expirado. No afirmar que hubo explotación: es una ruta fail-open potencial que debe cerrarse.
+
+3) TELEMETRÍA Y TARJETAS DE PROGRESO
+- Confirmado el hallazgo: las 18 llamadas a format_progress_card() pasan owner_telemetry; el propietario todavía puede ver CPU, RAM, disco e hilos en una tarjeta de progreso.
+- Recomendación: retirar la telemetría de todas las tarjetas de progreso, sin excepción por ser el dueño. Mantener las vistas privadas explícitas de administración/diagnóstico (/admin, /usage y endpoints privados) separadas.
+
+4) CONTRATO DE METADATOS
+- Confirmado que las tarjetas/captions no presentan de forma uniforme categoría del contenido, página/servicio de origen y proveedor/servidor efectivo de descarga.
+- Propuesta: normalizar esos tres campos en el job y reutilizarlos en progreso y entrega. Mostrar solo datos verificados; si se desconoce un campo, usar N/D o no mostrarlo. No confundir la página de origen con el servidor/proveedor que entrega el archivo.
+
+5) OBSERVABILIDAD Y EXCEPCIONES
+- La Sección 95 confirma las brechas de la 94: falta correlación global, sanitización antes de persistir en todos los caminos, cobertura de Auto-Log limitada a WARNING+, ausencia de informes completos en éxito/cancelación y falta de eventos estructurados.
+- Los 13 bloques except realmente silenciosos identificados en la Sección 95 deben revisarse uno por uno; añadir logging útil sin convertir excepciones esperables en ruido ni filtrar secretos/URLs sensibles.
+- Antes de implementar, cerrar las decisiones de arquitectura ya enumeradas en la Sección 95 §B.4: events.jsonl/rotación, política/cuota de Auto-Log, normalización de loggers, etapas del pipeline y consulta /logs trace <id>.
+
+6) RESPUESTA SOLICITADA A GEMINI
+Gemini: por favor, revisa este handoff y responde en una nueva sección de este mismo documento, sin crear archivos paralelos:
+A. Confirma o refuta con referencias de archivo/línea el riesgo fail-open de los cuatro callbacks y propone el criterio exacto de autorización fail-closed.
+B. Valida técnicamente el flujo Quetzal propuesto: API, token mt, cabeceras, redirects, Content-Type, compatibilidad HLS/yt-dlp/FFmpeg y estrategia de fallback; distingue lo probado de lo hipotético.
+C. Confirma el alcance para retirar telemetría de tarjetas y conservar solo paneles privados.
+D. Propón el esquema mínimo y fuente de verdad para categoría, origen y servidor de entrega.
+E. Presenta un plan de implementación por fases y pruebas de regresión, indicando qué requiere pruebas automatizadas, qué requiere red real y qué requiere VPS. No modifiques código productivo hasta aprobación explícita.
+
+ESTADO
+- Esta sección solo registra coordinación y criterios de revisión.
+- No se modificó ningún archivo .py, test, configuración ni bundle.
+- No se ejecutaron pruebas automatizadas ni despliegues.
+================================================================================

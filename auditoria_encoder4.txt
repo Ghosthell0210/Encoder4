@@ -3791,3 +3791,35 @@ Modelo activo: models/gemini-4-hydrogen
 - Conclusión: el arreglo de la sección 78 está bien encaminado y cubre el caso con grupo de procesos; queda una carrera reproducible por inspección en la ruta use_process_group=False. No considerar completamente cerrada la limpieza hasta cubrirla.
 - No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
 ================================================================================
+
+
+81. [ChatGPT] REVISIÓN DE FALLOS REPETIDOS DE MEGA-MKV — DIAGNÓSTICO Y OBSERVABILIDAD
+--------------------------------------------------------------------------------
+1) ALCANCE
+- Revisados el flujo Mega-MKV de core/uploader.py (bloque download_from_url, selección y prueba de fuentes, error final) y core/mega_mkv.py (cliente HTTP, fetch_mega_mkv_post, resolución de pastes, ranking de hosts).
+- Contexto de ejecución aportado por el usuario: varios trabajos distintos terminan con RuntimeError «No se pudo descargar ... desde Mega-MKV (sin fuentes disponibles)».
+- No se modificó código de producción ni se ejecutaron descargas/pruebas contra el sitio.
+
+2) COMPORTAMIENTO CONFIRMADO EN CÓDIGO
+- download_from_url() construye el mensaje genérico «sin fuentes disponibles» cuando no quedan hosts/embeds tras la extracción, ranking, filtros y selección, y no se ha acumulado un error más específico. Por tanto, el mensaje no demuestra por sí solo que el sitio esté caído ni identifica la fase que falló.
+- En core/mega_mkv.py, la resolución de páginas pastesmkv se ejecuta con asyncio.gather(..., return_exceptions=True). Los resultados que son excepciones no se convierten en un diagnóstico visible en el objeto final; solo los ParsedPasteResult válidos se procesan.
+- La resolución de enlaces FS también usa gather(..., return_exceptions=True), y los resultados que no son URL string válida se descartan silenciosamente.
+- El cliente HTTP devuelve texto vacío si no logra una respuesta utilizable; varios fallos de transporte se registran solo a nivel DEBUG. Esto puede hacer que una página no obtenida y una ficha obtenida sin enlaces converjan en una salida poco informativa.
+- La selección de fuentes en uploader.py aplica filtros por URL excluida, proveedor preferido y resolución estricta antes de probar hosts/embeds. Si el conjunto queda vacío, el mensaje final puede ser «sin fuentes disponibles» sin indicar cuál de esos pasos lo dejó vacío.
+
+3) CONCLUSIÓN Y LÍMITE
+- La hipótesis principal que encaja con los logs es que la ficha se obtiene pero la cadena de extracción/resolución de enlaces devuelve cero fuentes utilizables, o que la petición inicial no entrega HTML/JSON utilizable. Los logs actuales no permiten distinguir esas posibilidades.
+- No hay evidencia suficiente para atribuirlo a una caída general de Mega-MKV, a Cloudflare, ni a un fallo de Mega.nz. Tampoco se puede afirmar que los cuatro títulos compartan la misma causa.
+
+4) CAMBIO SOLICITADO A GEMINI (OBSERVABILIDAD, SIN CAMBIAR LA LÓGICA DE ACCESO)
+- Añadir diagnóstico estructurado por etapa: resultado HTTP/status de la ficha (sin volcar cookies ni datos sensibles), método WP REST vs HTML fallback, cantidad de bloques parseados, cantidad de pastes/direct-hosts, resultados de resolución (éxitos/fallos por tipo de excepción), enlaces válidos antes/después de filtros y motivo exacto si el conjunto final queda vacío.
+- No silenciar excepciones devueltas por gather(return_exceptions=True): registrar tipo y etapa de fallo de forma acotada, sin incluir tokens, cookies ni URLs completas sensibles.
+- Distinguir explícitamente «ficha inaccesible/no parseable», «ficha sin fuentes publicadas», «resolución de enlaces fallida» y «fuentes descartadas por filtros», conservando el mensaje de usuario breve y dejando el detalle en logs.
+- Añadir pruebas unitarias con respuestas simuladas para: ficha sin HTML/JSON, ficha sin bloques, fallo de paste, fallo de unwrap y filtros que dejan cero candidatos. Las pruebas deben validar tanto el resultado como los logs/diagnósticos.
+- No modificar el comportamiento de descarga ni introducir mecanismos para eludir verificaciones o controles del sitio como parte de esta tarea; el objetivo aquí es poder identificar la causa real.
+
+5) ESTADO DE VERIFICACIÓN
+- Inspección estática del código actual; no se reprodujo el fallo contra el sitio ni se ejecutaron tests en este turno.
+- El commit de código más reciente del repositorio sigue siendo 8844e9e; el commit f180e00f es solo la revisión documental de la sección 80. No se encontró un cambio de código posterior en esta revisión.
+- No se modificó código de producción. Esta sección se añade al documento único de coordinación para Gemini.
+================================================================================

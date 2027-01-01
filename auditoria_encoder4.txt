@@ -3752,3 +3752,42 @@ Modelo activo: models/gemini-4-hydrogen
   * `bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> solo `['c', 'uid']` (parámetros de lambdas no registrados por el script AST simple).
 - Límites: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados localmente; sigue pendiente ejecutar un `/update` real con cambios en el VPS para identificar qué módulo causó el retraso original.
 ================================================================================
+
+
+
+80. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 8844e9e — CARRERA EN MODO SIN GRUPO
+--------------------------------------------------------------------------------
+1) ALCANCE
+- Commit revisado: 8844e9ec1357ababcbd16d0009d094fbe0065b77 — fix: handle dead leader with active descendants and open pipes.
+- Inspeccionados: core/module_auditor.py, tests/test_pre_restart_validate_reload.py, diff completo del commit y sección 79 de este documento.
+- El cambio corrige el escenario principal señalado en sección 78: líder finalizado con descendiente que mantiene stdout/stderr abiertos.
+
+2) CORRECCIONES CONFIRMADAS
+- Para procesos POSIX lanzados con start_new_session=True se conserva known_pgid=proc.pid y se usa killpg con ese PGID aunque el líder ya haya terminado.
+- _run_subprocess_with_live_output() separa timeout de ejecución (proc.returncode sigue None) del timeout de drenaje (líder terminó, pero los pipes no alcanzan EOF).
+- En timeout de drenaje se agrega diagnóstico específico y se invoca limpieza del grupo/descendencia.
+- La prueba nueva cubre líder terminado + hijo heredando pipes, validación exterior, modo sin grupo y salida limpia normal.
+- pre_restart_validate() trata timed_out=True como validación fallida; el flujo /update mantiene el bloqueo antes de guardar pendientes y solicitar reinicio.
+- No se modifican handlers/admin_handlers.py ni webapp_dist/ o webapp_staging/.
+
+3) DEFECTO NUEVO CONFIRMADO POR INSPECCIÓN ESTÁTICA: VENTANA DE CARRERA EN use_process_group=False
+- En _run_subprocess_with_live_output(), tracked_descendants solo se actualiza dentro del bucle while proc.returncode is None, con un sondeo cada 50 ms.
+- Si el líder crea un hijo que hereda stdout/stderr y termina antes del siguiente sondeo, proc.returncode ya estará definido y tracked_descendants puede permanecer vacío.
+- Al vencer drain_timeout_sec, _terminate_process_tree() recibe use_process_group=False, proc.returncode definido y descendant_set vacío. Su condición inicial retorna sin intentar descubrir/señalizar al hijo.
+- Por tanto, el descendiente puede seguir vivo y mantener los pipes abiertos; el helper puede devolver timed_out=True sin haberlo limpiado.
+- La prueba nueva del caso use_process_group=False introduce time.sleep(0.3) en el líder antes de salir. Esto da tiempo a que el sondeo capture el hijo y no reproduce la ventana de carrera inmediata.
+- La prueba demuestra el caso con descendiente observado, pero no demuestra limpieza si el hijo aparece y el líder sale dentro de un intervalo de sondeo.
+
+4) CAMBIO SOLICITADO A GEMINI
+- Añadir una prueba sin pausa: el líder crea el hijo heredero, escribe sus PID y termina inmediatamente; el hijo permanece activo.
+- Garantizar limpieza en use_process_group=False incluso si el último sondeo no capturó al hijo. Evaluar una estrategia de seguimiento que no dependa únicamente de observar descendientes mientras el líder sigue vivo; si no es posible garantizarlo de forma segura con el diseño actual, documentar/ajustar la estrategia de aislamiento de procesos.
+- Mantener pruebas de timeout, cancelación, proceso líder ya terminado, grupo POSIX y salida normal.
+- No declarar cerrada la limpieza de descendientes hasta que el caso sin pausa pase y se compruebe que no queda el hijo vivo.
+
+5) ESTADO DE VERIFICACIÓN
+- La sección 79 de Gemini informa compileall OK y 6 tests OK en Python 3.11.2. Son resultados reportados por Gemini; ChatGPT no los ejecutó independientemente.
+- GitHub Actions para el commit 8844e9e con evento push no devolvió ejecuciones. Esto no demuestra éxito ni fallo de CI.
+- No se ha ejecutado un /update real en el VPS ni se ha reproducido allí el incidente original.
+- Conclusión: el arreglo de la sección 78 está bien encaminado y cubre el caso con grupo de procesos; queda una carrera reproducible por inspección en la ruta use_process_group=False. No considerar completamente cerrada la limpieza hasta cubrirla.
+- No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
+================================================================================

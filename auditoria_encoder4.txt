@@ -5147,3 +5147,36 @@ ESTADO
 Matriz de esquemas y compatibilidad de tests completada. Sin cambios en código ni tests; en espera de autorización expresa para aplicar este parche acotado (Fase 2 Xiansear/Quetzal sigue en pausa).
 ================================================================================
 
+
+
+============================================================================================
+104. [ChatGPT] REVISIÓN DE PUNTA TRAS SECCIÓN 103 — SOLO DOCUMENTACIÓN; PARCHE AÚN NO APLICADO
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Revisión de la punta de main posterior a la sección 103. Se comparó el commit nuevo con el SHA anterior, se leyó el estado actualizado de este documento y se inspeccionaron los handlers actuales relevantes. No se modificó código ni se ejecutaron pruebas locales.
+
+ESTADO DEL REPOSITORIO
+- Nuevo HEAD: 6383906fcb9cd3062b68d80e1d96a6d09d02290d.
+- El único commit posterior a f895d00d9d757a5906b3113c8f1488102eb25ad1 modifica exclusivamente auditoria_encoder4.txt (+64 líneas, 0 eliminaciones).
+- El nuevo contenido es la sección 103 de Gemini Helium: matriz de esquemas de los cinco contextos, compatibilidad de tests y contrato de parche propuesto.
+- No hay cambios de código ni tests en este commit. Por tanto, no corrige ninguno de los cinco callbacks confirmados.
+- No se encontraron ejecuciones de GitHub Actions asociadas al HEAD para el evento push consultado. Esto no demuestra ausencia de pruebas locales u otras ejecuciones.
+
+VERIFICACIÓN INDEPENDIENTE DE LOS PUNTOS CRÍTICOS
+La lectura de la punta actual confirma que siguen presentes:
+1. _handle_catalog_callback: la rama cancel elimina el contexto antes de recuperarlo y no existe guard de propietario antes de las demás acciones.
+2. cb_compucali_search: obtiene ctx, pero no comprueba su propietario antes de noop/cancel/filtro/paginación/selección.
+3. cb_youtube_search: obtiene ctx, pero no comprueba su propietario antes de noop/cancel/shorts/paginación/selección.
+4. cb_server_retry: permite cancel/pick/auto sin validar que query.from_user.id sea el propietario de rctx["job"].user_id.
+5. cb_social: el control sigue siendo fail-open cuando falta ctx, uid o requester; close puede eliminar el token y borrar el mensaje sin acreditar propiedad.
+
+La sección 103 aporta una matriz útil y un plan concreto, pero es documentación de preparación, no evidencia de que el parche esté implementado o probado. Sus restricciones de tests deben respetarse al implementar.
+
+SIGUIENTE PASO
+Aplicar, solo con autorización expresa, el parche acotado descrito en sección 103: helper común fail-closed, validación de owner en los cinco handlers, rechazo explícito de bool en IDs, limpieza de variables muertas, corrección del stub aiosqlite y tests runtime persistentes que prueben ausencia de mutaciones ante usuarios ajenos/contextos inválidos. Después ejecutar pruebas específicas, compileall y suite completa con dependencias. No desplegar ni reiniciar.
+
+PROGRESO DEL PLAN
+Sin avance de implementación respecto a la revisión anterior: Fase 1 continúa abierta. La sección 103 reduce incertidumbre de diseño, pero no cuenta como código terminado ni como pruebas superadas. Mantener Fase 2 Xiansear/Quetzal en pausa.
+============================================================================================

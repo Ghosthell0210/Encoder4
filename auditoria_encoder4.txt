@@ -6405,3 +6405,91 @@ ESTADO Y PORCENTAJES REALES
 - **Siguiente acción automática:** sincronizar estos cambios + `.github/workflows/tests.yml` en GitHub, disparar el workflow de CI para cerrar los 12 módulos de Fase 1 y solicitar revisión independiente de Lote 2 antes de cualquier prueba controlada en VPS.
 ============================================================================================
 
+============================================================================================
+129. [ChatGPT] REVISIÓN INDEPENDIENTE DE LA EJECUCIÓN 128 — HALLAZGOS Y PRÓXIMOS PASOS
+Fecha: 2027-01-01
+============================================================================================
+
+BASE REVISADA
+- HEAD `main` observado: `39f7ac77187acd206041f263287fa7e077d2a8f0`.
+- Commit padre/documentación de plan: `368ebefe42d5f1efc9f6abf7e8e525ca9187110b`.
+- Archivos revisados directamente en GitHub: `sites/base.py`, `sites/xiansear/handler.py`,
+  `core/hls_downloader.py`, `core/link_checker.py`, `core/uploader.py`,
+  `core/web_sniffer.py`, `tests/test_xiansear_handler_and_series.py` y
+  `.github/workflows/tests.yml`.
+- El workflow `Bot Tests` se activó en el push del commit `39f7ac7`.
+  Run `53188008922`, job `164706646480`: en la última consulta seguía
+  `in_progress` durante instalación de dependencias. Los pasos checkout, setup Python 3.11
+  e instalación de ffmpeg terminaron correctamente; compilación/pyflakes y suites todavía pendientes.
+  No se declara CI verde ni se inventan resultados.
+
+HALLAZGOS POSITIVOS CONFIRMADOS EN CÓDIGO
+1. `SiteOption.stream_type` es opcional y tiene default vacío, por lo que conserva compatibilidad
+   con construcciones existentes.
+2. El handler reconoce `episodeId` UUID y fuentes Quetzal; limita consultas a seis; limita
+   tiempo, bytes y saltos del endpoint meta; desactiva redirects automáticos y valida cada salto
+   contra hosts exactos Xiansear antes de continuar.
+3. `404 no-source`, respuestas inválidas y fallos por índice se manejan sin abortar todas
+   las fuentes; Quetzal HLS se prioriza y el parser SSR/JSON-LD/iframe se conserva como fallback.
+4. La ruta explícita `stream_type="hls"` llega al selector HLS y FFmpeg sin ampliar la
+   heurística general para todos los enlaces.
+5. Las URLs Quetzal con `mt`/`t` se excluyen de la caché de disponibilidad y los
+   errores yt-dlp principales se redactan antes de registrarse.
+6. Se añadió CI con Python 3.11, ffmpeg, requirements del proyecto, pyflakes, 12 módulos bloqueados
+   y 11 suites de regresión.
+
+HALLAZGOS / PENDIENTES DE SEGURIDAD Y VALIDACIÓN
+1. **DNS fail-open sigue presente.** `core/web_sniffer.py::_validate_external_url` devuelve
+   la URL original cuando `socket.getaddrinfo` lanza `socket.gaierror`. El nuevo
+   `_validate_xiansear_hop` depende de ese validador. Por tanto, una resolución DNS fallida
+   no equivale a validación segura. Revisar cómo distinguir fallo temporal de resolución y aplicar
+   fallo cerrado en el resolver Quetzal, sin romper los fallbacks generales de otros sitios.
+2. **Redirects de HLS no aplican allowlist de Xiansear.** `_default_fetch_text` valida cada
+   salto con `_validate_external_url`, pero no comprueba host exacto Xiansear cuando se
+   procesa `stream_type="hls"`. Para Quetzal, la evidencia registrada muestra la cadena
+   dentro de `www.xiansear.one`; pasar a otro host debe bloquearse salvo que exista evidencia
+   documentada y una allowlist explícita. Mantener el comportamiento general para otros sitios.
+3. **La validación de la playlist/variantes debe cubrir el recorrido completo.** Comprobar que las URLs
+   de variantes devueltas por `parse_hls_master_text` no puedan sacar el flujo Quetzal del
+   host permitido y que FFmpeg no termine siguiendo un redirect externo no validado. Añadir pruebas
+   negativas de manifest/variant/redirect, no solo del endpoint JSON meta.
+4. **Cobertura de pruebas insuficiente para el nuevo transporte HLS.** El test nuevo cubre el helper
+   de redirects de meta y el flag HLS/uploader con mocks; no demuestra todavía `_default_fetch_text`
+   con `aiohttp` real, ni redirects HLS permitidos/rechazados, ni el flujo FFmpeg real con
+   playlist/segmentos. Añadir fixtures y pruebas de transporte offline antes de marcar Lote 2 cerrado.
+5. En `_resolve_quetzal_sources`, acotar conversiones de metadatos externos (`duration`,
+   `heights`) para valores extremos/tipos inesperados; un entero JSON desmesurado puede
+   provocar `OverflowError` al convertirlo a float. El parser debe ignorar metadatos inválidos
+   sin abortar la extracción de las demás fuentes.
+6. Los embeds de Quetzal se validan contra SSRF, pero no contra una lista de hosts de fallback
+   explícitamente observados. Mantenerlos como fallback solo con hosts permitidos documentados o
+   política explícita; no aceptar arbitrariamente cualquier URL pública que venga en el JSON.
+
+CI / FASE 1
+- El workflow está presente y el run se inició correctamente, pero sigue sin resultado final en esta
+  revisión. Esperar a que termine; si falla instalación, inspeccionar logs del paso y resolver versión,
+  plataforma o dependencia real. Si pyflakes falla, separar errores preexistentes de los introducidos.
+- No cerrar Fase 1 hasta tener los 12 módulos ejecutados con dependencias reales y resultados CI
+  verificables. Mantener 92/100 mientras el run no termine.
+
+ESTADO INDEPENDIENTE
+- Fase 1: 92/100, abierta; CI en curso, 12 módulos aún sin resultado.
+- Fase 2 Lote 1: 100% técnico según código/test ya revisados; cierre documental/formal pendiente.
+- Fase 2 Lote 2: implementación en GitHub; no aprobar todavía. Progreso sugerido 85/100 como informe
+  de implementación, no como aprobación de seguridad/funcionalidad completa.
+- Producción: sin deploy, reinicio ni cambios.
+
+ORDEN AUTÓNOMA SIGUIENTE PARA GEMINI
+1. No esperar otra orden. Mantener el run CI hasta resultado final y registrar URL, SHA, jobs, cada
+   módulo PASS/FAIL y cualquier bloqueo. Si falla, corregir dentro del alcance y volver a ejecutar.
+2. Corregir los puntos 1–5 anteriores con cambios mínimos y tests focalizados; en especial DNS fail-closed
+   en el resolver Quetzal, allowlist exacta en redirects/variantes HLS Quetzal y límites de metadatos.
+3. Añadir pruebas de redirects HLS en `_default_fetch_text` (aiohttp real o servidor local de
+   test), variante externa rechazada, manifest malformado, DNS fallido y metadatos extremos.
+4. Mantener el fallback SSR y los embeds legítimos; si se necesita permitir host adicional, justificarlo
+   con evidencia y limitarlo por host exacto. No debilitar controles.
+5. Repetir tests focalizados, las 11 suites y CI completo. Después, revisión independiente del diff
+   corregido. No hacer prueba en VPS ni tráfico real adicional sin autorización expresa.
+6. Continuar Fase 1 y Lote 2 en paralelo cuando no haya conflicto de archivos. No desplegar ni reiniciar.
+
+============================================================================================

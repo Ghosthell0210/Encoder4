@@ -27,6 +27,11 @@ class TestCallbackAuth(unittest.TestCase):
         self.assertFalse(callback_owner_matches(101, None, 900))
         self.assertFalse(callback_owner_matches(101, "invalid", 900))
         self.assertFalse(callback_owner_matches(0, 101, 900))
+        self.assertFalse(callback_owner_matches(True, 1, 900))
+        self.assertFalse(callback_owner_matches(1, True, 900))
+        self.assertFalse(callback_owner_matches(1, 1, True))
+        self.assertFalse(callback_owner_matches(False, 101, 900))
+        self.assertFalse(callback_owner_matches(101, False, 900))
 
     def test_runtime_guard_allows_owner_and_bot_owner(self):
         for user_id in (101, 900):
@@ -38,7 +43,15 @@ class TestCallbackAuth(unittest.TestCase):
             self.assertEqual(query.answers, [])
 
     def test_runtime_guard_denies_foreign_user_and_missing_owner(self):
-        for user_id, owner_id in ((202, 101), (101, None), (101, "invalid"), (None, 101)):
+        for user_id, owner_id in (
+            (202, 101),
+            (101, None),
+            (101, "invalid"),
+            (None, 101),
+            (True, 1),
+            (1, True),
+            (False, 101),
+        ):
             query = FakeQuery(user_id)
             allowed = asyncio.run(authorize_callback_owner(
                 query, resource_owner_id=owner_id, bot_owner_id=900

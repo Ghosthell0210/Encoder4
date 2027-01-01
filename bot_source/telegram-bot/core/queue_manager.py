@@ -1409,6 +1409,8 @@ class QueueManager:
 
     @staticmethod
     def _validated_owner_id(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
         try:
             owner_id = int(value)
         except (TypeError, ValueError, OverflowError):

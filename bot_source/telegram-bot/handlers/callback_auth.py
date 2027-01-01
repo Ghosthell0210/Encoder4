@@ -6,7 +6,13 @@ from typing import Any
 
 
 def callback_owner_matches(requester_id: Any, resource_owner_id: Any, bot_owner_id: Any) -> bool:
-    """True solo si los IDs son enteros positivos y el solicitante es dueño o admin."""
+    """True solo si los IDs son enteros positivos (no bool) y el solicitante es dueño o admin."""
+    if (
+        isinstance(requester_id, bool)
+        or isinstance(resource_owner_id, bool)
+        or isinstance(bot_owner_id, bool)
+    ):
+        return False
     try:
         requester = int(requester_id)
         resource_owner = int(resource_owner_id)

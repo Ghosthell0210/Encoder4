@@ -4728,8 +4728,14 @@ def register_user_handlers(
             return
         action, search_id = parts[1], parts[2]
         ctx = pending_searches.get(search_id)
-        if not ctx:
-            await query.answer("Búsqueda expirada. Usa /buscar de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Búsqueda expirada. Usa /buscar de nuevo.",
+            unauthorized_message="No tienes permiso para usar esta búsqueda.",
+        ):
             return
         if action == "noop":
             await query.answer()
@@ -6269,6 +6275,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^srvr:"))
     async def cb_server_retry(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":")
         if len(parts) < 3:
@@ -6276,8 +6283,15 @@ def register_user_handlers(
         action = parts[1]
         retry_token = parts[2]
         rctx = queue_mgr.pending_retry_jobs.get(retry_token)
-        if not rctx:
-            await query.answer("Este respaldo expiró. Envía el enlace nuevamente.", show_alert=True)
+        retry_owner = getattr(rctx.get("job"), "user_id", None) if rctx else None
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=retry_owner,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(rctx),
+            expired_message="Este respaldo expiró. Envía el enlace nuevamente.",
+            unauthorized_message="No tienes permiso para gestionar este respaldo.",
+        ):
             return
         if action == "cancel":
             queue_mgr.pending_retry_jobs.pop(retry_token, None)
@@ -8205,7 +8219,6 @@ def register_user_handlers(
             await query.answer()
             return
         _, act, job_id = parts
-        uid = int(query.from_user.id)
         job_owner = queue_mgr.get_job_owner_id(job_id)
         if not await authorize_callback_owner(
             query,
@@ -8233,7 +8246,6 @@ def register_user_handlers(
             await query.answer()
             return
         _, act, job_id = parts
-        uid = int(query.from_user.id)
         prompt_owner = queue_mgr.get_password_prompt_owner_id(job_id)
         if not await authorize_callback_owner(
             query,
@@ -8261,7 +8273,6 @@ def register_user_handlers(
             await query.answer()
             return
         _, act, job_id = parts
-        uid = int(query.from_user.id)
         confirm_owner = queue_mgr.get_low_disk_confirm_owner_id(job_id)
         if not await authorize_callback_owner(
             query,
@@ -8285,15 +8296,21 @@ def register_user_handlers(
             await query.answer()
             return
         prefix, action, cat_id = parts[0], parts[1], parts[2]
+        ctx = pending_catalogs.get(cat_id)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Catálogo expirado. Usa /estrenos o /ranking de nuevo.",
+            unauthorized_message="No tienes permiso para usar este catálogo.",
+        ):
+            return
         if action == "cancel":
             pending_catalogs.pop(cat_id, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
             await query.answer("Cerrado.")
-            return
-        ctx = pending_catalogs.get(cat_id)
-        if not ctx:
-            await query.answer("Catálogo expirado. Usa /estrenos o /ranking de nuevo.", show_alert=True)
             return
         if action == "noop":
             await query.answer()
@@ -8431,8 +8448,14 @@ def register_user_handlers(
             return
         action, search_id = parts[1], parts[2]
         ctx = pending_youtube_searches.get(search_id)
-        if not ctx:
-            await query.answer("Búsqueda expirada. Usa /youtube de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Búsqueda expirada. Usa /youtube de nuevo.",
+            unauthorized_message="No tienes permiso para usar esta búsqueda.",
+        ):
             return
         if action == "noop":
             await query.answer()

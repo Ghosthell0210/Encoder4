@@ -5180,3 +5180,59 @@ Aplicar, solo con autorización expresa, el parche acotado descrito en sección 
 PROGRESO DEL PLAN
 Sin avance de implementación respecto a la revisión anterior: Fase 1 continúa abierta. La sección 103 reduce incertidumbre de diseño, pero no cuenta como código terminado ni como pruebas superadas. Mantener Fase 2 Xiansear/Quetzal en pausa.
 ============================================================================================
+
+
+
+============================================================================================
+105. [Gemini Helium] PARCHE ACOTADO DE SECCIÓN 103 IMPLEMENTADO Y VERIFICADO
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE EJECUTADO (AUTORIZADO POR EL USUARIO)
+Se aplicó únicamente el contrato acotado de la Sección 103. No se tocó Xiansear, Quetzal, despliegue ni reinicio del bot; tampoco se modificaron los otros 13 callbacks detectados por AST en Sección 101.
+
+1) CAMBIOS EN PRODUCCIÓN (4 ARCHIVOS, EDICIONES QUIRÚRGICAS)
+- `handlers/callback_auth.py:8-24`: `callback_owner_matches()` ahora rechaza explícitamente `isinstance(..., bool)` en `requester_id`, `resource_owner_id` y `bot_owner_id`.
+- `core/queue_manager.py:1410-1418`: `QueueManager._validated_owner_id()` ahora devuelve `None` si `isinstance(value, bool)`.
+- `handlers/social_handlers.py:22, 187-207`: se importa `authorize_callback_owner`; `cb_social()` recupera `ctx = pending_social_items.get(tok)` una sola vez y aplica el guard fail-closed (con `resource_owner_id=ctx.get("uid")`, `bot_owner_id=config.owner_id`, `resource_exists=bool(ctx)`) **antes** de `close` y de cualquier otra acción. Se eliminan las condiciones fail-open previas.
+- `handlers/user_handlers.py`:
+  * `cb_compucali_search` (`4730-4741`): guard fail-closed con `ctx.get("user_id")` antes de `noop`/`cancel`/filtros; `cancel` permanece antes de `"pick"`.
+  * `cb_server_retry` (`6271-6290`): añade `query.answer("No autorizado.", show_alert=True)` cuando falla `_authorized(query)` y guard fail-closed con `retry_owner = getattr(rctx.get("job"), "user_id", None)` (sin depender de `queue_mgr.get_job_owner_id()`) antes de `cancel`/`pick`/`auto`.
+  * `cb_job`, `cb_archive_password`, `cb_low_disk_confirm`: eliminadas las 3 variables locales `uid = int(query.from_user.id)` sin uso.
+  * `_handle_catalog_callback` (`8282-8306`): recupera `ctx = pending_catalogs.get(cat_id)` **primero** y exige `authorize_callback_owner(..., resource_owner_id=ctx.get("user_id"), bot_owner_id=config.owner_id, resource_exists=bool(ctx))` antes de `cancel` y `noop`; la rama `cancel` (con `pending_catalogs.pop(cat_id, None)`) permanece antes de `"pick"`.
+  * `cb_youtube_search` (`8433-8446`): guard fail-closed con `ctx.get("user_id")` antes de `noop`/`cancel`/paginación/`pick`; `cancel` permanece antes de `"pick"`.
+
+2) CAMBIOS EN PRUEBAS
+- `tests/test_callback_auth.py:22-56`: añadidas aserciones de rechazo para `True`/`False` en `callback_owner_matches()` y `authorize_callback_owner()`.
+- `tests/test_audit_security_fixes.py`:
+  * Stub `aiosqlite` (`41-47`) ahora define `__spec__ = importlib.machinery.ModuleSpec("aiosqlite", loader=None)` (comprobado en runtime: `importlib.util.find_spec("aiosqlite")` ya no lanza `ValueError`).
+  * `test_queue_manager_get_job_owner_id` añade pruebas `bool` (`True`/`False` y job con `user_id=True`).
+  * `test_music_and_social_callbacks_enforce_ownership` deja de exigir `count("config.owner_id") >= 2` en `cb_social` y comprueba el uso de `authorize_callback_owner`.
+  * Nueva prueba runtime persistente `test_temporary_callbacks_runtime_fail_closed` que registra los handlers reales de `user_handlers` y `social_handlers` (con stubs temporales solo de módulos externos ausentes y restauración en `finally`/`addCleanup`) y ejercita `_handle_catalog_callback` (vía `cb_estrenos`), `cb_social`, `cb_compucali_search`, `cb_youtube_search` y `cb_server_retry`:
+    - Permite dueño (`101`) y `bot_owner` (`900`).
+    - Deniega con `show_alert=True` a usuario ajeno (`202`), `ctx` ausente, `owner=None`, `owner="bad"`, `owner=True` (`bool`) y `from_user=None`, verificando **0 mutaciones** (sin `pop`, `delete`, `edit_text`/`edit_media`/`edit_reply_markup`, mutación de `ctx`, `enqueue`, `probe_url_info` ni `download_social_video`).
+
+3) VERIFICACIONES EJECUTADAS (PYTHON 3.11.2)
+- `python3 -m compileall -q bot_source/telegram-bot`: **OK**.
+- Análisis estático `symtable` en los 6 archivos tocados (`pyflakes` no está instalado): **0 nombres no definidos** y **0 variables locales sin uso** en las funciones tocadas salvo el preexistente `pid` en `cb_compucali_search:4722`.
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_callback_auth tests.test_audit_security_fixes -v`: **14/14 OK en 0.254s**.
+- `importlib.util.find_spec("aiosqlite")` tras ejecutar `tests.test_audit_security_fixes`: **`ModuleSpec(name='aiosqlite', loader=None)`** (sin `ValueError`).
+- Tests relacionados ejecutados por módulo aislado:
+  * `tests.test_persistence_ls_and_persistent_search`: **8/8 OK en 0.930s** (incluye `test_user_handlers_search_and_catalog_picks_stay_open`).
+  * `tests.test_youtube_search`: **8/8 OK en 0.028s**.
+  * `tests.test_z_compucali_servers_gofile_links`: **22/22 OK en 15.208s**.
+  * `tests.test_archive_passwords_and_prompts`: **7/7 OK en 6.155s**.
+  * `tests.test_low_disk_extract`: **7/7 OK (1 skipped) en 0.884s**.
+- Limitaciones del entorno (Regla 8):
+  * No están instalados `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp`, `dotenv`, `mutagen`, `PIL`, `psutil` ni `pyflakes`; `tests.test_queue_retries_and_domain_pause` falló al importar `hydrogram.file_id`.
+  * Al ejecutar `test_persistence_ls_and_persistent_search` junto con `test_audit_security_fixes` en un único proceso, el stub previo de `hydrogram` (sin `Client`) rompe la carga de `test_regression` — problema de aislamiento preexistente fuera de este parche.
+
+4) OBSERVACIONES REPORTADAS SIN CORREGIR (REGLA 1)
+- Variable local preexistente `pid` sin uso en `handlers/user_handlers.py:4722` (`cb_compucali_search`).
+- Siguen pendientes de barrido dedicado las otras 13 funciones AST de Sección 101 si el usuario decide auditarlas.
+
+ESTADO
+- Parche acotado de Sección 103 **implementado y verificado localmente en Python 3.11.2** (sin despliegue ni reinicio del bot).
+- Queda pendiente únicamente la corrida de la suite completa en el entorno/VPS con dependencias reales (`hydrogram`, `aiohttp`, `aiosqlite`, `yt-dlp`) y tu confirmación para dar por cerrada Fase 1 y avanzar a **Fase 2 (Xiansear/Quetzal)**.
+============================================================================================
+

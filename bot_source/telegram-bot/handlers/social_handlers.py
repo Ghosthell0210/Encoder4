@@ -19,6 +19,7 @@ from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardM
 
 from core.archive_tools import unique_workspace_path
 from core.music_tools import format_duration
+from handlers.callback_auth import authorize_callback_owner
 from core.social_downloader import (
     MAX_GALLERY_ITEMS,
     SocialMediaResult,
@@ -185,28 +186,26 @@ def register_social_handlers(
             await query.answer()
             return
         action, tok = parts[1], parts[2]
+        ctx = pending_social_items.get(tok)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("uid") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Sesión expirada. Reenvía el enlace con /social.",
+            unauthorized_message=(
+                "No tienes permiso para cerrar esta sesión."
+                if action == "close"
+                else "No tienes permiso para usar esta sesión."
+            ),
+        ):
+            return
         if action == "close":
-            ctx_c = pending_social_items.get(tok)
-            q_uid = getattr(query.from_user, "id", None)
-            if ctx_c and ctx_c.get("uid") is not None and q_uid is not None:
-                if int(ctx_c["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
-                    await query.answer("No tienes permiso para cerrar esta sesión.", show_alert=True)
-                    return
             pending_social_items.pop(tok, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
             await query.answer()
             return
-
-        ctx = pending_social_items.get(tok)
-        if not ctx:
-            await query.answer("Sesión expirada. Reenvía el enlace con /social.", show_alert=True)
-            return
-        q_uid = getattr(query.from_user, "id", None)
-        if ctx.get("uid") is not None and q_uid is not None:
-            if int(ctx["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
-                await query.answer("No tienes permiso para usar esta sesión.", show_alert=True)
-                return
         item: SocialMediaResult = ctx["item"]
         base_tmp = getattr(config, "temp_dir", None) or (Path(getattr(config, "data_dir", Path.cwd())) / "tmp")
         Path(base_tmp).mkdir(parents=True, exist_ok=True)

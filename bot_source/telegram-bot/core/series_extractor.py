@@ -336,18 +336,26 @@ def parse_series_episode_selection(
 
 def is_likely_series_url(url: str) -> bool:
     """Detecta rápidamente URLs de portales de donghua/anime o páginas con capítulos/temporadas."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return False
+    try:
+        parsed = urlparse(clean_url)
+    except ValueError as exc:
+        logger.debug("URL malformada en is_likely_series_url: %s", exc)
+        return False
+
     from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
     from core.lacartoons import is_lacartoons_series_url, is_lacartoons_url
 
-    if is_compucalitv_url(url):
-        return is_compucalitv_series_url(url)
-    if is_lacartoons_url(url):
-        return is_lacartoons_series_url(url)
+    if is_compucalitv_url(clean_url):
+        return is_compucalitv_series_url(clean_url)
+    if is_lacartoons_url(clean_url):
+        return is_lacartoons_series_url(clean_url)
 
-    parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    low = url.lower()
-    if is_xiansear_url(url):
+    low = clean_url.lower()
+    if is_xiansear_url(clean_url):
         return True
     if any(k in host for k in KNOWN_SERIES_HOSTS):
         return True

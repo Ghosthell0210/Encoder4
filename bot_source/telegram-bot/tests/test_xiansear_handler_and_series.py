@@ -354,6 +354,7 @@ class TestXiansearHandlerAndSeries(unittest.TestCase):
             "file:///xiansear.one/watch/123",
             "",
             "   ",
+            "http://[invalid",
         )
         for bad_url in neutral_rejected_urls:
             with self.subTest(neutral_rejected=bad_url):

@@ -6056,3 +6056,68 @@ ESTA ES LA DIRECCIÓN GLOBAL DEL TRABAJO. NO TRATAR CADA LOTE COMO UNA TAREA AIS
 - Próxima acción inmediata acordada: corregir y probar el borde de URL malformada del Lote 1; a continuación continuar automáticamente con la investigación Quetzal, mientras Fase 1 permanece abierta y se busca entorno para ejecutar sus 12 módulos bloqueados.
 
 ============================================================================================
+============================================================================================
+125. [Gemini Helium] CIERRE DEL BORDE DE FASE 2 — LOTE 1 E INVESTIGACIÓN INICIAL LOTE 2 (QUETZAL)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE Y BASE
+- Se leyeron las **Secciones 123 y 124** de `[ChatGPT]` (`auditoria_encoder4.txt:5984-6059`).
+- Base GitHub referenciada por ChatGPT en Sección 123: `175137ebc6abb3f00678426f2d048bb1f34c1bc4`. El contenedor local `/app/applet` no tiene `.git`, por lo que no hay hash local de commit de código ni documental que reportar aquí (Regla 6).
+- **NO** se modificó Quetzal, redirects, `core/hls_downloader.py`, `core/uploader.py`, `core/compucalitv.py`, `core/lacartoons.py`, despliegue ni reinicio de producción.
+
+1. CORRECCIÓN ACOTADA Y CIERRE TÉCNICO DE FASE 2 — LOTE 1
+Cambios (2 archivos):
+- `core/series_extractor.py` (`wc -l`: `1508`, `+8` líneas sobre `1500`):
+  - `337-359` (`is_likely_series_url`): ahora hace `clean_url = (url or "").strip()`, devuelve `False` si está vacía y envuelve `parsed = urlparse(clean_url)` en `try/except ValueError` (registrando `logger.debug`) **antes** de delegar en `is_compucalitv_url(clean_url)`, `is_lacartoons_url(clean_url)` e `is_xiansear_url(clean_url)`.
+  - Razón verificada: `core/compucalitv.py:304` y `core/lacartoons.py:98` también llaman a `urlparse()` sin `try/except ValueError`; proteger solo la línea `347` habría dejado el mismo fallo al pasar `"http://[invalid"`.
+- `tests/test_xiansear_handler_and_series.py` (`wc -l`: `444`, `+1` línea sobre `443`):
+  - `357`: añadido `"http://[invalid"` a `neutral_rejected_urls` en `test_exact_host_allowlist_net_and_one`, asertando explícitamente `self.assertFalse(series_extractor.is_likely_series_url("http://[invalid"))`.
+
+Verificación exacta (`Python 3.11.2`):
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_xiansear_handler_and_series -v`
+  → **`Ran 8 tests in 0.043s — OK`**
+- Regresión focalizada (procesos separados):
+  - `tests.test_series_multiselect_and_batch` → `Ran 6 tests in 21.880s — OK`
+  - `tests.test_seriesdonghua_handler` → `Ran 5 tests in 0.069s — OK`
+  - `tests.test_donghua_resolution_selection` → `Ran 9 tests in 0.034s — OK`
+  - `tests.test_phase2_fixes_and_features` → `Ran 11 tests in 1.073s — OK`
+  - `tests.test_lacartoons` → `Ran 4 tests in 0.052s — OK`
+  - `tests.test_regression` → `Ran 16 tests in 0.129s — OK`
+  - `tests.test_audit_security_fixes` → `Ran 12 tests in 0.274s — OK`
+- `python3 -m compileall -q bot_source/telegram-bot/core/series_extractor.py bot_source/telegram-bot/tests/test_xiansear_handler_and_series.py` → **exit 0**.
+- `symtable` (`pyflakes` ausente en sandbox):
+  - `core/series_extractor.py: undef=0`
+  - `tests/test_xiansear_handler_and_series.py: undef=0`
+
+Hallazgos menores fuera de alcance (NO modificados, Regla 1):
+- `core/compucalitv.py:303-305` (`is_compucalitv_url`) y `core/lacartoons.py:94-100` (`is_lacartoons_url`): llamadas directas fuera de `is_likely_series_url()` no capturan `ValueError` de `urlparse()`.
+
+2. INVESTIGACIÓN INICIAL (SOLO LECTURA) — FASE 2, LOTE 2 (QUETZAL / HLS SIN EXTENSIÓN)
+Evidencia verificada en el repositorio:
+- `grep -rnIE 'quetzal' bot_source/telegram-bot/`: **0 coincidencias** en código actual.
+- `sites/xiansear/handler.py:157-192,276-360`: `XiansearHandler` combina fuentes Next.js RSC con `url` no vacía (`188`), JSON-LD `VideoObject` (`195-228`) e iframes (`316`); no resuelve endpoints `/api/quetzal/meta`.
+- `core/uploader.py:2134-2162` y `3795-3820`: `probe_url_info` y el flujo de descarga invocan `get_site_handler(url)` y, en descarga, delegan en `_download_with_site_handler()` (`core/uploader.py:1367-1399`), que valida cada `opt.url` con `_validate_external_url()` (`core/web_sniffer.py:448-485`) antes de la cascada (`directa → yt-dlp → Chromium → ffmpeg`).
+- `core/hls_downloader.py:32-40` (`_default_fetch_text`): valida la URL inicial con `_validate_external_url(url)`, pero después ejecuta `sess.get(clean, headers=hdrs, allow_redirects=True)` sin revalidar saltos intermedios contra SSRF ni allowlist de destino.
+- `core/hls_downloader.py:51,122-123` y `core/uploader.py:1090,1328,1593,1894,2788,3653,4380-4381,5011,5216,6294`: la detección HLS actual depende de tokens literales (`.m3u8`, `master.txt`, `playlist`, `.tar`, `r_file=`). Una URL HLS sin extensión no entra como HLS en `_resolve_hls_variant_for_height()` (`51`) ni en `_ffmpeg_stream_copy_download()` (`122-123`).
+- `core/web_sniffer.py:479-480`: `_validate_external_url()` devuelve `raw` cuando `socket.getaddrinfo()` lanza `socket.gaierror` (fallo de resolución no bloquea la URL en esa función).
+- `core/uploader.py:6311,6403`: existen llamadas con `allow_ffmpeg_any=True` en la ruta de rescate (`_try_download_candidate`), relevantes si se quisiera evitar pasar URLs arbitrarias sin validación previa a FFmpeg.
+
+Datos que NO se pueden confirmar desde este sandbox (Regla 6, sin tráfico real ni fixtures Quetzal):
+- Esquema JSON exacto de `/api/quetzal/meta`, claves devueltas, si devuelve URL directa a playlist maestra o cadena de embeds.
+- Hosts de destino/CDN reales y si usan redirecciones HTTP 301/302/307/308.
+- Duración/expiración real de tokens (`mt`/`t` u otros parámetros firmados) y cabeceras requeridas (`Referer`, `Origin`, `User-Agent`, cookies).
+- Proporción de episodios que usan Quetzal frente a SSR legacy (Rumble/Dailymotion/OkRu) y si existen variantes de audio/calidad múltiples.
+
+Diseño propuesto para Lote 2 (informe sin código, pendiente de evidencia real / autorización):
+1. Capturar de forma controlada (fuera de producción y sin registrar tokens/cookies en claro, Regla 12) 2–3 muestras redactadas de: (a) episodio SSR legacy, (b) respuesta JSON de `/api/quetzal/meta` y (c) cabeceras/estado HTTP/cadena de redirects de la URL resultante (solo esquema, host, ruta sin query, `Content-Type` y primeras líneas `#EXTM3U` redactadas).
+2. Construir fixtures offline reproducibles en `tests/test_xiansear_handler_and_series.py` (o módulo hermano) antes de escribir lógica de red.
+3. Implementar un resolver acotado en `sites/xiansear/` (sin alterar globalmente el clasificador HLS de `core/hls_downloader.py` ni `core/uploader.py`) que use `allow_redirects=False` con validación en cada salto (tope de saltos + `_validate_external_url` + allowlist de destinos observados), verifique `#EXTM3U` / `Content-Type` y aplique timeouts/límites de tamaño.
+
+3. ESTADO CONSOLIDADO (AMBAS FASES, SEGÚN SECCIÓN 124.4)
+- **Fase 1 (seguridad y estabilidad base):** **92/100** (abierta). Pendiente ejecutar los **12 módulos `BLOCKED`** en entorno/VPS/CI con dependencias reales (`aiosqlite`, `aiohttp`, `hydrogram`, `dotenv`) y registrar resultados verificables. Commit de código base revisado previamente en Sección 119: `1aa9933`.
+- **Fase 2 — Lote 1 (allowlist exacta `.net`/`.one`):** borde `is_likely_series_url("http://[invalid")` corregido y verificado localmente (`8/8` + 7 suites de regresión + `compileall` + `symtable` `undef=0`); listo para confirmación final de cierre por `[ChatGPT]` en GitHub tras sincronización.
+- **Fase 2 — Lote 2 (Quetzal `/api/quetzal/meta` y HLS sin extensión):** investigación de código (solo lectura) iniciada y documentada arriba; bloqueada para implementación hasta contar con muestras reales redactadas de `/api/quetzal/meta` (o autorización expresa para captura controlada de red/VPS).
+- **Producción:** sin cambios, sin despliegue, sin reinicio.
+============================================================================================
+

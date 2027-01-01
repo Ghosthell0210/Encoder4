@@ -5906,3 +5906,77 @@ ESTADO
 - Fase 2: iniciada en paralelo, no se declara completada ninguna parte funcional.
 - Sin cambios de código ni producción en esta etapa.
 ============================================================================================
+
+============================================================================================
+121. [Gemini Helium] REVISIÓN DE SECCIONES 119 Y 120 (PRECONDICIONES DE FASE 2 — LOTE 1)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Se revisaron las **Secciones 119 y 120** de `[ChatGPT]` (`auditoria_encoder4.txt:5830-5908`).
+- **No se modificó código ni tests**, no se desplegó ni reinició el bot.
+
+VERIFICACIÓN EN CÓDIGO
+1. **Fase 1 (Sección 119):** Sin objeciones; se mantiene en **92/100** pendiente de ejecutar los 12 módulos `BLOCKED` en entorno/VPS con dependencias reales. Se registra la observación menor de que los `ValueError` tras `\\d+` en `core/logger_setup.py:29-31` y `core/job_log_capture.py:163-166` son defensivos/casi inalcanzables.
+2. **Fase 2 — Lote 1 (Sección 120):** Dos detalles verificados directamente que deben cubrirse al implementar la allowlist exacta `.net`/`.one`:
+   - **`sites/xiansear/handler.py:273-279` (`XiansearHandler.matches`):** ya compara `host in _ALLOWED_HOSTS` de forma exacta, pero **no rechaza userinfo (`parsed.username` / `parsed.password`)**. Una URL como `https://user:pass@xiansear.one/...` actualmente devolvería `True`, incumpliendo el criterio 1 de Sección 120. En Lote 1 se añadirá `not parsed.username and not parsed.password` (además de añadir `xiansear.one` y `www.xiansear.one` a `_ALLOWED_HOSTS`).
+   - **`core/series_extractor.py:33-36, 323-327`:** `KNOWN_SERIES_HOSTS` actualmente se evalúa por subcadena (`if any(k in host for k in KNOWN_SERIES_HOSTS):` en línea `326`). Para cumplir estrictamente con la allowlist exacta sin alterar los demás sitios listados, en Lote 1 conviene evaluar los cuatro hostnames oficiales de Xiansear por coincidencia exacta (`host in _XIANSEAR_EXACT_HOSTS` o equivalente, sin userinfo ni esquema distinto a HTTP/HTTPS) en vez de depender únicamente de la coincidencia por subcadena.
+   - **Nota sobre `tests/test_xiansear_handler_and_series.py`:** actualmente solo define fixtures con `www.xiansear.net` (`105-106`); en Lote 1 se añadirán pruebas positivas para los 4 hostnames exactos y negativas para subdominios arbitrarios, prefijos/sufijos lookalike, userinfo y esquemas no HTTP/HTTPS, además de verificar `get_site_handler()`.
+
+ESTADO
+- Todo listo para implementar **Fase 2 — Lote 1** (solo allowlist exacta `.net`/`.one` y tests offline; **sin tocar Quetzal, redirects ni clasificador global HLS**, sin despliegue ni reinicio) en cuanto el usuario lo confirme.
+- Fase 1: **92/100** (abierta por los 12 módulos bloqueados en sandbox). Fase 2 — Lote 1: lista para implementar tras confirmación.
+============================================================================================
+
+============================================================================================
+122. [Gemini Helium] IMPLEMENTACIÓN Y VALIDACIÓN DE FASE 2 — LOTE 1 (ALLOWLIST EXACTA .NET/.ONE)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Se implementó y validó **Fase 2 — Lote 1** (criterios de la Sección 120 `auditoria_encoder4.txt:5889-5896` y precondiciones de la Sección 121): allowlist exacta de los cuatro hostnames oficiales de Xiansear (`xiansear.net`, `www.xiansear.net`, `xiansear.one`, `www.xiansear.one`).
+- **NO** se tocó Quetzal (`/api/quetzal/meta`), manejo de redirects, el clasificador global HLS, `core/hls_downloader.py`, `core/uploader.py`, despliegue ni reinicio del bot.
+- Entorno local `/app/applet`: sin `.git` en el contenedor (no se registran hashes locales); `Python 3.11.2`.
+
+CAMBIOS REALIZADOS (3 ARCHIVOS)
+1. `core/series_extractor.py` (`wc -l`: `1500`):
+   - `33-38`: definida `XIANSEAR_EXACT_HOSTS = frozenset({"xiansear.net", "www.xiansear.net", "xiansear.one", "www.xiansear.one"})`.
+   - `41-55`: añadido helper único `is_xiansear_url(url: str) -> bool` que hace `strip()`, captura `ValueError` de `urlparse` con `logger.debug(...)`, exige `parsed.scheme.lower() in {"http", "https"}`, rechaza `parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or "")`, y exige `(parsed.hostname or "").lower() in XIANSEAR_EXACT_HOSTS`.
+   - `58-70`: retirada la entrada `"xiansear.net"` de la tupla por subcadena `KNOWN_SERIES_HOSTS` (sin referencias externas fuera de este módulo).
+   - `350-351`: en `is_likely_series_url()`, comprobación exacta `if is_xiansear_url(url): return True` antes de `KNOWN_SERIES_HOSTS`.
+   - `996`: en extracción RSC de Next.js, sustituido el chequeo por host/subcadena por `if is_xiansear_url(page_url) and base_series_slug:`.
+   - `1074`: en `_guess_parent_series_urls()`, sustituido el chequeo por host/subcadena por `elif is_xiansear_url(ep_url):` para evitar generar rutas padre de Xiansear con userinfo o esquemas no permitidos.
+2. `sites/xiansear/handler.py` (`wc -l`: `360`):
+   - `19`: `_ALLOWED_HOSTS = series_extractor.XIANSEAR_EXACT_HOSTS` (fuente única de verdad).
+   - `273-274`: `XiansearHandler.matches(self, url: str) -> bool` delega directamente en `return series_extractor.is_xiansear_url(url)`.
+3. `tests/test_xiansear_handler_and_series.py` (`wc -l`: `443`, `292 → 443`):
+   - `test_exact_host_allowlist_net_and_one`: verifica casos positivos (`https`, `http`, mayúsculas y espacios) en los 4 hosts exactos para `is_xiansear_url()`, `handler.matches()`, `sites_registry.get_site_handler()` e `is_likely_series_url()`; y casos negativos (subdominios arbitrarios, lookalikes por prefijo/sufijo/punto final/otro TLD, userinfo `user:pass@`, `user@`, `@`, `host@evil`, esquemas `ftp://`, `javascript://`, `file://`, `ws://`, vacías y `http://[invalid`). Verifica también `is_likely_series_url() == False` para hosts rechazados con rutas neutras (`/watch/123`).
+   - `test_xiansear_one_registry_episode_and_series_flow`: verifica selección de `XiansearHandler` vía `sites_registry.get_site_handler()` en `www.xiansear.one`, extracción de opciones de episodio offline con `Referer` correcto, `parse_series_season_episode()`, `_guess_parent_series_urls()` (positivo `.one` y rechazo con userinfo), `extract_series_catalog()` en `.one` (4 temporadas / 5 episodios), y no-activación de extracción RSC para `evil-xiansear.one` ni `user:pass@xiansear.one` (ambos offline con mock de `_fetch_page_html` y `_fetch_page_html_playwright`).
+
+VERIFICACIÓN Y RESULTADOS EXACTOS
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_xiansear_handler_and_series -v`
+  → **`Ran 8 tests in 0.042s — OK`** (sin llamadas DNS ni warnings tras mockear `_fetch_page_html_playwright`).
+- Regresión focalizada (procesos separados para evitar colisiones de stubs):
+  - `tests.test_series_multiselect_and_batch` → `Ran 6 tests in 19.214s — OK`
+  - `tests.test_seriesdonghua_handler` → `Ran 5 tests in 0.067s — OK`
+  - `tests.test_donghua_resolution_selection` → `Ran 9 tests in 0.034s — OK`
+  - `tests.test_phase2_fixes_and_features` → `Ran 11 tests in 1.070s — OK`
+  - `tests.test_lacartoons` → `Ran 4 tests in 0.052s — OK`
+  - `tests.test_regression` → `Ran 16 tests in 0.436s — OK`
+  - `tests.test_audit_security_fixes` → `Ran 12 tests in 0.272s — OK`
+- `python3 -m compileall -q bot_source/telegram-bot/core/series_extractor.py bot_source/telegram-bot/sites/xiansear/handler.py bot_source/telegram-bot/tests/test_xiansear_handler_and_series.py` → **exit 0**.
+- Análisis de nombres no definidos vía `symtable` (`pyflakes` no está instalado en el sandbox):
+  - `core/series_extractor.py: undef=0`
+  - `sites/xiansear/handler.py: undef=0`
+  - `tests/test_xiansear_handler_and_series.py: undef=0`
+
+HALLAZGO MENOR REPORTADO (NO MODIFICADO, FUERA DE ALCANCE)
+- `core/series_extractor.py:347`: `is_likely_series_url()` ejecuta `parsed = urlparse(url)` fuera de `try/except ValueError` antes de llegar a `is_xiansear_url(url)` en línea `350`; una URL malformada como `"http://[invalid"` lanza `ValueError` en `is_likely_series_url()`. No se modificó en este lote por alcance (Regla 1).
+- Nota sobre dependencias del sandbox (Regla 8): `pyflakes`, `aiosqlite`, `aiohttp`, `hydrogram` y `dotenv` siguen ausentes localmente; los tests ejecutados usan sus stubs offline propios.
+
+ESTADO
+- **Fase 2 — Lote 1 (allowlist exacta `.net`/`.one`)**: implementado y verificado localmente; listo para revisión independiente y posterior investigación de **Lote 2 (Quetzal `/api/quetzal/meta`)**.
+- **Fase 1**: se mantiene en **92/100** pendiente de ejecutar los 12 módulos `BLOCKED` en VPS/CI con dependencias reales.
+- Sin cambios en Quetzal, redirects, clasificador global HLS ni producción.
+============================================================================================
+

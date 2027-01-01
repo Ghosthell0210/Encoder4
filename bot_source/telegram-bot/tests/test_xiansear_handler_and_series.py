@@ -281,6 +281,157 @@ class TestXiansearHandlerAndSeries(unittest.TestCase):
         self.assertEqual(cat_ep.current_episode.url, EP4_22_URL)
         self.assertEqual([s.season_number for s in cat_ep.seasons], [1, 2, 3, 4])
 
+    def test_exact_host_allowlist_net_and_one(self) -> None:
+        exact_hosts = (
+            "xiansear.net",
+            "www.xiansear.net",
+            "xiansear.one",
+            "www.xiansear.one",
+        )
+        for host in exact_hosts:
+            for scheme in ("https", "http"):
+                ep_url = f"{scheme}://{host}/ver/donghua/i-will-eternal/temporada-4-episodio-22"
+                serie_url = f"{scheme}://{host}/serie/i-will-eternal"
+                padded_url = f"  {scheme.upper()}://{host.upper()}/serie/i-will-eternal  "
+                for candidate in (ep_url, serie_url, padded_url):
+                    with self.subTest(allowed=candidate):
+                        self.assertTrue(series_extractor.is_xiansear_url(candidate))
+                        self.assertTrue(self.handler.matches(candidate))
+                        self.assertIs(sites_registry.get_site_handler(candidate), self.handler)
+                        self.assertTrue(series_extractor.is_likely_series_url(candidate))
+
+        rejected_urls = (
+            # Subdominios arbitrarios
+            "https://sub.xiansear.net/ver/donghua/i-will-eternal/temporada-1-episodio-1",
+            "https://cdn.xiansear.one/serie/i-will-eternal",
+            "https://a.b.xiansear.one/watch/123",
+            # Lookalikes (prefijo, sufijo, punto final, otro TLD)
+            "https://evil-xiansear.net/watch/123",
+            "https://evil-xiansear.one/watch/123",
+            "https://xiansear.net.evil.com/watch/123",
+            "https://xiansear.one.attacker.io/watch/123",
+            "https://xiansear.one./watch/123",
+            "https://xiansear.net./watch/123",
+            "https://xiansear.org/watch/123",
+            "https://evilxiansear.one/ver/donghua/i-will-eternal/temporada-1-episodio-1",
+            # Userinfo / credenciales / '@' en netloc
+            "https://user:pass@xiansear.one/ver/donghua/i-will-eternal/temporada-1-episodio-1",
+            "https://user@xiansear.net/serie/i-will-eternal",
+            "https://@xiansear.one/serie/i-will-eternal",
+            "https://xiansear.one@evil.example/watch/123",
+            # Esquemas no HTTP/HTTPS
+            "ftp://xiansear.one/serie/i-will-eternal",
+            "javascript://xiansear.one/serie/i-will-eternal",
+            "file:///xiansear.one/serie/i-will-eternal",
+            "ws://xiansear.net/watch/123",
+            # Vacías o malformadas
+            "",
+            "   ",
+            "http://[invalid",
+        )
+        for bad_url in rejected_urls:
+            with self.subTest(rejected=bad_url):
+                self.assertFalse(series_extractor.is_xiansear_url(bad_url))
+                self.assertFalse(self.handler.matches(bad_url))
+                self.assertIsNone(sites_registry.get_site_handler(bad_url))
+
+        # Para rutas neutras (sin tokens genéricos tipo -episodio-/serie/),
+        # is_likely_series_url no debe clasificar hosts no permitidos ni userinfo/esquemas inválidos.
+        neutral_rejected_urls = (
+            "https://sub.xiansear.net/watch/123",
+            "https://cdn.xiansear.one/watch/123",
+            "https://evil-xiansear.net/watch/123",
+            "https://evil-xiansear.one/watch/123",
+            "https://xiansear.net.evil.com/watch/123",
+            "https://xiansear.one.attacker.io/watch/123",
+            "https://xiansear.one./watch/123",
+            "https://xiansear.org/watch/123",
+            "https://user:pass@xiansear.one/watch/123",
+            "https://user@xiansear.net/watch/123",
+            "https://@xiansear.one/watch/123",
+            "ftp://xiansear.one/watch/123",
+            "javascript://xiansear.one/watch/123",
+            "file:///xiansear.one/watch/123",
+            "",
+            "   ",
+        )
+        for bad_url in neutral_rejected_urls:
+            with self.subTest(neutral_rejected=bad_url):
+                self.assertFalse(series_extractor.is_likely_series_url(bad_url))
+
+    def test_xiansear_one_registry_episode_and_series_flow(self) -> None:
+        ep_one = "https://www.xiansear.one/ver/donghua/i-will-eternal/temporada-4-episodio-22"
+        serie_one = "https://www.xiansear.one/serie/i-will-eternal"
+        serie_one_html = _SERIE_HTML.replace("xiansear.net", "xiansear.one")
+
+        selected = sites_registry.get_site_handler(ep_one)
+        self.assertIs(selected, self.handler)
+
+        async def _fake_fetch_ep(target_url: str, bin_dir=None):
+            self.assertEqual(target_url, ep_one)
+            return _EPISODE_HTML, {"User-Agent": "TestUA/1.0", "Referer": ep_one}, []
+
+        with mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_ep), tempfile.TemporaryDirectory() as td:
+            opts = asyncio.run(selected.get_options(ep_one, bin_dir=Path(td)))
+
+        self.assertGreaterEqual(len(opts), 1)
+        self.assertEqual(opts[0].url, "https://rumble.com/embed/v7h2fmk/")
+        self.assertTrue(all(o.headers.get("Referer") == ep_one for o in opts))
+
+        slug, s_num, ep_num, title = series_extractor.parse_series_season_episode(ep_one)
+        self.assertEqual((slug, s_num, ep_num, title), ("i-will-eternal", 4, 22, "I Will Eternal"))
+
+        parents_one = series_extractor._guess_parent_series_urls(ep_one, slug, s_num)
+        self.assertEqual(parents_one[0], serie_one)
+
+        # Userinfo no debe activar ruta Xiansear en _guess_parent_series_urls
+        parents_userinfo = series_extractor._guess_parent_series_urls(
+            "https://user:pass@xiansear.one/ver/donghua/i-will-eternal/temporada-4-episodio-22",
+            slug,
+            s_num,
+        )
+        self.assertNotIn("https://user:pass@xiansear.one/serie/i-will-eternal", parents_userinfo)
+
+        async def _fake_fetch_serie(target_url: str, bin_dir=None):
+            return serie_one_html, {"User-Agent": "TestUA/1.0"}, []
+
+        with mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_serie):
+            cat_one = asyncio.run(series_extractor.extract_series_catalog(serie_one))
+
+        assert cat_one is not None
+        self.assertEqual([s.season_number for s in cat_one.seasons], [1, 2, 3, 4])
+        self.assertEqual(cat_one.total_episodes, 5)
+        self.assertEqual(cat_one.seasons[-1].episodes[0].url, ep_one)
+
+        # Host lookalike no debe disparar extracción RSC de Xiansear
+        evil_serie = "https://evil-xiansear.one/serie/i-will-eternal"
+        evil_html = serie_one_html.replace('<a href="/ver/donghua/i-will-eternal/temporada-1-episodio-1">Episodio 1</a>', "")
+        evil_html = evil_html.replace('<a href="/ver/donghua/i-will-eternal/temporada-1-episodio-2">Episodio 2</a>', "")
+
+        async def _fake_fetch_evil(target_url: str, bin_dir=None):
+            return evil_html, {"User-Agent": "TestUA/1.0"}, []
+
+        async def _fake_fetch_pw_empty(target_url: str, bin_dir=None):
+            return "", {}, []
+
+        with (
+            mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_evil),
+            mock.patch.object(series_extractor, "_fetch_page_html_playwright", side_effect=_fake_fetch_pw_empty),
+        ):
+            cat_evil = asyncio.run(series_extractor.extract_series_catalog(evil_serie))
+
+        self.assertIsNone(cat_evil)
+
+        # URL con userinfo no debe disparar extracción RSC de Xiansear
+        userinfo_serie = "https://user:pass@xiansear.one/serie/i-will-eternal"
+        with (
+            mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_evil),
+            mock.patch.object(series_extractor, "_fetch_page_html_playwright", side_effect=_fake_fetch_pw_empty),
+        ):
+            cat_userinfo = asyncio.run(series_extractor.extract_series_catalog(userinfo_serie))
+
+        self.assertIsNone(cat_userinfo)
+
     def test_mutation_unregistered_handler_fails_episode_probe(self) -> None:
         sites_registry.unregister_site_handler(self.handler)
         self.assertIsNone(sites_registry.get_site_handler(EP4_22_URL))

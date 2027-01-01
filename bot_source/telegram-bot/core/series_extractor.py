@@ -30,10 +30,34 @@ _UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+XIANSEAR_EXACT_HOSTS = frozenset({
+    "xiansear.net",
+    "www.xiansear.net",
+    "xiansear.one",
+    "www.xiansear.one",
+})
+
+
+def is_xiansear_url(url: str) -> bool:
+    """True solo para HTTP/HTTPS con hostname oficial exacto de Xiansear y sin userinfo."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return False
+    try:
+        parsed = urlparse(clean_url)
+    except ValueError as exc:
+        logger.debug("URL malformada al validar host Xiansear: %s", exc)
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    return (parsed.hostname or "").lower() in XIANSEAR_EXACT_HOSTS
+
+
 KNOWN_SERIES_HOSTS = (
     "donghualife.com",
     "seriesdonghua.com",
-    "xiansear.net",
     "donghuastream",
     "animeflv",
     "jkanime",
@@ -323,6 +347,8 @@ def is_likely_series_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     low = url.lower()
+    if is_xiansear_url(url):
+        return True
     if any(k in host for k in KNOWN_SERIES_HOSTS):
         return True
     if any(
@@ -966,8 +992,8 @@ def _parse_catalog_links_from_html(
                 seen_season_urls.add(norm_s)
                 season_pages.append((c_season, abs_u))
 
-    # Next.js RSC de xiansear.net (/serie/<slug>) incluye todas las temporadas/episodios como tuplas [uuid, season, ep, ...]
-    if "xiansear" in cur_host.lower() and base_series_slug:
+    # Next.js RSC de xiansear (.net/.one /serie/<slug>) incluye todas las temporadas/episodios como tuplas [uuid, season, ep, ...]
+    if is_xiansear_url(page_url) and base_series_slug:
         parsed_page = urlparse(page_url)
         page_origin = f"{parsed_page.scheme}://{parsed_page.netloc}"
         cat_match = re.search(
@@ -1045,7 +1071,7 @@ def _guess_parent_series_urls(
                 f"{origin}/{slug_with_season}/",
             ]
         )
-    elif "xiansear" in host_low:
+    elif is_xiansear_url(ep_url):
         cands.extend(
             [
                 f"{origin}/serie/{base_slug}",

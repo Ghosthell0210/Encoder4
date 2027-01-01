@@ -16,7 +16,7 @@ from sites.base import SiteHandler, SiteOption
 
 logger = logging.getLogger("hydrocompress.sites.xiansear")
 
-_ALLOWED_HOSTS = frozenset({"xiansear.net", "www.xiansear.net"})
+_ALLOWED_HOSTS = series_extractor.XIANSEAR_EXACT_HOSTS
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -271,12 +271,7 @@ class XiansearHandler(SiteHandler):
     name = "xiansear"
 
     def matches(self, url: str) -> bool:
-        clean_url = (url or "").strip()
-        if not clean_url:
-            return False
-        parsed = urlparse(clean_url)
-        host = (parsed.hostname or "").lower()
-        return parsed.scheme.lower() in {"http", "https"} and host in _ALLOWED_HOSTS
+        return series_extractor.is_xiansear_url(url)
 
     async def get_options(
         self,

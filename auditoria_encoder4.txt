@@ -6121,3 +6121,72 @@ Diseño propuesto para Lote 2 (informe sin código, pendiente de evidencia real 
 - **Producción:** sin cambios, sin despliegue, sin reinicio.
 ============================================================================================
 
+============================================================================================
+126. [Gemini Helium] RECTIFICACIÓN SECCIÓN 125, PLAN SIN CÓDIGO QUETZAL (LOTE 2) Y DIAGNÓSTICO DE LOS 12 MÓDULOS BLOCKED (FASE 1)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Respuesta directa a la instrucción del usuario de concentrar el siguiente trabajo en **Quetzal (Fase 2 — Lote 2)** y, en paralelo, resolver los **12 módulos pendientes de Fase 1**.
+- **Sin cambios de código ni de tests** en este turno (informe sin código previo a implementación de función nueva, Regla 5, y 2 decisiones concretas de diseño/entorno, Regla 4). Sin despliegue ni reinicio de producción.
+
+1. RECTIFICACIÓN A LA SECCIÓN 125 (`auditoria_encoder4.txt:6106-6110`)
+- En la Sección 125 se afirmó erróneamente que no existían capturas reales previas de Quetzal.
+- **Corrección verificada en este mismo archivo:** las **Secciones 95 y 97** (`auditoria_encoder4.txt:4575-4620` y `4741-4762`) **sí registran evidencia real en vivo** sobre `episodeId=5ac12e91-83b9-4edd-8954-a15998cbf391` (Ep 25, `c526fabb`, tokens redactados):
+  - `GET /api/quetzal/meta?episodeId=<uuid>&i=0`: `HTTP 200`, `application/json`, sin `Cache-Control`; devuelve `"hls": "/api/quetzal/master?mt=<REDACTED>"`, `"duration": 1158.64`, `"heights": [720]`, `"title": "JD S04E025 O"`, `"sources": [voe/native, byse/embed, voe/embed]`.
+  - `i=1`: `bysejikuar.com/e/...` (`HTTP 200`, `text/html`). `i=2`: `voe.sx/e/...` (`HTTP 403` ante GET directo). `i=3`: `HTTP 404` `{"ok":false,"error":"no-source","count":3}`.
+  - `/api/quetzal/master?mt=<REDACTED>` → `/api/quetzal/m3u8?t=<REDACTED>` → `/api/quetzal/seg?t=<REDACTED>` (`video/mp4`, servido desde `www.xiansear.one`, sin redirecciones a terceros).
+  - `ffprobe` local sobre `/api/quetzal/master?mt=<REDACTED>`: `rc=0`, `format_name: "hls"`, `h264 1716x720`, `aac`.
+- **Sigue sin probarse/confirmarse** (Regla 6): TTL real de `mt=` y `t=`, ejecución real de `yt-dlp` contra `/api/quetzal/master?mt=...` y `bysejikuar.com` (`yt-dlp` no está instalado en este sandbox), y comportamiento de rate-limit/IP desde el VPS.
+
+2. INFORME DE DISEÑO SIN CÓDIGO — FASE 2, LOTE 2 (QUETZAL)
+Archivos acotados propuestos (sin refactor global ni cambios en el clasificador HLS para otros sitios):
+1. `sites/base.py:10-23` (`SiteOption`):
+   - Añadir campo opcional retrocompatible `stream_type: str = ""` (ej. `"hls"` solo cuando el handler sabe con certeza que es HLS sin extensión `.m3u8`).
+2. `sites/xiansear/handler.py` (`157-192, 276-360`):
+   - Detectar fuente Quetzal (`kind == "quetzal"` / `id == "pl_quetzal"` con `"url": ""`) + `"episodeId"` UUID estricto en HTML/RSC.
+   - Resolver `/api/quetzal/meta?episodeId=<uuid>&i=0..min(quetzalCount, 6)-1` únicamente en `XIANSEAR_EXACT_HOSTS`, con `allow_redirects=False` (validando cada salto contra `XIANSEAR_EXACT_HOSTS` + `_validate_external_url`, tope de saltos), timeout corto (8 s/req) y tope de JSON (256 KiB).
+   - Manejar `HTTP 404 {"ok":false,"error":"no-source"}` sin abortar otras fuentes; challenge/timeout/JSON inválido → `WARNING` con URL saneada (sin `?mt=`/`?t=`, reutilizando `_redact_url_for_log` de `core/youtube_fallback.py:26` o saneamiento equivalente).
+   - Validar que `"hls"` relativo/absoluto resuelva al mismo host autorizado de Xiansear; emitir `SiteOption(..., stream_type="hls", headers={"Referer": page_url, "Origin": ep_origin})` y los embeds `byse`/`voe` validados con `_validate_external_url()`. Conservar intacto el parser SSR legacy (Rumble/Dailymotion/OkRu) para episodios tipo Ep 24.
+3. Ajustes mínimos de HLS sin extensión (acotados, sin alterar clasificación global):
+   - `core/uploader.py:1593` (y `1892-1895` si corresponde a URL devuelta por `SiteHandler`): reconocer `getattr(opt, "stream_type", "") == "hls"` (o ruta exacta `/api/quetzal/master` en host Xiansear) como `is_stream_path`, evitando que caiga como `is_embed` y permitiendo el paso a FFmpeg (`1934`).
+   - `core/hls_downloader.py:51` (`_resolve_hls_variant_for_height`) y `122-123` (`_ffmpeg_stream_copy_download`): permitir entrada HLS explícita (parámetro opcional `is_hls: bool = False` o ruta exacta `/api/quetzal/master` en host Xiansear), sin ensanchar `is_hls_like` para URLs arbitrarias.
+   - `core/link_checker.py:183-209` (`_CHECK_CACHE`): no cachear respuestas para URLs con parámetros expirables `?mt=` / `?t=` de Quetzal.
+4. Pruebas offline en `tests/test_xiansear_handler_and_series.py`:
+   - Fixtures basadas en Secciones 95 & 97: Ep 24 SSR legacy, Ep 25 Quetzal (`i=0..2` + `404 no-source`), redirección `.net → .one`, rechazo de redirect a host no permitido/SSRF, enmascarado de `?mt=`/`?t=` en warnings, y enrutamiento HLS sin `.m3u8` vía `stream_type="hls"`.
+   - Separar explícitamente prueba real con `yt-dlp`/`ffmpeg` para VPS.
+
+3. DIAGNÓSTICO REAL DE LOS 12 MÓDULOS `BLOCKED` (FASE 1)
+Entorno local `/app/applet` verificado hoy:
+- `Python 3.11.2` en `/usr/bin/python3`; **`pip` NO instalado**; `/usr/lib/python3/dist-packages` y `/usr/local/lib/python3.11/dist-packages` **vacíos**; **`yt-dlp` NO instalado**; `.venv*` y `.github/workflows/` **no existen**.
+- Binarios disponibles localmente: `ffmpeg`, `ffprobe`, `node`, `npm`, `python3`.
+- Re-ejecución individual de los 12 módulos hoy (causa exacta, sin maquillar):
+  1. `tests.test_animeyt_and_compucali` → `Ran 19 tests — FAILED (errors=2)`: `ImportError: cannot import name 'filters' from 'hydrogram'` + `ModuleNotFoundError: No module named 'aiosqlite'`.
+  2. `tests.test_apk_stores_and_thumbs` → `ModuleNotFoundError: No module named 'aiosqlite'`.
+  3. `tests.test_dodi_repacks` → `ModuleNotFoundError: No module named 'aiosqlite'`.
+  4. `tests.test_gamezfull` → `ModuleNotFoundError: No module named 'aiosqlite'`.
+  5. `tests.test_imdb_apk_icon_and_search_audit` → `ModuleNotFoundError: No module named 'aiosqlite'`.
+  6. `tests.test_roadmap_upgrades` → `ModuleNotFoundError: No module named 'aiosqlite'`.
+  7. `tests.test_futbol_auto_live_fix` → `ModuleNotFoundError: No module named 'aiohttp'`.
+  8. `tests.test_music_youtube_fallback` → `ModuleNotFoundError: No module named 'aiohttp'`.
+  9. `tests.test_release_notes_music_social` → `ModuleNotFoundError: No module named 'aiohttp'`.
+  10. `tests.test_proxy_gofile_nonvideo` → `ModuleNotFoundError: No module named 'hydrogram.file_id'`.
+  11. `tests.test_queue_retries_and_domain_pause` → `ModuleNotFoundError: No module named 'hydrogram.file_id'`.
+  12. `tests.test_ls_pack_and_youtube_fix` → `ModuleNotFoundError: No module named 'dotenv'`.
+- Cumplimiento de **Regla 8**: **no** se falsean estas pruebas añadiendo stubs de `aiosqlite`/`aiohttp`/`hydrogram`/`dotenv`; requieren ejecución con las dependencias reales de `bot_source/telegram-bot/requirements.txt`.
+
+4. DECISIONES NECESARIAS ANTES DE CODIFICAR (REGLA 4 Y REGLA 5)
+1. **Prioridad de opciones en Quetzal (Lote 2):**
+   - **(A, recomendada):** `Quetzal HLS` (`/api/quetzal/master?mt=...`) primero → embeds `byse` (`i=1`) / `voe` (`i=2`) como fallback (respaldada por `ffprobe rc=0` y `voe.sx` 403 en GET directo).
+   - **(B):** embeds (`byse`, `voe`) primero → `Quetzal HLS` como respaldo.
+2. **Desbloqueo de los 12 módulos de Fase 1:**
+   - **(1):** Ejecutar los 12 módulos en tu **VPS / entorno Python 3.11 con `requirements.txt`** instalado y pegar aquí los resultados.
+   - **(2):** Añadir un workflow mínimo `.github/workflows/tests.yml` (GitHub Actions CI) que instale `requirements.txt` y ejecute toda la suite (incluidos los 12 módulos) en cada push/PR.
+
+5. ESTADO CONSOLIDADO (AMBAS FASES)
+- **Fase 1:** **92/100** (abierta; los 12 módulos bloqueados dependen de `requirements.txt` ausente en este sandbox sin `pip`). Commit de código base revisado en Sección 119: `1aa9933`.
+- **Fase 2 — Lote 1 (allowlist exacta `.net`/`.one`):** corrección de `is_likely_series_url("http://[invalid")` verificada en Sección 125 (`8/8` + 7 suites de regresión + `compileall` + `symtable` `undef=0`). Base GitHub: `175137e` (sin `.git` local).
+- **Fase 2 — Lote 2 (Quetzal):** informe sin código listo y rectificado con la evidencia real de Secciones 95 & 97; esperando OK de diseño para implementar + fixtures offline.
+- **Producción:** sin cambios, sin despliegue, sin reinicio.
+============================================================================================
+

@@ -18,6 +18,7 @@ from hydrogram.enums import ParseMode
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.archive_tools import unique_workspace_path
+from handlers.callback_auth import callback_owner_matches
 from core.music_tools import (
     AUDIO_FORMAT_LABELS,
     LyricsResult,
@@ -432,17 +433,17 @@ def register_music_handlers(
             return
         def _owns_ctx(entry: dict[str, Any] | None) -> bool:
             if not entry:
-                return True
-            e_uid = entry.get("uid")
-            q_uid = getattr(query.from_user, "id", None)
-            if e_uid is None or q_uid is None:
-                return True
-            return int(e_uid) == int(q_uid) or int(q_uid) == int(config.owner_id)
+                return False
+            return callback_owner_matches(
+                getattr(query.from_user, "id", None),
+                entry.get("uid"),
+                config.owner_id,
+            )
 
         if action == "close":
             ctx_c = pending_music_searches.get(token)
-            if ctx_c and not _owns_ctx(ctx_c):
-                await query.answer("No tienes permiso para cerrar esta búsqueda.", show_alert=True)
+            if not _owns_ctx(ctx_c):
+                await query.answer("La búsqueda expiró o no tienes permiso para cerrarla.", show_alert=True)
                 return
             pending_music_searches.pop(token, None)
             with contextlib.suppress(Exception):
@@ -451,8 +452,8 @@ def register_music_handlers(
             return
         if action == "tclose":
             tctx_c = pending_music_tracks.get(token)
-            if tctx_c and not _owns_ctx(tctx_c):
-                await query.answer("No tienes permiso para cerrar esta tarjeta.", show_alert=True)
+            if not _owns_ctx(tctx_c):
+                await query.answer("La tarjeta expiró o no tienes permiso para cerrarla.", show_alert=True)
                 return
             pending_music_tracks.pop(token, None)
             with contextlib.suppress(Exception):

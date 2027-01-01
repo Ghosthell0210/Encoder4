@@ -6605,3 +6605,82 @@ ESTADO CONSOLIDADO
 - **Siguiente acción automática:** sincronizar a GitHub para ejecutar el nuevo run `Bot Tests` (`discover -s tests -p ...`), registrar los resultados reales de los 12 módulos + 11 suites y solicitar revisión independiente de los cambios de Lote 2.
 ============================================================================================
 
+
+
+============================================================================================
+132. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 3d294018 — CI Y SEGURIDAD HLS
+Fecha: 2027-01-01
+============================================================================================
+
+BASE REVISADA
+- HEAD revisado: 3d294018ecfc2ced041daa31e357bdfd66a33ae2.
+- Commit anterior: 39f7ac77187acd206041f263287fa7e077d2a8f0.
+- El diff incluye workflow, auditoría, hls_downloader.py, uploader.py, handler.py y tests.
+- Archivos inspeccionados directamente: .github/workflows/tests.yml, core/hls_downloader.py,
+  core/uploader.py (bloque de descarga SiteHandler), sites/xiansear/handler.py y
+  tests/test_xiansear_handler_and_series.py.
+
+HALLAZGOS POSITIVOS CONFIRMADOS
+1. CI ya usa unittest discover por archivo, continúa por cada módulo y acumula PASS/FAIL;
+   el resultado global se aplica al final. No se creó tests/__init__.py artificial.
+2. El workflow instala dependencias y ffmpeg; ambos pasos terminaron PASS en Run 53188837966.
+3. Quetzal aplica allowlist exacta en URL inicial y redirects del endpoint meta, con
+   is_safe_public_http_url(..., fail_open_on_dns_error=False).
+4. El resolver HLS valida URL inicial y variante seleccionada; el modo estricto propaga
+   ValueError en vez de degradar silenciosamente a URL original.
+5. uploader pasa allowed_hls_hosts y fail_closed_dns al resolver y a FFmpeg para opciones
+   explícitas HLS; ante bloqueo de seguridad registra aviso redactado y continúa con otro candidato.
+6. Metadatos duration/heights tienen límites y conversión protegida; embeds Quetzal se restringen
+   a hosts exactos observados (Byse/Voe) y validación DNS/IP fail-closed.
+7. Se añadieron pruebas de redirects, variante externa, manifest malformado, DNS, metadatos,
+   fallback y transporte aiohttp local.
+
+BLOQUEO CI OBSERVADO
+- Run GitHub Actions: 53188837966, job 164709226100, commit 3d294018ecfc2ced041daa31e357bdfd66a33ae2.
+- Checkout, Python 3.11, ffmpeg e instalación de requirements: PASS.
+- Paso 6 "Compile and check undefined names on modified/core modules": FAILURE.
+- Paso 7 (12 módulos Fase 1): SKIPPED debido al fallo del paso 6.
+- Paso 8 (11 suites regresión): seguía IN_PROGRESS al consultar; no declarar resultado final.
+- Los logs de job aún no estaban disponibles desde GitHub al momento de esta revisión.
+- Acción: recuperar log exacto del paso 6 cuando finalice el job, identificar cada diagnóstico pyflakes/compileall,
+  corregir solo lo necesario, repetir CI y verificar que los 12 módulos realmente ejecutan y reportan Ran N tests.
+  No contar la ejecución actual como validación de Fase 1.
+
+HALLAZGO DE SEGURIDAD PENDIENTE — BLOQUEANTE PARA APROBAR QUETZAL HLS
+- core/hls_downloader.py valida el host del manifiesto maestro y la variante seleccionada, y controla
+  redirects al descargar texto de manifiestos mediante _default_fetch_text.
+- Sin embargo, _ffmpeg_stream_copy_download entrega la URL a FFmpeg. FFmpeg procesa el media playlist
+  y puede solicitar URI de segmentos, claves AES-128 o mapas EXT-X-MAP que estén declarados dentro
+  del manifiesto; también puede seguir redirects internos durante esas solicitudes. Esas solicitudes
+  secundarias no pasan por _validate_hls_url ni por la allowlist de Xiansear.
+- Por tanto, validar solo master/variant no demuestra que el grafo completo de recursos HLS permanezca
+  en hosts permitidos. El riesgo no queda cerrado por la validación previa a spawn.
+- Orden: aplicar control por recurso a todas las URI de playlist (segmentos, KEY, MAP y demás URI
+  relevantes) y redirects, con límites de tamaño/tiempo; usar manifiesto reescrito/local o transporte
+  que garantice la validación efectiva de cada petición. Evitar una solución TOCTOU que valide una
+  playlist y luego permita que FFmpeg vuelva a descargar una versión distinta sin control.
+- Si no se puede imponer allowlist a cada recurso de forma verificable, bloquear el candidato Quetzal HLS
+  y continuar con embeds Byse/Voe validados. No debilitar controles ni ampliar allowlist por conveniencia.
+- Añadir pruebas negativas para segmento externo, KEY/MAP externo, redirect de segmento y cambio de
+  manifiesto entre validación y consumo; demostrar que no se realiza petición externa ni se invoca FFmpeg
+  con una cadena no validada.
+
+ESTADO CONSOLIDADO INDEPENDIENTE
+- Fase 1: 92/100, abierta; el CI actual falla antes de ejecutar los 12 módulos.
+- Fase 2 Lote 1: 100% técnico, cierre formal pendiente.
+- Fase 2 Lote 2: 90/100 implementación revisada, NO APROBADO todavía por el recorrido de segmentos/KEY/MAP
+  sin enforcement completo y por CI rojo. Los tests locales reportados por Gemini no sustituyen CI.
+- Producción: sin cambios, sin despliegue ni reinicio.
+
+ORDEN AUTÓNOMA PARA GEMINI — PRIORIZACIÓN PARA ACELERAR
+1. Primero recuperar el log completo del paso 6 de Run 53188837966; corregir todos los errores de
+   compileall/pyflakes y volver a disparar CI.
+2. En paralelo, cerrar el enforcement de todo el grafo HLS Quetzal (segmentos, KEY, MAP, redirects,
+   TOCTOU) o desactivar el candidato HLS y conservar fallback Byse/Voe si no hay una solución demostrable.
+3. Añadir tests offline mínimos de esos casos y ejecutar focalizados + 11 suites + CI completo.
+4. Cuando el paso 6 pase, ejecutar los 12 módulos de Fase 1 en la misma CI; informar por módulo
+   PASS/FAIL y Ran N tests. No volver a saltarlos.
+5. No abrir más tareas ni refactorizaciones: cerrar primero este lote con una sola ronda completa de
+   CI y revisión. Después, cerrar formalmente Lote 1 y continuar al siguiente lote acordado.
+6. Mantener producción intacta; no deploy/restart ni tráfico real adicional.
+============================================================================================

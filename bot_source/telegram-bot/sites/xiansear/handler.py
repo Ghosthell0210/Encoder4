@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -13,13 +14,21 @@ from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from core import series_extractor
-from core.http_utils import mask_url_for_log
+from core.http_utils import is_safe_public_http_url, mask_url_for_log
 from core.web_sniffer import _validate_external_url
 from sites.base import SiteHandler, SiteOption
 
 logger = logging.getLogger("hydrocompress.sites.xiansear")
 
 _ALLOWED_HOSTS = series_extractor.XIANSEAR_EXACT_HOSTS
+_ALLOWED_QUETZAL_EMBED_HOSTS = frozenset({
+    "bysejikuar.com",
+    "www.bysejikuar.com",
+    "voe.sx",
+    "www.voe.sx",
+})
+_MAX_QUETZAL_DURATION_SEC = 86400.0 * 7
+_MAX_QUETZAL_HEIGHT_PX = 16384
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -278,7 +287,51 @@ def _extract_quetzal_info(html_text: str) -> tuple[str, int]:
 def _validate_xiansear_hop(url: str) -> str:
     if not series_extractor.is_xiansear_url(url):
         raise ValueError(f"Host o esquema no permitido para Quetzal ({mask_url_for_log(url)})")
+    if not is_safe_public_http_url(url, fail_open_on_dns_error=False):
+        raise ValueError(f"Validación DNS/IP fail-closed rechazó URL Quetzal ({mask_url_for_log(url)})")
     return _validate_external_url(url)
+
+
+def _is_allowed_quetzal_embed_url(url: str) -> bool:
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError as exc:
+        logger.debug("URL de embed Quetzal malformada: %s", exc)
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    return (parsed.hostname or "").lower() in _ALLOWED_QUETZAL_EMBED_HOSTS
+
+
+def _safe_parse_duration(raw_dur: Any) -> float:
+    if not isinstance(raw_dur, (int, float)) or isinstance(raw_dur, bool):
+        return 0.0
+    try:
+        val = float(raw_dur)
+    except (OverflowError, TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0 or val > _MAX_QUETZAL_DURATION_SEC:
+        return 0.0
+    return val
+
+
+def _safe_parse_max_height(raw_heights: Any) -> int:
+    if not isinstance(raw_heights, list):
+        return 0
+    pos_h: list[int] = []
+    for h in raw_heights:
+        if not isinstance(h, (int, float)) or isinstance(h, bool):
+            continue
+        try:
+            fh = float(h)
+        except (OverflowError, TypeError, ValueError):
+            continue
+        if not math.isfinite(fh) or fh <= 0 or fh > _MAX_QUETZAL_HEIGHT_PX:
+            continue
+        pos_h.append(int(fh))
+    return max(pos_h) if pos_h else 0
 
 
 async def _fetch_json_with_validated_redirects(
@@ -419,8 +472,7 @@ async def _resolve_quetzal_sources(
             continue
 
         meta_title = str(payload.get("title") or "").strip()
-        raw_dur = payload.get("duration")
-        meta_dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0 else 0.0
+        meta_dur = _safe_parse_duration(payload.get("duration"))
 
         hls_raw = str(payload.get("hls") or "").strip()
         if hls_raw:
@@ -429,19 +481,11 @@ async def _resolve_quetzal_sources(
                 logger.warning("URL HLS Quetzal rechazada por host/ruta (%s).", mask_url_for_log(abs_hls))
             else:
                 try:
-                    safe_hls = _validate_external_url(abs_hls)
+                    safe_hls = _validate_xiansear_hop(abs_hls)
                 except ValueError as exc:
-                    logger.warning("URL HLS Quetzal bloqueada por validación SSRF (%s): %s", mask_url_for_log(abs_hls), exc)
+                    logger.warning("URL HLS Quetzal bloqueada por validación SSRF/DNS (%s): %s", mask_url_for_log(abs_hls), exc)
                 else:
-                    raw_heights = payload.get("heights")
-                    hls_height = 0
-                    if isinstance(raw_heights, list):
-                        pos_h = [
-                            int(h) for h in raw_heights
-                            if isinstance(h, (int, float)) and not isinstance(h, bool) and int(h) > 0
-                        ]
-                        if pos_h:
-                            hls_height = max(pos_h)
+                    hls_height = _safe_parse_max_height(payload.get("heights"))
                     out.append(
                         _RawPlayerSource(
                             label="Quetzal HLS",
@@ -461,26 +505,37 @@ async def _resolve_quetzal_sources(
             if emb_url:
                 norm_emb = _normalize_embed_url(emb_url, page_url)
                 if norm_emb:
-                    try:
-                        safe_emb = _validate_external_url(norm_emb)
-                    except ValueError as exc:
+                    if not _is_allowed_quetzal_embed_url(norm_emb):
                         logger.warning(
-                            "Embed Quetzal bloqueado por validación SSRF (%s): %s",
+                            "Embed Quetzal rechazado por host no permitido (%s).",
                             mask_url_for_log(norm_emb),
-                            exc,
+                        )
+                    elif not is_safe_public_http_url(norm_emb, fail_open_on_dns_error=False):
+                        logger.warning(
+                            "Embed Quetzal bloqueado por validación DNS/IP fail-closed (%s).",
+                            mask_url_for_log(norm_emb),
                         )
                     else:
-                        out.append(
-                            _RawPlayerSource(
-                                label=_friendly_embed_host_label(emb_host),
-                                url=safe_emb,
-                                kind="quetzal_embed",
-                                height=0,
-                                stream_type="",
-                                title=meta_title,
-                                duration=meta_dur,
+                        try:
+                            safe_emb = _validate_external_url(norm_emb)
+                        except ValueError as exc:
+                            logger.warning(
+                                "Embed Quetzal bloqueado por validación SSRF (%s): %s",
+                                mask_url_for_log(norm_emb),
+                                exc,
                             )
-                        )
+                        else:
+                            out.append(
+                                _RawPlayerSource(
+                                    label=_friendly_embed_host_label(emb_host),
+                                    url=safe_emb,
+                                    kind="quetzal_embed",
+                                    height=0,
+                                    stream_type="",
+                                    title=meta_title,
+                                    duration=meta_dur,
+                                )
+                            )
     return out
 
 
@@ -561,6 +616,7 @@ class XiansearHandler(SiteHandler):
     """Handler de xiansear.net basado en fuentes Next.js RSC y JSON-LD VideoObject."""
 
     name = "xiansear"
+    allowed_hls_hosts = _ALLOWED_HOSTS
 
     def matches(self, url: str) -> bool:
         return series_extractor.is_xiansear_url(url)

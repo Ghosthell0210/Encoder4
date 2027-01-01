@@ -1939,9 +1939,17 @@ async def _download_with_site_handler(
             if rem <= 0:
                 timed_out = True
             else:
+                allowed_hls_hosts = getattr(site_handler, "allowed_hls_hosts", None) if is_explicit_hls else None
                 try:
                     resolve_coro = (
-                        _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height, is_hls=True)
+                        _resolve_hls_variant_for_height(
+                            cand_url,
+                            cand_hdrs,
+                            max_height,
+                            is_hls=True,
+                            allowed_hosts=allowed_hls_hosts,
+                            fail_closed_dns=bool(allowed_hls_hosts),
+                        )
                         if is_explicit_hls
                         else _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
                     )
@@ -1962,6 +1970,8 @@ async def _download_with_site_handler(
                                 cand_hdrs,
                                 cancel_event,
                                 is_hls=True,
+                                allowed_hosts=allowed_hls_hosts,
+                                fail_closed_dns=bool(allowed_hls_hosts),
                             )
                             if is_explicit_hls
                             else _ffmpeg_stream_copy_download(
@@ -1977,8 +1987,18 @@ async def _download_with_site_handler(
                         if not cand_reason:
                             cand_reason = "ffmpeg falló"
                         logger.warning("SiteHandler ffmpeg falló (%s)", cand_url_log)
-                except (JobCancelledError, ValueError):
+                except JobCancelledError:
                     raise
+                except ValueError as sec_exc:
+                    if allowed_hls_hosts is None:
+                        raise
+                    safe_sec = _redact_url_for_log(redact_secrets(str(sec_exc)))
+                    cand_cat, cand_transient, cand_reason = "security", False, safe_sec
+                    logger.warning(
+                        "SiteHandler HLS bloqueado por allowlist/DNS (%s): %s",
+                        cand_url_log,
+                        safe_sec,
+                    )
                 except asyncio.TimeoutError as to_exc:
                     reason_txt = str(to_exc) or "inactividad de 3 minutos sin progreso"
                     cand_cat, cand_transient, cand_reason = "timeout", True, reason_txt
@@ -1986,8 +2006,9 @@ async def _download_with_site_handler(
                     logger.warning("SiteHandler ffmpeg agotó espera (%s: %s).", reason_txt, cand_url_log)
                 except Exception as exc:
                     cand_cat, cand_transient = classify_download_error(exc)
-                    cand_reason = str(exc) or type(exc).__name__
-                    logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, exc)
+                    safe_exc = _redact_url_for_log(redact_secrets(str(exc) or type(exc).__name__))
+                    cand_reason = safe_exc
+                    logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, safe_exc)
 
         cand_failures.append((cand_host, cand_cat, cand_transient, cand_reason))
         _refresh_disk_activity()

@@ -17,7 +17,7 @@ import aiohttp
 from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
-from core.http_utils import mask_url_for_log
+from core.http_utils import is_safe_public_http_url, mask_url_for_log
 from core.web_sniffer import _validate_external_url, parse_hls_master_text
 
 logger = logging.getLogger("hydrocompress.hls_downloader")
@@ -31,6 +31,68 @@ _UA = (
 
 
 _MAX_HLS_REDIRECTS = 3
+_HLS_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _validate_hls_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+    fail_closed_dns: bool = False,
+) -> str:
+    clean = (url or "").strip()
+    if allowed_hosts is not None:
+        try:
+            parsed = urlparse(clean)
+        except ValueError as exc:
+            raise ValueError(f"URL HLS inválida ({mask_url_for_log(clean)}): {exc}") from exc
+        if parsed.scheme.lower() not in {"http", "https"}:
+            raise ValueError(f"Esquema HLS no permitido ({mask_url_for_log(clean)})")
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            raise ValueError(f"Userinfo no permitido en URL HLS ({mask_url_for_log(clean)})")
+        host = (parsed.hostname or "").lower()
+        if host not in allowed_hosts:
+            raise ValueError(f"Host HLS fuera de allowlist ({mask_url_for_log(clean)})")
+    if fail_closed_dns and not is_safe_public_http_url(clean, fail_open_on_dns_error=False):
+        raise ValueError(f"Validación DNS/IP fail-closed rechazó URL HLS ({mask_url_for_log(clean)})")
+    return _validate_external_url(clean)
+
+
+async def _fetch_text_with_validated_redirects(
+    url: str,
+    headers: dict[str, str] | None,
+    *,
+    request_once_fn: Callable[[str, dict[str, str]], Awaitable[tuple[int, dict[str, str], str]]],
+    max_redirects: int = _MAX_HLS_REDIRECTS,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+    fail_closed_dns: bool = False,
+) -> str:
+    current = _validate_hls_url(url, allowed_hosts=allowed_hosts, fail_closed_dns=fail_closed_dns)
+    hdrs = {"User-Agent": _UA, **(headers or {})}
+    for _hop in range(max_redirects + 1):
+        status, resp_headers, text = await request_once_fn(current, hdrs)
+        if status in _HLS_REDIRECT_STATUSES:
+            loc = ""
+            for hk, hv in (resp_headers or {}).items():
+                if hk.lower() == "location":
+                    loc = str(hv or "").strip()
+                    break
+            if not loc or _hop >= max_redirects:
+                logger.warning(
+                    "Redirección HLS rechazada o límite excedido (%s).",
+                    mask_url_for_log(current),
+                )
+                return ""
+            current = _validate_hls_url(
+                urljoin(current, loc),
+                allowed_hosts=allowed_hosts,
+                fail_closed_dns=fail_closed_dns,
+            )
+            continue
+        if status >= 400:
+            return ""
+        return text
+    return ""
 
 
 async def _default_fetch_text(
@@ -38,28 +100,23 @@ async def _default_fetch_text(
     headers: dict[str, str] | None = None,
     *,
     max_redirects: int = _MAX_HLS_REDIRECTS,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+    fail_closed_dns: bool = False,
 ) -> str:
-    clean = _validate_external_url(url)
-    hdrs = {"User-Agent": _UA, **(headers or {})}
     timeout = aiohttp.ClientTimeout(total=20)
-    current = clean
     async with aiohttp.ClientSession(timeout=timeout) as sess:
-        for _hop in range(max_redirects + 1):
-            async with sess.get(current, headers=hdrs, allow_redirects=False) as resp:
-                if resp.status in {301, 302, 303, 307, 308}:
-                    loc = (resp.headers.get("Location") or "").strip()
-                    if not loc or _hop >= max_redirects:
-                        logger.warning(
-                            "Redirección HLS rechazada o límite excedido (%s).",
-                            mask_url_for_log(current),
-                        )
-                        return ""
-                    current = _validate_external_url(urljoin(current, loc))
-                    continue
-                if resp.status >= 400:
-                    return ""
-                return await resp.text(errors="replace")
-    return ""
+        async def _request_once(target_url: str, req_hdrs: dict[str, str]) -> tuple[int, dict[str, str], str]:
+            async with sess.get(target_url, headers=req_hdrs, allow_redirects=False) as resp:
+                return int(resp.status), dict(resp.headers), await resp.text(errors="replace")
+
+        return await _fetch_text_with_validated_redirects(
+            url,
+            headers,
+            request_once_fn=_request_once,
+            max_redirects=max_redirects,
+            allowed_hosts=allowed_hosts,
+            fail_closed_dns=fail_closed_dns,
+        )
 
 
 async def _resolve_hls_variant_for_height(
@@ -69,15 +126,34 @@ async def _resolve_hls_variant_for_height(
     *,
     fetch_text_fn: Callable[[str, dict[str, str]], Awaitable[str]] | None = None,
     is_hls: bool = False,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+    fail_closed_dns: bool = False,
 ) -> str:
     """Selecciona la variante HLS nativa <= max_height o la mejor nativa disponible sin recodificar."""
     if not is_hls and ".m3u8" not in stream_url.lower():
         return stream_url
-    _fetch_text = fetch_text_fn or _default_fetch_text
+    strict_mode = allowed_hosts is not None or fail_closed_dns
+    if strict_mode:
+        stream_url = _validate_hls_url(
+            stream_url,
+            allowed_hosts=allowed_hosts,
+            fail_closed_dns=fail_closed_dns,
+        )
     try:
-        m3u8_txt = await _fetch_text(stream_url, headers)
+        if fetch_text_fn is not None:
+            m3u8_txt = await fetch_text_fn(stream_url, headers)
+        else:
+            m3u8_txt = await _default_fetch_text(
+                stream_url,
+                headers,
+                allowed_hosts=allowed_hosts,
+                fail_closed_dns=fail_closed_dns,
+            )
+        if strict_mode and (not m3u8_txt or "#EXTM3U" not in m3u8_txt.upper()):
+            raise ValueError(f"Manifest HLS inválido o vacío ({mask_url_for_log(stream_url)})")
         variants = parse_hls_master_text(m3u8_txt, stream_url)
         with_height = [v for v in variants if v.height > 0]
+        chosen_url = stream_url
         if not with_height:
             if variants:
                 best_bw = max(variants, key=lambda v: v.bandwidth)
@@ -86,10 +162,8 @@ async def _resolve_hls_variant_for_height(
                     best_bw.bandwidth // 1000,
                     mask_url_for_log(best_bw.url),
                 )
-                return best_bw.url
-            return stream_url
-
-        if max_height and max_height > 0:
+                chosen_url = best_bw.url
+        elif max_height and max_height > 0:
             fitting = [v for v in with_height if v.height <= max_height]
             if fitting:
                 chosen = max(fitting, key=lambda v: (v.height, v.bandwidth))
@@ -99,22 +173,37 @@ async def _resolve_hls_variant_for_height(
                     max_height,
                     mask_url_for_log(chosen.url),
                 )
-                return chosen.url
+                chosen_url = chosen.url
+            else:
+                best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
+                logger.info(
+                    "Sin variante <=%dp en HLS; usando mejor nativa (%dp) sin recodificar.",
+                    max_height,
+                    best_native.height,
+                )
+                chosen_url = best_native.url
+        else:
             best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
             logger.info(
-                "Sin variante <=%dp en HLS; usando mejor nativa (%dp) sin recodificar.",
-                max_height,
+                "Máxima resolución HLS seleccionada (%dp, %d kbps): %s",
                 best_native.height,
+                best_native.bandwidth // 1000,
+                mask_url_for_log(best_native.url),
             )
-            return best_native.url
-        best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
-        logger.info(
-            "Máxima resolución HLS seleccionada (%dp, %d kbps): %s",
-            best_native.height,
-            best_native.bandwidth // 1000,
-            mask_url_for_log(best_native.url),
-        )
-        return best_native.url
+            chosen_url = best_native.url
+
+        if strict_mode:
+            chosen_url = _validate_hls_url(
+                chosen_url,
+                allowed_hosts=allowed_hosts,
+                fail_closed_dns=fail_closed_dns,
+            )
+        return chosen_url
+    except ValueError:
+        if strict_mode:
+            raise
+        logger.warning("URL HLS inválida al seleccionar variante para %s.", max_height)
+        return stream_url
     except Exception as exc:
         logger.warning("No se pudo seleccionar variante HLS para %s: %s", max_height, exc)
         return stream_url
@@ -128,7 +217,15 @@ async def _ffmpeg_stream_copy_download(
     *,
     create_subprocess_exec_fn: Callable[..., Awaitable[Any]] | None = None,
     is_hls: bool = False,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+    fail_closed_dns: bool = False,
 ) -> Path | None:
+    if allowed_hosts is not None or fail_closed_dns:
+        stream_url = _validate_hls_url(
+            stream_url,
+            allowed_hosts=allowed_hosts,
+            fail_closed_dns=fail_closed_dns,
+        )
     _spawn = create_subprocess_exec_fn or asyncio.create_subprocess_exec
     ua_val = ""
     other_headers: dict[str, str] = {}

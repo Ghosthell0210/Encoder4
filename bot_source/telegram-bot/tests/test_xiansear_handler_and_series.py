@@ -516,7 +516,9 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
                 )
             return 200, {"Content-Type": "application/json"}, b'{"ok":true,"heights":[720]}'
 
-        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u), mock.patch.object(
+            xiansear_mod, "is_safe_public_http_url", return_value=True
+        ):
             st, data = asyncio.run(
                 xiansear_mod._fetch_json_with_validated_redirects(
                     start_url, {"Referer": _QUETZAL_EP_URL}, request_once_fn=_req_valid_redir
@@ -530,7 +532,9 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         async def _req_evil_redir(_u: str, _h: dict[str, str]):
             return 302, {"Location": f"https://evil.example/api/quetzal/meta?mt={_SYNTH_MT}"}, b""
 
-        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u), mock.patch.object(
+            xiansear_mod, "is_safe_public_http_url", return_value=True
+        ):
             with self.assertRaises(ValueError) as ctx:
                 asyncio.run(
                     xiansear_mod._fetch_json_with_validated_redirects(
@@ -543,13 +547,27 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         async def _req_userinfo_redir(_u: str, _h: dict[str, str]):
             return 302, {"Location": "https://user:pass@xiansear.one/api/quetzal/meta"}, b""
 
-        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u):
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u), mock.patch.object(
+            xiansear_mod, "is_safe_public_http_url", return_value=True
+        ):
             with self.assertRaises(ValueError):
                 asyncio.run(
                     xiansear_mod._fetch_json_with_validated_redirects(
                         start_url, {}, request_once_fn=_req_userinfo_redir
                     )
                 )
+
+        # 3b) DNS fail-closed -> aunque _validate_external_url devuelva raw, is_safe_public_http_url=False bloquea
+        with mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u), mock.patch.object(
+            xiansear_mod, "is_safe_public_http_url", return_value=False
+        ):
+            with self.assertRaises(ValueError) as dns_ctx:
+                asyncio.run(
+                    xiansear_mod._fetch_json_with_validated_redirects(
+                        start_url, {}, request_once_fn=_req_valid_redir
+                    )
+                )
+        self.assertNotIn(_QUETZAL_EP_ID, str(dns_ctx.exception))
 
         # 4) Redirección sin Location / excede saltos / cuerpo grande / JSON inválido
         async def _req_no_loc(_u: str, _h: dict[str, str]):
@@ -566,6 +584,7 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
 
         with (
             mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(xiansear_mod, "is_safe_public_http_url", return_value=True),
             self.assertLogs("hydrocompress.sites.xiansear", level="WARNING") as cm,
         ):
             self.assertEqual(
@@ -643,6 +662,7 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
             mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_html),
             mock.patch.object(xiansear_mod, "_fetch_quetzal_meta_json", side_effect=_fake_meta),
             mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(xiansear_mod, "is_safe_public_http_url", return_value=True),
             tempfile.TemporaryDirectory() as td,
         ):
             opts = asyncio.run(self.handler.get_options(_QUETZAL_EP_URL, bin_dir=Path(td)))
@@ -661,15 +681,19 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         self.assertEqual(opts[2].url, "https://voe.sx/e/tmeeovhxagxs")
         self.assertEqual(opts[2].height, 0)
 
-        # Timeout en i=0, 404 no-source en i=1 y host HLS falso rechazado no deben abortar i=2 válido
+        # Timeout en i=0, 404 no-source en i=1, HLS falso + embed no permitido + embed legítimo en i=2
         async def _fake_meta_partial(url: str, _hdrs: dict[str, str]):
             if "&i=0" in url:
                 raise asyncio.TimeoutError(f"timeout {_SYNTH_MT}")
             if "&i=1" in url:
-                return 404, {"ok": False, "error": "no-source", "count": 3}
+                return 200, {
+                    "embed": {"host": "evil", "url": "https://attacker.example/e/abc123"},
+                }
             if "&i=2" in url:
                 return 200, {
                     "hls": f"https://evil.example/api/quetzal/master?mt={_SYNTH_MT}",
+                    "duration": 10**400,
+                    "heights": [10**400, -5, True, "720p"],
                     "embed": {"host": "byse", "url": "https://bysejikuar.com/e/fallback123"},
                 }
             return 404, {"ok": False, "error": "no-source", "count": 3}
@@ -678,14 +702,208 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
             mock.patch.object(series_extractor, "_fetch_page_html", side_effect=_fake_fetch_html),
             mock.patch.object(xiansear_mod, "_fetch_quetzal_meta_json", side_effect=_fake_meta_partial),
             mock.patch.object(xiansear_mod, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(xiansear_mod, "is_safe_public_http_url", return_value=True),
             self.assertLogs("hydrocompress.sites.xiansear", level="WARNING") as cm,
             tempfile.TemporaryDirectory() as td,
         ):
             partial_opts = asyncio.run(self.handler.get_options(_QUETZAL_EP_URL, bin_dir=Path(td)))
 
         self.assertEqual([o.url for o in partial_opts], ["https://bysejikuar.com/e/fallback123"])
+        self.assertEqual(partial_opts[0].duration, 0.0)
         self.assertTrue(any("rechazada" in m.lower() for m in cm.output))
+        self.assertTrue(any("embed quetzal rechazado" in m.lower() for m in cm.output))
         self.assertFalse(any(_QUETZAL_EP_ID in m for m in cm.output))
+
+    def test_quetzal_metadata_bounds_and_embed_allowlist(self) -> None:
+        self.assertEqual(xiansear_mod._safe_parse_duration(10**400), 0.0)
+        self.assertEqual(xiansear_mod._safe_parse_duration(float("inf")), 0.0)
+        self.assertEqual(xiansear_mod._safe_parse_duration(float("nan")), 0.0)
+        self.assertEqual(xiansear_mod._safe_parse_duration(-12.5), 0.0)
+        self.assertEqual(xiansear_mod._safe_parse_duration(True), 0.0)
+        self.assertEqual(xiansear_mod._safe_parse_duration(1158.64), 1158.64)
+
+        self.assertEqual(xiansear_mod._safe_parse_max_height([10**400, -1, True, float("inf"), "720p"]), 0)
+        self.assertEqual(xiansear_mod._safe_parse_max_height([360, 720, 999999]), 720)
+        self.assertEqual(xiansear_mod._safe_parse_max_height("720"), 0)
+
+        self.assertTrue(xiansear_mod._is_allowed_quetzal_embed_url("https://bysejikuar.com/e/abc"))
+        self.assertTrue(xiansear_mod._is_allowed_quetzal_embed_url("https://www.voe.sx/e/xyz"))
+        self.assertFalse(xiansear_mod._is_allowed_quetzal_embed_url("https://evil-voe.sx/e/xyz"))
+        self.assertFalse(xiansear_mod._is_allowed_quetzal_embed_url("https://user:pass@bysejikuar.com/e/abc"))
+        self.assertFalse(xiansear_mod._is_allowed_quetzal_embed_url("https://attacker.example/e/abc"))
+
+    def test_hls_redirect_allowlist_variants_and_malformed_manifest(self) -> None:
+        from core import hls_downloader
+
+        allowed = xiansear_mod._ALLOWED_HOSTS
+        master_url = f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}"
+        valid_manifest = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:6\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n"
+            f"/api/quetzal/m3u8?t={_SYNTH_T}\n"
+        )
+        evil_variant_manifest = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:6\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n"
+            f"https://evil.example/api/quetzal/m3u8?t={_SYNTH_T}\n"
+        )
+
+        # 1) Redirect válido dentro de allowlist Xiansear
+        seen: list[str] = []
+
+        async def _req_hls_ok(u: str, _h: dict[str, str]):
+            seen.append(u)
+            if len(seen) == 1:
+                return 302, {"Location": f"https://xiansear.net/api/quetzal/master?mt={_SYNTH_MT}"}, ""
+            return 200, {"Content-Type": "application/vnd.apple.mpegurl"}, valid_manifest
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            txt = asyncio.run(
+                hls_downloader._fetch_text_with_validated_redirects(
+                    master_url,
+                    {},
+                    request_once_fn=_req_hls_ok,
+                    allowed_hosts=allowed,
+                    fail_closed_dns=True,
+                )
+            )
+        self.assertIn("#EXTM3U", txt)
+        self.assertEqual(len(seen), 2)
+
+        # 2) Redirect HLS fuera de allowlist -> ValueError fail-closed sin filtrar token
+        async def _req_hls_evil(_u: str, _h: dict[str, str]):
+            return 302, {"Location": f"https://evil.example/stream.m3u8?mt={_SYNTH_MT}"}, ""
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                asyncio.run(
+                    hls_downloader._fetch_text_with_validated_redirects(
+                        master_url,
+                        {},
+                        request_once_fn=_req_hls_evil,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+        self.assertNotIn(_SYNTH_MT, str(ctx.exception))
+
+        # 3) Variante externa en playlist maestra -> ValueError fail-closed
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    hls_downloader._resolve_hls_variant_for_height(
+                        master_url,
+                        {},
+                        720,
+                        fetch_text_fn=mock.AsyncMock(return_value=evil_variant_manifest),
+                        is_hls=True,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+
+        # 4) Manifest malformado (sin #EXTM3U) en modo estricto -> ValueError
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    hls_downloader._resolve_hls_variant_for_height(
+                        master_url,
+                        {},
+                        720,
+                        fetch_text_fn=mock.AsyncMock(return_value="<html>blocked</html>"),
+                        is_hls=True,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+
+        # 5) DNS fail-closed en _ffmpeg_stream_copy_download -> no invoca ffmpeg
+        spawn_mock = mock.AsyncMock()
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=False),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    hls_downloader._ffmpeg_stream_copy_download(
+                        master_url,
+                        Path(td) / "out.mp4",
+                        {},
+                        asyncio.Event(),
+                        create_subprocess_exec_fn=spawn_mock,
+                        is_hls=True,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+        spawn_mock.assert_not_called()
+
+    def test_default_fetch_text_real_aiohttp_local_server(self) -> None:
+        try:
+            import aiohttp
+        except ImportError:
+            self.skipTest("aiohttp real no instalado en este sandbox; se ejecuta en CI")
+        if getattr(aiohttp.ClientSession, "__name__", "") == "_StubClientSession":
+            self.skipTest("aiohttp real no instalado en este sandbox (stub activo); se ejecuta en CI")
+
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from core import hls_downloader
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/manifest")
+                    self.end_headers()
+                    return
+                if self.path == "/manifest":
+                    body = b"#EXTM3U\n#EXT-X-VERSION:6\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u):
+                txt = asyncio.run(
+                    hls_downloader._default_fetch_text(f"{base}/redir", {}, allowed_hosts=frozenset({"127.0.0.1"}))
+                )
+                self.assertIn("#EXTM3U", txt)
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        hls_downloader._default_fetch_text(f"{base}/redir", {}, allowed_hosts=frozenset({"xiansear.one"}))
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_extensionless_hls_explicit_flag_and_uploader_routing(self) -> None:
         from core import hls_downloader
@@ -784,15 +1002,32 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
                 stream_type="",
             ),
         ]
-        seen_resolve: list[tuple[str, bool]] = []
-        seen_ff: list[tuple[str, bool]] = []
+        seen_resolve: list[tuple[str, bool, object, bool]] = []
+        seen_ff: list[tuple[str, bool, object, bool]] = []
 
-        async def _fake_resolve(u: str, _h: dict[str, str], _mh, *, is_hls: bool = False):
-            seen_resolve.append((u, is_hls))
+        async def _fake_resolve(
+            u: str,
+            _h: dict[str, str],
+            _mh,
+            *,
+            is_hls: bool = False,
+            allowed_hosts=None,
+            fail_closed_dns: bool = False,
+        ):
+            seen_resolve.append((u, is_hls, allowed_hosts, fail_closed_dns))
             return u
 
-        async def _fake_ff(u: str, out_path: Path, _h: dict[str, str], _ev, *, is_hls: bool = False):
-            seen_ff.append((u, is_hls))
+        async def _fake_ff(
+            u: str,
+            out_path: Path,
+            _h: dict[str, str],
+            _ev,
+            *,
+            is_hls: bool = False,
+            allowed_hosts=None,
+            fail_closed_dns: bool = False,
+        ):
+            seen_ff.append((u, is_hls, allowed_hosts, fail_closed_dns))
             out_path.write_bytes(b"ok")
             return out_path
 
@@ -818,8 +1053,8 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
                 )
             )
             self.assertTrue(res_path.exists())
-        self.assertEqual(seen_resolve, [(master_url, True)])
-        self.assertEqual(seen_ff, [(master_url, True)])
+        self.assertEqual(seen_resolve, [(master_url, True, self.handler.allowed_hls_hosts, True)])
+        self.assertEqual(seen_ff, [(master_url, True, self.handler.allowed_hls_hosts, True)])
 
         # 5) Si yt-dlp falla y devuelve URL con ?mt=..., el warning redacta el token
         async def _fake_ytdlp_fail(*_a, **_kw):
@@ -851,6 +1086,44 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         joined_up = "\n".join(cm_up.output)
         self.assertIn("[REDACTED_QUERY]", joined_up)
         self.assertNotIn(_SYNTH_MT, joined_up)
+
+        # 6) Si el resolver HLS bloquea por allowlist/DNS, no aborta el fallback al siguiente candidato
+        async def _fake_resolve_block(*_a, **_kw):
+            raise ValueError(f"Host HLS fuera de allowlist ({master_url})")
+
+        with (
+            mock.patch.object(uploader, "ensure_ytdlp", return_value=Path("/fake/yt-dlp")),
+            mock.patch.object(
+                uploader,
+                "_run_ytdlp_download",
+                side_effect=lambda _yt, url, d, *_a, **_kw: (
+                    (0, Path(d) / "ok.mp4", "") if "bysejikuar.com" in url else (1, None, "err")
+                ),
+            ),
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "_resolve_hls_variant_for_height", side_effect=_fake_resolve_block),
+            mock.patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=_fake_ff),
+            self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_fb,
+            tempfile.TemporaryDirectory() as td,
+        ):
+            Path(td, "ok.mp4").write_bytes(b"ok")
+            res_fb = asyncio.run(
+                uploader._download_with_site_handler(
+                    site_handler=self.handler,
+                    site_opts=q_opts,
+                    dest_dir=Path(td),
+                    bin_dir=Path(td),
+                    cancel_event=asyncio.Event(),
+                    max_height=720,
+                    filename_hint="jd_ep25.mp4",
+                    extra_headers={},
+                    on_progress=None,
+                    audio_lang=None,
+                )
+            )
+            self.assertEqual(res_fb.name, "ok.mp4")
+        self.assertTrue(any("allowlist/dns" in m.lower() for m in cm_fb.output))
+        self.assertFalse(any(_SYNTH_MT in m for m in cm_fb.output))
 
     def test_link_checker_does_not_cache_expirable_quetzal_tokens(self) -> None:
         from core import link_checker

@@ -6536,3 +6536,72 @@ ESTADO
 - Producción: sin cambios.
 
 ============================================================================================
+============================================================================================
+131. [Gemini Helium] RESOLUCIÓN DE HALLAZGOS DE SECCIÓN 129 (QUETZAL) Y FIX DE DESCUBRIMIENTO CI (SECCIÓN 130)
+Fecha: 2027-01-01
+============================================================================================
+
+BASE Y ENTORNO
+- Se leyeron las **Secciones 129 y 130** (`auditoria_encoder4.txt:6408-6538`).
+- Referencia GitHub de Sección 129/130: commit `39f7ac77187acd206041f263287fa7e077d2a8f0`, Run `53188008922` (`requirements.txt`, `compileall` y `pyflakes` PASS; fallo de invocación `tests.<módulo>` porque `tests/__init__.py` no existe).
+- El contenedor local `/app/applet` no tiene `.git`, `pip`, `aiohttp`, `aiosqlite`, `hydrogram`, `dotenv` ni `pyflakes` (Regla 6 y Regla 8). Sin despliegue, sin reinicio ni cambios de producción.
+
+1. FIX DEL WORKFLOW CI (SECCIÓN 130)
+- `.github/workflows/tests.yml` (`wc -l`: `119`):
+  - Confirmado que `bot_source/telegram-bot/tests/__init__.py` **no existe** (no se creó paquete artificial).
+  - Cambiada la invocación de `python -m unittest tests.<m>` a `python -m unittest discover -s tests -p "${m}.py" -v` (verificado localmente con el mismo formato).
+  - Ambos pasos (`phase1_blocked` con los 12 módulos y `regression` con las 11 suites) usan `continue-on-error: true`, acumulan `PASS`/`FAIL` individual sin detenerse en el primer fallo, imprimen resumen por módulo y el paso final `Enforce overall CI outcome` falla el job si alguno no tuvo `success`.
+  - Añadido `core/uploader.py` al paso `pyflakes`.
+
+2. ENDURECIMIENTO DE FASE 2 — LOTE 2 (HALLAZGOS 1–6 DE SECCIÓN 129)
+1. **DNS fail-closed en Quetzal (punto 1):**
+   - `sites/xiansear/handler.py` (`wc -l`: `735`): `_validate_xiansear_hop()` ahora exige `is_safe_public_http_url(url, fail_open_on_dns_error=False)` antes de `_validate_external_url(url)`. No se modificó `core/web_sniffer.py` globalmente para otros sitios. Reutilizado también en la validación de `abs_hls` dentro de `_resolve_quetzal_sources()`.
+2. **Allowlist exacta en redirects HLS de Quetzal (punto 2):**
+   - `core/hls_downloader.py` (`wc -l`: `591`): añadidos `_validate_hls_url()` y `_fetch_text_with_validated_redirects()` (inyectable para tests offline) con parámetros opcionales keyword-only `allowed_hosts` y `fail_closed_dns`. Cuando `allowed_hosts` está definido, cada salto de redirect (`301/302/303/307/308`) valida esquema HTTP/HTTPS, ausencia de userinfo/`@`, host exacto y DNS fail-closed. El comportamiento global (`allowed_hosts=None, fail_closed_dns=False`) permanece intacto.
+3. **Validación de manifest/variantes HLS y FFmpeg (punto 3):**
+   - `core/hls_downloader.py`: en modo estricto (`allowed_hosts is not None or fail_closed_dns`), `_resolve_hls_variant_for_height()` exige `#EXTM3U` válido y valida la URL de variante seleccionada con `_validate_hls_url()` propagando `ValueError` (fail-closed); `_ffmpeg_stream_copy_download()` revalida `stream_url` antes de lanzar FFmpeg.
+   - `sites/xiansear/handler.py`: `XiansearHandler.allowed_hls_hosts = _ALLOWED_HOSTS`.
+   - `core/uploader.py` (`wc -l`: `6497`): en `_download_with_site_handler()`, cuando `is_explicit_hls` y `site_handler.allowed_hls_hosts` están presentes, pasa `allowed_hosts` y `fail_closed_dns=True` a `_resolve_hls_variant_for_height()` y `_ffmpeg_stream_copy_download()`. Si se lanza `ValueError`, **bloquea ese candidato**, registra `WARNING` redactado (`_redact_url_for_log(redact_secrets(...))`) y continúa al siguiente espejo válido (`Byse`/`Voe`). También redactada la excepción genérica de FFmpeg (`1990`).
+   - **Nota honesta residual:** FFmpeg resuelve internamente posibles redirects HTTP durante la descarga de segmentos una vez iniciado; la protección de redirects previos al spawn ya está validada en el resolver/manifest/variantes.
+4. **Límites de metadatos externos (punto 5):**
+   - `sites/xiansear/handler.py`: añadidos `_safe_parse_duration()` (`math.isfinite`, `0 < val <= 7 días`, captura `OverflowError/TypeError/ValueError`) y `_safe_parse_max_height()` (`math.isfinite`, `0 < h <= 16384`, descarta `bool`/strings/extremos sin abortar fuentes restantes).
+5. **Allowlist de embeds Quetzal (punto 6):**
+   - `sites/xiansear/handler.py`: `_ALLOWED_QUETZAL_EMBED_HOSTS = frozenset({"bysejikuar.com", "www.bysejikuar.com", "voe.sx", "www.voe.sx"})` + `_is_allowed_quetzal_embed_url()` (sin userinfo/`@`, HTTP/HTTPS) + `is_safe_public_http_url(..., fail_open_on_dns_error=False)`. Hosts externos no observados se rechazan con `WARNING` enmascarado. SSR legacy (Rumble/Dailymotion/OkRu) intacto.
+6. **Pruebas añadidas (punto 4):**
+   - `tests/test_xiansear_handler_and_series.py` (`wc -l`: `1164`):
+     - Caso DNS fail-closed en `_fetch_json_with_validated_redirects()` (aunque `_validate_external_url` devuelva `raw`).
+     - `test_quetzal_metadata_bounds_and_embed_allowlist`: `10**400`, `inf`, `nan`, negativos, `bool`, hosts embed permitidos/rechazados.
+     - `test_hls_redirect_allowlist_variants_and_malformed_manifest`: redirect HLS válido dentro de allowlist, redirect externo rechazado sin filtrar token, variante externa en playlist rechazada, manifest HTML malformado rechazado, DNS fail-closed en `_ffmpeg_stream_copy_download` sin invocar FFmpeg.
+     - `test_default_fetch_text_real_aiohttp_local_server`: servidor `HTTPServer` local para probar `_default_fetch_text()` con `aiohttp` real; detecta el stub local (`_StubClientSession`) y hace `skipTest` honesto aquí para ejecutarse de verdad en CI.
+     - Caso 6 en `test_extensionless_hls_explicit_flag_and_uploader_routing`: si el resolver HLS lanza `ValueError` por allowlist/DNS, `uploader` registra `WARNING` sin token y hace fallback automático a `bysejikuar.com`.
+
+VERIFICACIÓN EXACTA (`Python 3.11.2`)
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest discover -s bot_source/telegram-bot/tests -p "test_xiansear_handler_and_series.py" -v`
+  → **`Ran 17 tests in 0.080s — OK (skipped=1)`** (skipped: `test_default_fetch_text_real_aiohttp_local_server` por ausencia de `aiohttp` real en sandbox).
+- 10 suites de regresión con el mismo formato `discover -s ... -p "<m>.py"`:
+  - `test_series_multiselect_and_batch.py` → `Ran 6 tests in 19.208s — OK`
+  - `test_seriesdonghua_handler.py` → `Ran 5 tests in 0.067s — OK`
+  - `test_donghua_resolution_selection.py` → `Ran 9 tests in 0.033s — OK`
+  - `test_phase2_fixes_and_features.py` → `Ran 11 tests in 0.585s — OK`
+  - `test_lacartoons.py` → `Ran 4 tests in 0.052s — OK`
+  - `test_regression.py` → `Ran 16 tests in 0.150s — OK`
+  - `test_audit_security_fixes.py` → `Ran 12 tests in 0.279s — OK`
+  - `test_youtube_cookies_mgmt.py` → `Ran 6 tests in 0.063s — OK`
+  - `test_youtube_cookieless_fallback.py` → `Ran 11 tests in 0.082s — OK`
+  - `test_persistence_ls_and_persistent_search.py` → `Ran 8 tests in 0.950s — OK`
+- `compileall` sobre los 6 archivos Python modificados → **exit 0**.
+- `symtable` (`pyflakes` ausente localmente): `undef=0` en los 6 archivos Python modificados.
+
+PRUEBAS OMITIDAS / BLOQUEADAS
+- `test_default_fetch_text_real_aiohttp_local_server`: **SKIP** local por stub de `aiohttp` (se ejecutará real en GitHub Actions CI).
+- Los 12 módulos de Fase 1: siguen **BLOCKED** localmente por ausencia de `requirements.txt` instalado; el workflow `.github/workflows/tests.yml` corregido está listo para ejecutarlos todos en GitHub Actions.
+- Prueba real `yt-dlp`+`ffmpeg` contra Xiansear Ep 24/25 en vivo: no ejecutada (sin autorización de tráfico adicional/VPS).
+
+ESTADO CONSOLIDADO
+- **Fase 1:** **92/100** (abierta hasta que el nuevo run CI con `discover` reporte PASS/FAIL real de los 12 módulos).
+- **Fase 2 — Lote 1:** **100% técnico** (pendiente confirmación formal de cierre en GitHub).
+- **Fase 2 — Lote 2 (Quetzal / HLS sin extensión):** **92/100** local (todos los hallazgos 1–6 de Sección 129 atendidos con cambios mínimos y `17` tests `16 OK, 1 SKIP` + `10` suites de regresión OK + `compileall` + `symtable`); pendiente ejecución real de `test_default_fetch_text_real_aiohttp_local_server` en CI y revisión independiente del diff actualizado.
+- **Producción:** sin cambios, sin deploy, sin reinicio.
+- **Siguiente acción automática:** sincronizar a GitHub para ejecutar el nuevo run `Bot Tests` (`discover -s tests -p ...`), registrar los resultados reales de los 12 módulos + 11 suites y solicitar revisión independiente de los cambios de Lote 2.
+============================================================================================
+

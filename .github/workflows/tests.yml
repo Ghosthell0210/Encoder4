@@ -42,43 +42,78 @@ jobs:
       - name: Compile and check undefined names on modified/core modules
         run: |
           python -m compileall -q core handlers sites tests
-          python -m pyflakes core/series_extractor.py core/hls_downloader.py core/link_checker.py sites/base.py sites/xiansear/handler.py tests/test_xiansear_handler_and_series.py
+          python -m pyflakes core/series_extractor.py core/hls_downloader.py core/link_checker.py core/uploader.py sites/base.py sites/xiansear/handler.py tests/test_xiansear_handler_and_series.py
 
       - name: Run 12 Phase 1 previously blocked modules
+        id: phase1_blocked
+        continue-on-error: true
         run: |
-          set -e
+          failed=0
+          passed=0
+          summary=""
           for m in \
-            tests.test_animeyt_and_compucali \
-            tests.test_apk_stores_and_thumbs \
-            tests.test_dodi_repacks \
-            tests.test_gamezfull \
-            tests.test_imdb_apk_icon_and_search_audit \
-            tests.test_roadmap_upgrades \
-            tests.test_futbol_auto_live_fix \
-            tests.test_music_youtube_fallback \
-            tests.test_release_notes_music_social \
-            tests.test_proxy_gofile_nonvideo \
-            tests.test_queue_retries_and_domain_pause \
-            tests.test_ls_pack_and_youtube_fix; do
-            echo "=== $m ==="
-            python -m unittest "$m" -v
+            test_animeyt_and_compucali \
+            test_apk_stores_and_thumbs \
+            test_dodi_repacks \
+            test_gamezfull \
+            test_imdb_apk_icon_and_search_audit \
+            test_roadmap_upgrades \
+            test_futbol_auto_live_fix \
+            test_music_youtube_fallback \
+            test_release_notes_music_social \
+            test_proxy_gofile_nonvideo \
+            test_queue_retries_and_domain_pause \
+            test_ls_pack_and_youtube_fix; do
+            echo "=== ${m}.py ==="
+            if python -m unittest discover -s tests -p "${m}.py" -v; then
+              summary="${summary}\nPASS  ${m}.py"
+              passed=$((passed + 1))
+            else
+              summary="${summary}\nFAIL  ${m}.py"
+              failed=$((failed + 1))
+            fi
           done
+          echo "=== PHASE 1 SUMMARY (PASS=${passed}, FAIL=${failed}) ==="
+          printf "%b\n" "$summary"
+          test "$failed" -eq 0
 
       - name: Run Xiansear and core regression suites
+        id: regression
+        if: always()
+        continue-on-error: true
         run: |
-          set -e
+          failed=0
+          passed=0
+          summary=""
           for m in \
-            tests.test_xiansear_handler_and_series \
-            tests.test_series_multiselect_and_batch \
-            tests.test_seriesdonghua_handler \
-            tests.test_donghua_resolution_selection \
-            tests.test_phase2_fixes_and_features \
-            tests.test_lacartoons \
-            tests.test_regression \
-            tests.test_audit_security_fixes \
-            tests.test_youtube_cookies_mgmt \
-            tests.test_youtube_cookieless_fallback \
-            tests.test_persistence_ls_and_persistent_search; do
-            echo "=== $m ==="
-            python -m unittest "$m" -v
+            test_xiansear_handler_and_series \
+            test_series_multiselect_and_batch \
+            test_seriesdonghua_handler \
+            test_donghua_resolution_selection \
+            test_phase2_fixes_and_features \
+            test_lacartoons \
+            test_regression \
+            test_audit_security_fixes \
+            test_youtube_cookies_mgmt \
+            test_youtube_cookieless_fallback \
+            test_persistence_ls_and_persistent_search; do
+            echo "=== ${m}.py ==="
+            if python -m unittest discover -s tests -p "${m}.py" -v; then
+              summary="${summary}\nPASS  ${m}.py"
+              passed=$((passed + 1))
+            else
+              summary="${summary}\nFAIL  ${m}.py"
+              failed=$((failed + 1))
+            fi
           done
+          echo "=== REGRESSION SUMMARY (PASS=${passed}, FAIL=${failed}) ==="
+          printf "%b\n" "$summary"
+          test "$failed" -eq 0
+
+      - name: Enforce overall CI outcome
+        if: always()
+        run: |
+          echo "phase1_blocked=${{ steps.phase1_blocked.outcome }}"
+          echo "regression=${{ steps.regression.outcome }}"
+          test "${{ steps.phase1_blocked.outcome }}" = "success"
+          test "${{ steps.regression.outcome }}" = "success"

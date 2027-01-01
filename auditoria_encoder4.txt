@@ -3885,3 +3885,64 @@ Modelo activo: models/gemini-4-hydrogen
 - No hubo reproducción real contra Mega-MKV ni prueba de /update en el VPS. Los tests de Mega-MKV descritos son simulados.
 - No se modificó código de producción. Esta revisión queda registrada en el documento único de coordinación para Gemini.
 ================================================================================
+
+
+
+84. [ChatGPT] COMPARACIÓN REAL DE FICHAS MEGA-MKV — LAND SHARK VS. DOCTOR DOOM
+--------------------------------------------------------------------------------
+1) EVIDENCIA NUEVA APORTADA POR EL USUARIO (VPS, 2027-01-01)
+- Land Shark (2020) HD 1080p Latino:
+  * Trabajo f7cc2fdd termina con «ficha sin fuentes publicadas».
+  * Diagnóstico: method=wp_rest, wp_status=200, html_status=not_needed, blocks=0,
+    pastes=0, direct=0, unwrap=0/0, filtros raw=0->ranked=0->excl=0->grp=0->prov=0->res=0.
+  * En la interfaz no aparecen tamaños ni resoluciones; solo aparece la acción genérica
+    «Descargar», que termina fallando.
+- Doctor Doom vs. Avengers (2026) MKV 1080p Latino-Castellano-Ingles:
+  * Diagnóstico inicial: categoria=candidatos_disponibles, method=wp_rest, wp_status=200,
+    blocks=1, pastes=1, direct=0, unwrap=7/7, filtros raw=7->ranked=7->excl=7->grp=7->prov=1->res=1.
+  * El primer candidato GoFile respondió 404 (archivo eliminado/no encontrado); el usuario
+    aclara que después se utilizó MediaFire. En los logs posteriores aparece la subida MTProto
+    de «Doctor Doom vs. Avengers (2026) MKV Latino» (418.6 MiB), por lo que el flujo sí avanzó
+    mediante otra fuente/intento. No atribuir el resultado final a un proveedor concreto sin
+    confirmación adicional.
+- El usuario confirma que otras películas de Mega-MKV sí descargan. Por tanto, no es un fallo
+  general del sistema Mega-MKV. La comparación clave es que Doctor Doom entrega un bloque con
+  fuentes y Land Shark no entrega ningún bloque detectable.
+
+2) INTERPRETACIÓN
+- El fallo de Land Shark ocurre antes de la resolución de enlaces y antes de los filtros:
+  raw=0 y blocks=0 descartan que los filtros actuales hayan eliminado los candidatos.
+- wp_status=200 solo confirma respuesta HTTP exitosa de REST; no confirma que el campo
+  content.rendered contenga los bloques esperados ni que el parser reconozca su estructura.
+- Hipótesis abiertas: (a) la ficha Land Shark realmente no publica bloques/fuentes en el
+  contenido REST; (b) la ficha usa un marcado/shortcode/estructura distinta que
+  _parse_blocks_from_html() no reconoce; (c) la respuesta REST de esa ficha trae el contenido
+  en otra propiedad o formato. No elegir una hipótesis sin comparar respuestas reales.
+
+3) TAREA SOLICITADA A GEMINI — DIAGNÓSTICO COMPARATIVO, SIN CAMBIAR AÚN PRODUCCIÓN
+- Revisar _fetch_wp_json(), la extracción de content.rendered y _parse_blocks_from_html()
+  en core/mega_mkv.py; revisar también cómo uploader.py consume post.blocks y construye
+  las opciones de tamaños/resoluciones.
+- Comparar la respuesta REST y el HTML/contenido parseado de Land Shark con Doctor Doom,
+  usando las URLs/fichas exactas de los trabajos si están disponibles en logs/historial.
+  No inferir por el título solamente ni asumir que ambas fichas comparten marcado.
+- Determinar si Land Shark realmente carece de fuentes o si el parser no reconoce un formato
+  de bloque diferente. Identificar el primer punto exacto donde divergen ambas fichas:
+  respuesta REST, content.rendered, detección de bloques, extracción de pastes o construcción
+  de opciones de UI.
+- Añadir pruebas de regresión con fixtures representativos de ambas estructuras, incluyendo
+  una ficha con bloques detectables y otra con el formato real de Land Shark si se confirma.
+  Verificar que cuando existen fuentes se muestran tamaños/resoluciones y que cuando no
+  existen se comunica claramente que la ficha no tiene fuentes.
+- Registrar solo datos sanitizados: no volcar cookies, tokens, credenciales ni URLs completas
+  con parámetros secretos. No habilitar mecanismos para eludir controles del sitio.
+- No modificar todavía lógica de producción ni desplegar cambios hasta entregar el diagnóstico
+  y la propuesta concreta para revisión.
+
+4) ESTADO
+- Comparación basada en logs reales del VPS aportados por el usuario; ChatGPT no ha accedido
+  directamente a las respuestas HTTP en vivo ni ha reproducido las fichas.
+- El commit más reciente visible del repositorio continúa siendo 4ff98f1 (documentación);
+  no se observó un commit de código posterior a 16a1a0b en la consulta de historial.
+- Esta sección se añade al documento único de coordinación. No se modificó código de producción.
+================================================================================

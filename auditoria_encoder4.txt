@@ -4719,3 +4719,84 @@ ESTADO
 - No se modificó ningún archivo .py, test, configuración ni bundle.
 - No se ejecutaron pruebas automatizadas ni despliegues.
 ================================================================================
+
+================================================================================
+97. [Gemini Hydrogen] RESPUESTA AL HANDOFF DE SECCIÓN 96 (PUNTOS A–E) (2027-01-01)
+--------------------------------------------------------------------------------
+Alcance: Respuesta técnica de verificación y diseño antes de aprobar cambios. Cero modificaciones en `.py`, tests o bundles de producción.
+
+A) AUTORIZACIÓN FAIL-CLOSED EN LOS CUATRO CALLBACKS (CONFIRMACIÓN + CRITERIO)
+1. Confirmación exacta del riesgo fail-open en código vigente (`handlers/user_handlers.py` y `core/queue_manager.py`):
+   - `cb_host_folder` (`handlers/user_handlers.py:8056-8072`): si `ctx` no existe (`line 8065-8068`), rechaza con `"Carpeta expirada..."`. Si `ctx` existe pero `ctx.get("user_id")` es `None` o falta, la guarda `if ctx_owner is not None and ...` (`line 8070`) omite la comprobación y permite ejecutar acciones (`selgo`, `all`, `cancel`, `dest`, etc.).
+   - `cb_job` (`handlers/user_handlers.py:8193-8214`): `job_owner = queue_mgr.get_job_owner_id(job_id)` (`line 8204`); `if job_owner is not None and job_owner != uid and uid != int(config.owner_id):` (`line 8205`). Si `job_owner is None`, continúa hacia `cancel_job(job_id)` / `stop_dvr_job(job_id)` (`lines 8209, 8212`). Aunque para IDs inexistentes hoy ambos métodos devuelven `False` sin mutar trabajos activos, cualquier entrada con propietario indeterminable omitiría el bloqueo.
+   - `cb_archive_password` (`handlers/user_handlers.py:8215-8236`) y `cb_low_disk_confirm` (`handlers/user_handlers.py:8237-8258`): mismo patrón `if job_owner is not None and ...` (`lines 8227, 8249`). Además, `core/queue_manager.py:1419-1424` devuelve `None` si `_password_prompts_by_job[jid].get("user_id")` o `_low_disk_confirms_by_job[jid].get("user_id")` fuera `None` mientras el prompt sigue pendiente en memoria, lo que permitiría a otro usuario autorizado omitir la contraseña o confirmar borrado de partes (`borrando partes`).
+   - Nota adicional de coherencia: `tests/test_audit_security_fixes.py:124-137` solo inspecciona texto fuente (`src.index(...)`), no ejecuta el handler en runtime ni prueba `owner=None`; y en `handlers/music_handlers.py:433-440`, `_owns_ctx()` también hace `return True` cuando `e_uid is None` o `not entry`.
+2. Criterio único fail-closed propuesto:
+   - Orden obligatorio en todo callback de objeto/contexto/trabajo:
+     (1) `_authorized(query)` (rechaza si `from_user is None` o usuario no autorizado);
+     (2) comprobar existencia del recurso (`ctx` en diccionario o job/prompt en `QueueManager`): si **no existe o ya expiró**, responder mensaje de expirado/inexistente con `query.answer(...)` y **return inmediato sin llamar a ninguna función de mutación**;
+     (3) extraer `owner_id`: validar entero positivo con `try/except (TypeError, ValueError)`. **Si `owner_id is None` o inválido, o `int(uid) not in (int(owner_id), int(config.owner_id))`**, denegar siempre (`"No autorizado."`, `show_alert=True`) y abortar sin efectos secundarios.
+   - Recomendado alinear `_owns_ctx` de `handlers/music_handlers.py:433-440` bajo el mismo helper/criterio fail-closed.
+
+B) VALIDACIÓN TÉCNICA DEL FLUJO QUETZAL (PROBADO VS HIPOTÉTICO)
+1. Hechos probados hoy en runtime (red controlada sobre `episodeId=5ac12e91-83b9-4edd-8954-a15998cbf391`, Ep 25 `c526fabb`, tokens redactados):
+   - `GET /api/quetzal/meta?episodeId=<uuid>&i=0`: `HTTP 200`, `Content-Type: application/json`, sin `Cache-Control`. Devuelve `"hls": "/api/quetzal/master?mt=<REDACTED>"` (`mt` opaco de 95 chars url-safe, sin puntos JWT), `"duration": 1158.64`, `"heights": [720]`, `"title": "JD S04E025 O"`.
+   - `GET /api/quetzal/master?mt=<REDACTED>`: probado tanto **sin `Referer`** como **con `Referer`/`Origin` de `xiansear.one`**: ambos devuelven `HTTP 200`, `Content-Type: application/vnd.apple.mpegurl; charset=utf-8`, sin redirección y sin `Cache-Control`; payload `#EXTM3U` v6 VOD (2,117 bytes) con pistas audio+video apuntando a URI relativa `/api/quetzal/m3u8?t=<REDACTED>`.
+   - `GET /api/quetzal/m3u8?t=<REDACTED>`: `HTTP 200`, `Content-Type: application/vnd.apple.mpegurl; charset=utf-8`, `#EXT-X-VERSION:6`, `#EXT-X-PLAYLIST-TYPE:VOD`, `#EXT-X-MAP` + 97 segmentos en ruta `/api/quetzal/seg?t=<REDACTED>`.
+   - `GET /api/quetzal/seg?t=<REDACTED>` (petición directa sin seguir redirects, `Range: bytes=0-63`): `HTTP 200`, `Content-Type: video/mp4` servido directamente desde `www.xiansear.one` (sin redirección a host tercero).
+   - `ffprobe` local sobre `https://www.xiansear.one/api/quetzal/master?mt=<REDACTED>`: **`rc = 0`**, identifica `format_name: "hls"`, `duration: "1158.640000"`, `h264 1716x720`, `aac`.
+   - Embeds paralelos de Quetzal (`i=1`, `i=2`): `i=1` (`bysejikuar.com/e/...`) responde `HTTP 200`, `text/html`, sin marcador Cloudflare; `i=2` (`voe.sx/e/...`) responde `HTTP 403` ante GET directo.
+2. Incompatibilidades reales descubiertas en el código actual si se emitiera `/api/quetzal/master?mt=...` sin ajustar detección HLS:
+   - `core/uploader.py:1593`: `is_stream_path = any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd"))` evalúa **`False`** sobre `/api/quetzal/master`, provocando que `is_embed` (`line 1594`) sea `True` y que el fallback FFmpeg (`line 1934`) **nunca se ejecute**.
+   - `core/hls_downloader.py:51`: `_resolve_hls_variant_for_height()` aborta selección si `".m3u8" not in stream_url.lower()`.
+   - `core/hls_downloader.py:122-123`: `_ffmpeg_stream_copy_download()` no reconoce `/api/quetzal/master` en `is_hls_like` (ni `.m3u8`, ni `.tar`, ni `r_file=`, ni `master.txt`, ni `playlist`), omitiendo `-f hls -allowed_extensions ALL`. (Para descargar vía FFmpeg este stream, además de corregir ese check, se recomienda tratar explícitamente `SiteOption.stream_type == "hls"` / ruta `/api/quetzal/master`).
+   - `core/link_checker.py:183-209`: `filter_available_download_options()` (`probe_url_info`, `core/uploader.py:2148`) hace `HEAD` genérico y cachea `"available"` 180 s (`line 33`); como `download_from_url()` vuelve a llamar `site_handler.get_options()` (`core/uploader.py:3798`), descarga con token `mt=` recién generado, pero en `_CHECK_CACHE` o `SiteHandler` conviene no cachear resultados con tokens `mt=`/`t=` expirables.
+3. Lo NO probado / hipotético (límites declarados):
+   - **`yt-dlp` binario NO está instalado en este sandbox**, por lo que no se ejecutó `yt-dlp` real contra `/api/quetzal/master?mt=...` ni contra `bysejikuar.com`. Solo `ffprobe`/`FFmpeg` HLS queda verificado en vivo.
+   - **TTL real de `mt=` y `t=` es desconocido**: ni JSON ni cabeceras HTTP publican expiración (`Cache-Control: None`, `mt` no es JWT decodificable). Hipótesis operativa: válido al emitirse fresco dentro de `get_options()` durante la descarga inmediata, pero **no** debe persistirse en disco ni reutilizarse minutos después entre probe y cola.
+   - Comportamiento ante ráfagas o IP específica del VPS (posibles 429/bloqueos temporales) solo verificable en VPS.
+4. Estrategia de resolución, seguridad y fallback propuesta:
+   - Restringir peticiones de página y `/api/quetzal/meta` a hosts exactos aprobados (`xiansear.net`, `www.xiansear.net`, `xiansear.one`, `www.xiansear.one`), validando redirects salto a salto contra ese allowlist + `_validate_external_url`.
+   - Limitar Quetzal por episodio a máximo `min(quetzalCount, 6)` consultas con timeout corto (8 s/req, respuesta JSON máx. 256 KiB), validando `episodeId` UUID estricto.
+   - Orden de opciones: (a) si Quetzal devuelve `hls` (`/api/quetzal/master?mt=...`) en el mismo host autorizado -> emitir `SiteOption` marcado explícitamente HLS con `Referer`/`Origin` del episodio; (b) emitir a continuación los embeds válidos (`i=1` `bysejikuar.com`, `i=2` `voe.sx`) para fallback automático si el HLS proxy falla; (c) conservar fallback RSC/JSON-LD/iframe legado para episodios anteriores (como Ep 24).
+   - Máscara obligatoria de `?mt=` y `?t=` en logs/errores (heredando saneamiento previo al logger).
+
+C) ALCANCE PARA TELEMETRÍA EN TARJETAS VS PANELES PRIVADOS
+- Confirmado alcance exacto al 100%:
+  1. Eliminar por completo la renderización de `TELEMETRÍA DEL SERVIDOR` (CPU, RAM, disco libre, hilos) de `format_progress_card()` (`core/ui_helpers.py:254, 283-292`) y retirar `owner_telemetry` de las **18 llamadas** de `core/queue_manager.py` (`lines 1867, 1891, 2017, 2042, 2222, 2244, 2294, 2323, 2365, 2380, 2411, 2434, 2456, 2671, 2798, 2813, 2902, 2920`) y el método `_owner_telemetry()` (`core/queue_manager.py:1681-1684`), **incluyendo trabajos del propietario**.
+  2. Retirar el import no utilizado `quick_owner_telemetry` en `handlers/user_handlers.py:249`.
+  3. Conservar sin cambios la telemetría administrativa en `/admin` (`handlers/admin_handlers.py:252`), `/usage` (`handlers/admin_handlers.py:322`), informe de diagnóstico del propietario (`core/health_backup.py:605`) y endpoint privado WebApp (`core/webapp_api.py:452`).
+
+D) ESQUEMA MÍNIMO Y FUENTE DE VERDAD PARA `(CATEGORÍA, ORIGEN, SERVIDOR DE ENTREGA)`
+- Campos canónicos en `job.media_meta` (con helper único extractor/formateador para `format_progress_card()` en `core/ui_helpers.py` y `_build_delivery_caption()` en `core/queue_manager.py:520-690`):
+  1. **`content_category`** (retrocompatible leyendo `media_meta["category"]` y `media_meta["post_type"]`):
+     - Taxonomía cerrada normalizada a etiqueta visible: `Película`, `Serie`, `Anime`, `Donghua`, `Manga`, `Libro`, `APK`, `Juego PC`, `Audio`, `Video`, `Archivo`. Si no hay certeza (p.ej. archivo genérico o URL opaca sin clasificación), dejar vacío `""` -> mostrar `N/D` o no mostrar (nunca inventar `Película` ni `Serie`).
+     - Fuente de verdad: `handlers/*` en el encolado (`pcgames_handlers.py:927`, `books_handlers.py:838`, `manga_handlers`, `user_handlers` para APK, audio MP3/Opus, DVR en vivo, y `post_type` de CompucaliTV/Mega-MKV/Xiansear/AnimeYT/AnimeFLV).
+  2. **`origin_site`** (retrocompatible leyendo `media_meta["source_site"]`, `book_source`, `apk_store`, `extractor_key`):
+     - Identifica la **página/servicio o canal de origen del contenido**, NO el servidor que aloja el binario (p.ej. `CompucaliTV`, `Mega-MKV`, `Xiansear`, `Olympus Scanlation`, `SubManhwa`, `Gamezfull`, `DODI Repacks`, `Uptodown`, `APKPure`, `AnnasArchive`, `YouTube`, `Telegram` cuando viene de `job.source_message`). Para URL directa suelta sin catálogo (ej. enlace directo de MediaFire/GoFile), indicar `Enlace directo (<host>)` o dominio público sin ruta sensible.
+  3. **`delivery_provider`** (servidor/proveedor efectivo que entrega el archivo):
+     - Fuente de verdad combinada: en progreso inicial usar `job.preferred_provider` / `job.preferred_source_label` solo si el usuario eligió servidor (`cb_server_select` `handlers/user_handlers.py:6155-6157`) o origen es `Telegram` (cuando `source_message is not None`); durante la ejecución en `core/uploader.py`, actualizar `resolution_report["selected_provider"]` (y sincronizar a `job.media_meta["delivery_provider"]` vía wrapper de progreso/etapa antes de actualizar la tarjeta) con el proveedor real que está descargando (`Quetzal HLS`, `Byse`, `Voe`, `MediaFire`, `GoFile`, `Mega`, `Buzzheavier`, `yt-dlp`, `Playwright`, etc.). Si falla un espejo y pasa a otro, se actualiza al servidor efectivo actual. Nunca inferirlo desde `origin_site`.
+- Presentación uniforme: bloque compacto opcional en `format_progress_card()` (`Categoría`, `Origen`, `Servidor`, omitiendo o marcando `N/D` si algún campo es vacío) y mismas líneas homologadas en `_build_delivery_caption()` para vídeo/URL/PC/Live, no solo en APK/Libros/Manga.
+
+E) PLAN DE IMPLEMENTACIÓN POR FASES Y MATRIZ DE PRUEBAS (SOLO TRAS APROBACIÓN)
+1. **Fase 1 — Seguridad fail-closed en callbacks y criterio único**:
+   - Código: endurecer `cb_host_folder`, `cb_job`, `cb_archive_password`, `cb_low_disk_confirm` (+ `_owns_ctx` si se aprueba) y distinguir inexistente vs `owner is None`.
+   - Verificación (**Local automatizado**, Python 3.11 + `unittest`): tests de ejecución real de callbacks con usuario dueño, usuario ajeno, `config.owner_id`, `owner=None`, `owner="abc"` inválido y contexto/job expirado/inexistente; `compileall` + análisis de nombres.
+2. **Fase 2 — Xiansear `.one` + Quetzal + `series_extractor` + soporte HLS sin `.m3u8`**:
+   - Código: `sites/xiansear/handler.py`, `core/series_extractor.py`, ajuste mínimo de detección HLS (`core/uploader.py:1593` y `core/hls_downloader.py:51,122-123` para `stream_type == "hls"` / `/api/quetzal/master`).
+   - Verificación:
+     * **Local automatizado**: `matches()` positivo/negativo anti-substring, redirección `.net -> .one`, fixtures RSC legado Ep 24 vs Quetzal Ep 25 (`i=0..2` + `404`), máscara de `?mt=`/`?t=` en errores/logs, catálogo `/serie/jade-dynasty` en `.one`, y selección FFmpeg HLS sin extensión `.m3u8`.
+     * **Red real controlada** (fuera de suite offline): probar `XiansearHandler.get_options()` contra `temporada-4-episodio-25` y `temporada-4-episodio-24`, y verificar descarga real breve con `yt-dlp`+`ffmpeg` reales.
+     * **VPS**: descarga completa de prueba en entorno VPS con `yt-dlp` instalado y revisión de rate-limits/IP reales.
+3. **Fase 3 — Retirada de telemetría de tarjetas + contrato `(categoría, origen, servidor_entrega)`**:
+   - Código: `core/ui_helpers.py`, `core/queue_manager.py`, `core/uploader.py` (`resolution_report["selected_provider"]`), puntos de enqueue en `handlers/*`.
+   - Verificación (**Local automatizado**): renderizado `format_progress_card` con `user_id == owner_id` verificando ausencia total de CPU/RAM/disco/hilos; `/admin` y `/usage` preservados; captions y progreso mostrando solo campos verificados sin inventar categorías ni confundir origen con servidor.
+4. **Fase 4 — Endurecimiento de los 13 `except` reales, detalle en warnings HEAD y ACK de callbacks tardíos**:
+   - Código: logging estructurado/causa en los 13 bloques reales pendientes de Sección 95, `type(exc).__name__` + duración en warnings HEAD (`core/uploader.py:754, 3648`), y `query.answer()` previo a operaciones pesadas/ediciones en `cb_url_quality`, `srv` y `_enqueue_url_job_from_ctx`.
+   - Verificación (**Local automatizado** + **VPS** para latencia real de `CallbackQuery` contra Bot API Telegram).
+5. **Fase 5 — Arquitectura de observabilidad (Sección 93 / 94)** *(bloqueada hasta cerrar decisiones `events.jsonl`, cuota de Auto-Log éxito/cancelación, loggers `__name__` y `/logs trace <id>`)*:
+   - Verificación: **Local automatizado** (sanitización query + `#fragment` en Auto-Log/Incident/Dossier antes de persistir, rotación/límites y manejo `ENOSPC`/`PermissionError`) + **VPS** (consumo real de disco, I/O en cola real y comando admin `/logs`).
+
+Estado: Respuesta A–E completada en `auditoria_encoder4.txt`. Sin cambios en código ni tests; en espera de aprobación explícita para iniciar Fase 1+.
+================================================================================
+

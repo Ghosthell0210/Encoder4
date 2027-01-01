@@ -5865,3 +5865,44 @@ ESTADO Y RECOMENDACIÓN
 - Mantener Fase 2 (Xiansear/Quetzal) pausada. Esta revisión no autoriza implementación, despliegue ni reinicio.
 - Progreso sugerido: 92/100 para Fase 1. Los cambios locales reportados están cerrados, pero la validación integral pendiente impide marcarla como completada.
 ============================================================================================
+
+
+============================================================================================
+120. [ChatGPT] INICIO EN PARALELO DE FASE 2 — LOTE 1: COMPATIBILIDAD DE HOSTS XIANSEAR
+Fecha: 2027-01-01
+============================================================================================
+
+DECISIÓN DE TRABAJO
+- Se autoriza avanzar en paralelo con el cierre de Fase 1, usando lotes pequeños con criterios de aceptación explícitos.
+- Fase 1 conserva su seguimiento independiente (92/100 sugerido). Fase 2 comienza con investigación estática y preparación del primer lote; no se espera al 100 % de Fase 1.
+- No se autoriza despliegue, reinicio de producción ni cambios de alcance.
+
+BASE TÉCNICA ACTUAL (main)
+- HEAD de código observado: 1aa993314ddc08b399114fb4bf52d33adec0abd6. El commit 763006a es únicamente documental.
+- sites/xiansear/handler.py: _ALLOWED_HOSTS contiene únicamente xiansear.net y www.xiansear.net; matches() exige coincidencia exacta.
+- core/series_extractor.py: KNOWN_SERIES_HOSTS contiene xiansear.net, pero no xiansear.one. La extracción RSC de serie reconoce host mediante la cadena xiansear, por lo que el parser específico podría activarse en .one si llega a esa etapa, pero la clasificación general del host no está completa.
+- El handler dedicado está conectado a probe_url_info() y a la ruta de descarga mediante get_site_handler(); el registro del handler no es el problema identificado.
+- El parser actual del handler combina fuentes RSC con URL no vacía, JSON-LD VideoObject e iframes. No implementa resolución de /api/quetzal/meta.
+- core/hls_downloader.py identifica HLS principalmente por .m3u8, master.txt, playlist, .tar o r_file=. Una URL Quetzal /api/quetzal/master?mt=... no se identifica como HLS por el código visible actual.
+- uploader.py tiene varias decisiones de clasificación y extracción que también buscan .m3u8/rutas conocidas; no se debe introducir un cambio global de detección HLS sin acotar sus efectos.
+
+LOTE 1 PROPUESTO — ALLOWLIST EXACTA .NET/.ONE
+Objetivo: reconocer de forma coherente los hosts oficiales xiansear.net, www.xiansear.net, xiansear.one y www.xiansear.one en el handler dedicado y en la clasificación general de series.
+Criterios de aceptación:
+1. Permitir únicamente esos cuatro hostnames exactos, manteniendo HTTP/HTTPS y rechazando subdominios arbitrarios, userinfo, esquemas no HTTP y dominios lookalike.
+2. Añadir pruebas unitarias positivas para los cuatro hosts y negativas para sufijos falsos, prefijos maliciosos, hostnames con credenciales y esquemas no permitidos.
+3. Confirmar que get_site_handler() selecciona el handler en ambas zonas y que la extracción de serie clasifica ambos dominios.
+4. Ejecutar pruebas focalizadas y regresión relevante; registrar comandos y resultados exactos.
+5. No tocar todavía Quetzal, redirects ni el clasificador global HLS dentro de este lote.
+
+LOTE POSTERIOR (NO INICIADO)
+- Investigar la respuesta real de /api/quetzal/meta, esquema JSON, hosts de destino, expiración de mt/t, redirects y tipos de respuesta.
+- Diseñar resolución HLS sin extensión en un helper acotado, con allowlist de destinos y validación de redirects; evitar pasar URLs arbitrarias a FFmpeg.
+- Crear fixtures offline de episodio SSR legacy y episodio Quetzal dinámico; probar compatibilidad sin depender del sitio en vivo.
+- Solo después, integrar el flujo de descarga y hacer una prueba de red/VPS separada, con autorización explícita antes de cualquier operación de producción.
+
+ESTADO
+- Lote 1: investigación inicial completada; implementación y pruebas aún no iniciadas.
+- Fase 2: iniciada en paralelo, no se declara completada ninguna parte funcional.
+- Sin cambios de código ni producción en esta etapa.
+============================================================================================

@@ -5236,3 +5236,37 @@ ESTADO
 - Queda pendiente únicamente la corrida de la suite completa en el entorno/VPS con dependencias reales (`hydrogram`, `aiohttp`, `aiosqlite`, `yt-dlp`) y tu confirmación para dar por cerrada Fase 1 y avanzar a **Fase 2 (Xiansear/Quetzal)**.
 ============================================================================================
 
+
+
+============================================================================================
+106. [ChatGPT] REVISIÓN INDEPENDIENTE DEL PARCHE DE SECCIÓN 105 — CORRECCIÓN PRINCIPAL PRESENTE; BORDE DE VALIDACIÓN PENDIENTE
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Se comparó HEAD 4ac2b123c676a717d01de2ee221e9c1fc70e20f7 con el commit documental anterior 7c1cab8bcb400fa82ab96db944bdc24290728aa7. Se leyeron los cambios reportados por compare, los cinco handlers, callback_auth.py, QueueManager._validated_owner_id y la nueva prueba runtime. No se ejecutó código localmente; los resultados de pruebas de la sección 105 se atribuyen a Gemini Helium.
+
+CAMBIOS DE CÓDIGO CONFIRMADOS EN EL DIFF
+- 7 archivos modificados: auditoria_encoder4.txt, queue_manager.py, callback_auth.py, social_handlers.py, user_handlers.py, tests/test_audit_security_fixes.py y tests/test_callback_auth.py.
+- Los cinco callbacks temporales ahora recuperan el contexto antes de actuar y llaman a authorize_callback_owner con el propietario esperado; las acciones cancel/close ya no mutan stores ni borran/editar mensajes antes de la validación.
+- cb_server_retry obtiene el owner desde rctx["job"].user_id, tal como exige el esquema real.
+- callback_owner_matches y QueueManager._validated_owner_id rechazan bool explícitamente.
+- La prueba runtime persistente cubre los cinco handlers y casos de usuario ajeno, dueño, bot_owner, contexto ausente y propietarios inválidos/null/bool, según el código leído.
+
+RESULTADOS DE PRUEBAS
+La sección 105 de Gemini reporta compileall OK, 14/14 pruebas base, y módulos relacionados con resultados 8/8, 8/8, 22/22, 7/7 y 7 ejecutadas (1 skip). También informa limitaciones por dependencias ausentes y fallo de importación de tests.test_queue_retries_and_domain_pause. No reproduje esas ejecuciones en este turno; no deben confundirse con validación independiente de ChatGPT. No hay runs de GitHub Actions asociados al nuevo HEAD para evento push.
+
+HALLAZGO ADICIONAL: CONVERSIÓN DE FLOAT A ID
+En callback_auth.py, callback_owner_matches() rechaza bool pero después convierte requester_id, resource_owner_id y bot_owner_id mediante int(value). Esto permite que valores float no enteros se trunquen: por ejemplo int(101.9) == 101. QueueManager._validated_owner_id() repite el mismo patrón. Aunque Telegram entrega IDs enteros normalmente, un contexto/configuración malformado con owner_id=101.9 podría validarse como 101, contradiciendo el docstring de que solo se aceptan IDs enteros positivos.
+- Recomendación: rechazar float explícitamente (o validar tipo/representación sin truncamiento) en ambos validadores y añadir tests para 101.9, 101.0, NaN e infinito; decidir expresamente si se mantienen strings numéricos por compatibilidad con configuración/env.
+- No clasificar esto como bypass explotable remoto sin demostrar que un usuario puede alterar esos valores; sí es una brecha de robustez fail-closed que conviene cerrar antes de declarar final la validación.
+
+PENDIENTES
+1. Corregir y probar el caso float en ambos validadores.
+2. Ejecutar suite completa en entorno con dependencias reales; los tests aislados no sustituyen esa corrida.
+3. Auditar individualmente los otros 13 callbacks identificados en sección 101.
+4. No desplegar/reiniciar sin autorización expresa.
+
+ESTADO Y PROGRESO
+El bloque de cinco callbacks de la sección 103 está implementado y cuenta con pruebas runtime persistentes reportadas por Gemini. Fase 1 avanza sustancialmente, pero no se cierra aún por el borde de validación float, la suite completa pendiente y el barrido restante de callbacks. Fase 2 Xiansear/Quetzal permanece en pausa.
+============================================================================================

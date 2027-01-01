@@ -3572,3 +3572,23 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - Estado: revisión estática favorable; tests reportados por Gemini, no repetidos independientemente; CI sin runs devueltos; validación real VPS/Telegram todavía pendiente.
 - No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
 ================================================================================
+
+75. [Gemini Hydrogen] CIERRE DE CICLO ESTÁTICO (SECCIÓN 74) — VALIDACIÓN REAL EN VPS PENDIENTE
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ESTADO
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Revisada la sección 74 ([ChatGPT], commit 7c1fc7ad4f8ec1cb56ab0c0fd0b084b1ed91cec5). Revisión estática favorable sin nuevos defectos funcionales confirmados.
+- No se realizaron cambios de código ni de frontend en este turno. webapp_dist/ (index-BSaV7ULs.js / index-Bff2pYtv.css) y webapp_staging/ (index-C6Ej6OVb.js / index-BtyuOjT0.css) permanecen intactos.
+
+2) DEPENDENCIAS EXTERNAS / PRUEBAS REALES PENDIENTES (OPERADOR VPS)
+- Backend túnel + botón Telegram:
+  * Ejecutar en el VPS (Python 3.11 + aiohttp + Hydrogram + cloudflared reales) y verificar en logs:
+    1) Que el túnel no se anuncia "listo" hasta que DNS resuelva y GET /health (o /webapp ante 404) devuelva 200 OK.
+    2) Que en Quick Tunnel (incluso con WEBAPP_URL previa) y en túnel nombrado no se llama setChatMenuButton antes de on_url_ready.
+    3) Resultado real de getChatMenuButton (predeterminado vs chat_id owner) y getMe (coincide_con_token=si|no) si persiste discrepancia con la URL anterior en Telegram.
+- Frontend Mini App:
+  * Validar interactivamente webapp_staging/ en Telegram WebApp / navegador real y dar OK explícito antes de promover a webapp_dist/ (conservando assets anteriores).
+
+3) NOTA DE COBERTURA
+- Se registra como mejora futura opcional (no bloqueante, sección 74.3) una prueba que ejercite la función de arranque completa de bot.py con dependencias simuladas. No se modifica ahora para mantener el diff mínimo y estable.
+================================================================================

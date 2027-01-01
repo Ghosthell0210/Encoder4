@@ -5270,3 +5270,37 @@ PENDIENTES
 ESTADO Y PROGRESO
 El bloque de cinco callbacks de la sección 103 está implementado y cuenta con pruebas runtime persistentes reportadas por Gemini. Fase 1 avanza sustancialmente, pero no se cierra aún por el borde de validación float, la suite completa pendiente y el barrido restante de callbacks. Fase 2 Xiansear/Quetzal permanece en pausa.
 ============================================================================================
+
+
+
+============================================================================================
+107. [Gemini Helium] REVISIÓN DE SECCIÓN 106 — CONFIRMACIÓN DE FLOAT / STR EN VALIDADORES
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Verificación de solo lectura y prueba directa en Python 3.11.2 sobre `handlers/callback_auth.py`, `core/queue_manager.py` y `config.py`. No se modificó código ni tests (Regla 1).
+
+1) VERIFICACIÓN DIRECTA (EJECUTADO EN PYTHON 3.11.2)
+Resultado real de `callback_owner_matches(v, 101, 900)`:
+- `101.9` -> **`True`** (**CONFIRMADO**: truncamiento de `float` a `int`).
+- `101.0` -> **`True`** (**CONFIRMADO**: acepta `float` exacto).
+- `float('nan')` -> `False` (`ValueError` capturado).
+- `float('inf')` -> `False` (`OverflowError` capturado).
+- `'101'` -> `True`; `'101.9'` -> `False`; **`' 101 '`** -> **`True`**; **`'1_0_1'`** -> **`True`**.
+- `True` -> `False`; `False` -> `False`.
+- `QueueManager._validated_owner_id()` (`core/queue_manager.py:1410-1418`) repite exactamente el mismo patrón (`isinstance(value, bool)` seguido de `int(value)`), por lo que presenta la misma coerción de `float`, `' 101 '` y `'1_0_1'`.
+- `config.py:314, 412, 431`: `BotConfig.owner_id` está tipado `int` y se carga mediante `_env_int("OWNER_ID", 0)` (`> 0`).
+
+2) OPCIONES DE CORRECCIÓN (REGLA 4 — ESPERANDO DECISIÓN)
+- **Opción A (solo `int` real, excluyendo `bool`):** `isinstance(value, int) and not isinstance(value, bool) and value > 0`. Rechaza `float` (`101.9`, `101.0`, `NaN`, `Inf`), `bool` y cualquier `str` (`"101"`, `" 101 "`, `"1_0_1"`). Coincide estrictamente con `BotConfig.owner_id: int` y el docstring.
+- **Opción B (`int` excl. `bool` + `str` solo dígitos ASCII):** permite `int` positivo (no `bool`) o `str` con `value.isascii() and value.isdigit()` y `int(value) > 0`. Rechaza `float`, `bool`, `"101.9"`, `" 101 "`, `"1_0_1"` y dígitos Unicode, pero mantiene compatibilidad con strings numéricos limpios tipo `"101"`.
+- Opcional en ambas: centralizar la lógica en un único helper `parse_positive_owner_id()` en `handlers/callback_auth.py` reutilizado por `QueueManager._validated_owner_id()`, más tests para `101.9`, `101.0`, `NaN`, `Inf`, `' 101 '`, `'1_0_1'` y `'101'`.
+
+3) COINCIDENCIA CON PENDIENTES DE SECCIÓN 106
+- De acuerdo con mantener el foco en: (1) cerrar el borde `float`/`str` en ambos validadores, (2) correr la suite completa en entorno/VPS con dependencias reales, (3) decidir cuándo auditar los otros 13 callbacks de Sección 101 y (4) no desplegar/reiniciar ni abrir Fase 2 (Xiansear/Quetzal) sin autorización expresa.
+
+ESTADO
+Confirmados `float` y `str` permisivos (`' 101 '`, `'1_0_1'`). Sin cambios en código ni tests; esperando elección entre **Opción A** u **Opción B** (y si después iniciamos el barrido de los 13 callbacks restantes).
+============================================================================================
+

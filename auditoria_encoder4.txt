@@ -5415,3 +5415,86 @@ PENDIENTES
 PROGRESO
 Se actualiza de 80/100 a 82/100: el defecto concreto de coerción float/string quedó corregido, centralizado y cubierto por tests reportados. No se asigna más progreso porque la suite completa y el barrido de callbacks siguen pendientes. Fase 1 continúa abierta; Fase 2 permanece en pausa.
 ============================================================================================
+
+============================================================================================
+111. [Gemini Helium] AUDITORÍA DE SOLO LECTURA DE LOS 13 CALLBACKS RESTANTES (SECCIÓN 101)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Auditoría **estrictamente de solo lectura** sobre los 13 callbacks pendientes identificados en la Sección 101 (`handlers/user_handlers.py`, `handlers/books_handlers.py`, `handlers/manga_handlers.py`, `handlers/pcgames_handlers.py`, `handlers/futbol_handlers.py`).
+- **No se modificó código de producción ni tests**, no se ejecutó despliegue ni reinicio y **Fase 2 (Xiansear/Quetzal)** permanece en pausa.
+- Ninguno de los 13 handlers llama a `authorize_callback_owner()` ni valida la propiedad por recurso (`ctx.get("user_id")` / `sched.user_id`) de forma uniforme; todos dependen únicamente del filtro global `_authorized(query)`.
+
+MATRIZ VERIFICADA DE LOS 13 CALLBACKS
+
+1) `handlers/user_handlers.py` (los 9 guardan clave `"user_id"` en `ctx`):
+- `cb_unified_search` (`4801-4871`): store `pending_unified_searches` (`3825`, clave `"user_id"` en `3826`). Tras `if not ctx:` (`4810`), sin check de propietario antes de `noop` (`4813`), `cancel` (`4816-4820`: `pop` + `safe_edit_text`), `flt` (`4822-4824`: muta `source`/`page`), `pg` (`4835-4836`) y `pick` (`4847-4871`: usa `ctx["user_id"]`, `ctx["user_label"]`, `ctx["chat_id"]`).
+- `cb_animeyt_search` (`4874-4954`): store `pending_anime_searches` (`4008`, clave `"user_id"` en `4009`). Tras `if not ctx:` (`4883`), sin check de propietario antes de `noop` (`4886`), `cancel` (`4889-4893`: `pop` + `safe_edit_text`) y `flt` (`4896-4898`).
+- `cb_apk_actions` (`5035-5187`): doble store — `pending_apk_searches` (`4194`, `"user_id"` en `4195`) y `pending_apk_details` (`4133`, `"user_id"` en `4134`).
+  * `noop`/`vnoop` (`5043-5045`) corren antes de lookup (inofensivo).
+  * Rama búsqueda (`5048-5104`): sin check antes de `cancel` (`5053-5057`: `pop` + edit), `flt` (`5060-5070`), `pg` (`5071-5082`) y `pick` (`5083-5104`: pasa `s_ctx["user_id"]`, `s_ctx["user_label"]`, `s_ctx["chat_id"]`).
+  * Rama detalle (`5107-5185`): sin check antes de `close` (`5114-5118`: `pop` + edit), `backsrc` (`5119-5138`: `pop` + `query.message.delete()` en foto), `dl`/`ls` (`5139-5142`: `pop` + `_enqueue_apk_job`), `vdest` (`5159-5160`: muta `ver_save_to_server`) y `vdl` (`5161-5170`: `pop` + `_enqueue_apk_job`).
+- `cb_compress_opt` (`5519-5686`): store `pending_compress` (`2234`, `"user_id"` en `2235`). Retorno silencioso sin `query.answer` si falla `_authorized` (`5520-5521`). Tras `if not ctx:` (`5527`), sin check antes de `cancel` (`5532-5536`: `pop` + edit), mutaciones de `opts` (`5538-5582`), `doc` (`5559-5561`: escribe BD con `ctx["user_id"]`), `save` (`5583-5586`: guarda defaults de `ctx["user_id"]`), `pack` (`5587-5624`: `pop` + copia/descarga a workspace), `remux_ui` (`5625-5641`) y `go`/`sample`/`remux_mp4`/`audio_mp3` (`5642-5671`: `pop` + `queue_mgr.enqueue`).
+- `cb_remux_opt` (`5689-5814`): store `pending_remux` (`1298`, `"user_id"` en `1299`). Retorno silencioso si falla `_authorized` (`5690-5691`). Tras `if not ctx:` (`5698`), sin check antes de `cancel` (`5706-5712`: `pop` + **`shutil.rmtree(ctx["temp_dir"], True)` si `owns_temp_dir`**), mutaciones de plan (`5713-5771`) y `go` (`5772-5802`: `pop` + `queue_mgr.enqueue`).
+- `cb_url_quality` (`5817-6111`): store `pending_urls` (`3506`, `"user_id"` en `3507`). Retorno silencioso si falla `_authorized` (`5818-5819`). Tras `if not ctx:` (`5826`), sin check antes de `cancel` (`5829-5833`: `pop` + edit) y `series` (`5835-5850`: `pop` + `_analyze_and_present_url` usando `ctx["user_id"]`).
+- `cb_server_select` (`6114-6273`): mismo store `pending_urls` (`3506`, `"user_id"` en `3507`). Retorno silencioso si falla `_authorized` (`6115-6116`). Tras `if not ctx:` (`6123`), sin check antes de `cancel` (`6126-6130`), `back` (`6131-6147`) y `pick`/`auto` (`6156-6273`: `pop` + `queue_mgr.enqueue` con `ctx["user_id"]`).
+- `cb_chapters` (`6378-6438`): mismo store `pending_urls` (`3506`, `"user_id"` en `3507`). Retorno silencioso si falla `_authorized` (`6379-6380`). **Defecto adicional:** falta guarda `if len(parts) < 3:` antes de `parts[1], parts[2]` (`6382`). Tras `if not ctx:` (`6384`), sin check antes de `list` (`6388-6395`), `cancel` (`6396-6400`: `pop` + edit) y `one`/`all_raw`/`all_comp` (`6404-6410+`).
+- `cb_series` (`6441-6902`): store `pending_series` (`2686`, `"user_id"` en `2687`). Tras `if not ctx:` (`6451`), **muta `ctx["panel_message"] = query.message` (`6454`)** inmediatamente antes de `noop` (`6481`), `cancel` (`6485-6490`: `pop` + edit), `back` (`6492-6495`) y el resto de acciones.
+
+2) Módulos hermanos:
+- `cb_books_actions` (`handlers/books_handlers.py:541-859`): stores `pending_books_searches` (`459`, `"user_id"` en `466`) y `pending_books_details` (`377`, `"user_id"` en `381`).
+  * `close` (`569-578`): ejecuta `pending_books_searches.pop(parts[2], None)` + `pending_books_details.pop(parts[2], None)` + `query.message.delete()` **antes** de buscar `ctx` o validar propietario.
+  * `mode` (`580-595`), `nodec` (`721-735`), `dl` (`737-765`) y `dest` (`767-835`): sin check contra `s_ctx.get("user_id")` / `d_ctx.get("user_id")` (`dest` encola con `uid` del invocador en `823`).
+  * `cancel_search` (`559-567`) solo descarta el propio `uid` de `awaiting_books_search_users` (seguro).
+- `cb_manga_actions` (`handlers/manga_handlers.py:967-1326`): stores `pending_manga_searches` (`802`, `"user_id"` en `807`) y `pending_manga_details` (`669`, `"user_id"` en `671`).
+  * `close_s` (`995-1000`): ejecuta `pending_manga_searches.pop(parts[2], None)` + edit **antes** de buscar `s_ctx` o validar propietario.
+  * `page` (`1002-1017`), `sel` (`1019-1040`), lookup detalle (`1047-1050`), `close` (`1054-1063`: `pop` + `query.message.delete()`), `back_s` (`1065-1075`) y acciones de cola (`1273-1326`: `pop` + `_enqueue_manga_pack_job` con `uid` del invocador en `1279` y `1315`): sin check contra `s_ctx.get("user_id")` / `d_ctx.get("user_id")`.
+  * `cancel_search` (`981-989`) solo descarta el propio `uid` de `awaiting_manga_search_users` (seguro).
+- `cb_pcgames_actions` (`handlers/pcgames_handlers.py:649-954`): stores `pending_pcgames_searches` (`569`, `"user_id"` en `575`) y `pending_pcgames_details` (`445`, `"user_id"` en `449`).
+  * `close` (`677-681`): ejecuta `query.message.delete()` sin buscar ningún contexto ni validar propietario (no hace `.pop()`).
+  * `flt` (`683-700`), `page` (`702-723`), `back` (`725-741`), `sel` (`743-784`), `nodec` (`786-805`), `dl` (`807-834`) y `dest` (`836-920`): sin check contra `s_ctx.get("user_id")` / `d_ctx.get("user_id")` (`dest` encola con `uid` del invocador en `911`).
+  * `cancel_search` (`667-675`) solo descarta el propio `uid` de `awaiting_pcgames_search_users` (seguro).
+- `cb_futbol` (`handlers/futbol_handlers.py:2592-3585`): store `pending_futbol_agendas` (`1748`, `"user_id"` en `1749`).
+  * `close` (`2698-2702`): ejecuta `pending_futbol_agendas.pop(agenda_id, None)` + edit **antes** de buscar `ctx` o validar propietario.
+  * `schrun` (`2704-2741`): solo valida `is_owner = query.from_user.id == config.owner_id` (`2712`) para `live`/`livedvr`/`replace` (`2718`), pero **NO valida `sched.user_id`** antes de `skip` (`2713-2717`: `db.update_futbol_schedule_status(sched_id, "cancelled")`) ni de `dvr` (`2726-2728`: marca `"running"` y ejecuta `_execute_scheduled_event`).
+  * Agenda (`2803-2840+`): tras `ctx = pending_futbol_agendas.get(agenda_id)`, sin check contra `ctx.get("user_id")`.
+  * **Ramas ya seguras en `cb_futbol`:** `stop` (`2616-2623`, valida `_can_control_live(sess, uid)`), `favtog`/`favlead`/`favact`/`favdel` (`2764-2783`, valida `int(fav_rec.user_id) != uid` en `2767`), `scheds`/`scheddel` (`2790-2801`, filtra `delete_futbol_schedule(..., user_id=uid)` en `2794`).
+
+PRIORIDAD PROPUESTA
+- **Alta (borran disco, alteran/ejecutan trabajos o programaciones ajenas, hacen `pop`/`delete` pre-lookup o mutan estado antes de validar):**
+  1. `cb_remux_opt` (`shutil.rmtree` en `cancel` + `enqueue` + mutación de plan).
+  2. `cb_futbol` (`schrun` `skip`/`dvr` sin validar `sched.user_id` + `close` pre-lookup + agenda sin owner check).
+  3. `cb_compress_opt` (escribe defaults/preferencias en BD con `ctx["user_id"]` + `pack` copia/descarga a workspace + `enqueue`).
+  4. `cb_apk_actions` (`dl`/`ls`/`vdl` encolan + `backsrc` borra mensaje).
+  5. `cb_url_quality` (`series` relanza `_analyze_and_present_url` con `ctx["user_id"]`) y `cb_server_select` (`enqueue` con `ctx["user_id"]`).
+  6. `cb_series` (muta `ctx["panel_message"]` en `6454` antes de guard).
+  7. `cb_books_actions` (`close` pre-lookup con `pop`+`delete` + `dest` encola).
+  8. `cb_manga_actions` (`close_s` pre-lookup con `pop` + `close` `delete` + acciones de cola).
+  9. `cb_pcgames_actions` (`close` `delete` sin lookup + `dest` encola).
+- **Media (editan/cierran/filtran/paginan contextos ajenos o falta validación estructural):**
+  10. `cb_unified_search`, `cb_animeyt_search`, `cb_chapters` (añadir también guarda `if len(parts) < 3:` en `6382`).
+
+RESTRICCIONES DE TESTS EXISTENTES (VERIFICADAS)
+- `tests/test_persistence_ls_and_persistent_search.py:475-522`:
+  * `cb_unified_search`, `cb_animeyt_search` y `cb_apk_actions`: no deben contener `wait_msg=query.message` ni `.pop(` prohibidos después de `"pick"`.
+  * `cb_manga_actions`, `cb_books_actions` y `cb_pcgames_actions`: `action == "sel"` no debe reemplazar `query.message` (`wait_msg=query.message` / `edit_msg=query.message`).
+- Tests que invocan directamente estos handlers (deberán verificarse al parchear):
+  * `tests/test_animeyt_and_compucali.py:560` (`cb_series`)
+  * `tests/test_youtube_search.py:493` (`cb_url_quality`)
+  * `tests/test_phase2_fixes_and_features.py:281` (`cb_url_quality`)
+  * `tests/test_cuevana3w_and_futbollibre.py:489, 562, 608, 617` (`cb_futbol`)
+  * Tests por callback_data verificados por búsqueda en `tests/`: `test_apk_stores_and_thumbs.py`, `test_z_compucali_servers_gofile_links.py`, `test_books_search_and_handlers.py`, `test_gamezfull.py`, `test_ls_budget_pcgames_and_user_errors.py`, `test_remux_planner.py`, `test_tg_cloud_record_gamezfull_pw_and_error_dossier.py`.
+
+HALLAZGOS MENORES FUERA DE ALCANCE (SOLO REPORTADOS, NO CORREGIDOS)
+- Retorno silencioso sin `query.answer(...)` al fallar `_authorized(query)` en: `cb_compress_opt:5520-5521`, `cb_remux_opt:5690-5691`, `cb_url_quality:5818-5819`, `cb_server_select:6115-6116`, `cb_chapters:6379-6380`.
+- Guarda faltante `if len(parts) < 3:` en `cb_chapters:6382`.
+
+OPCIONES PARA EL SIGUIENTE PASO (ESPERANDO CONFIRMACIÓN)
+- **A)** Parchear primero solo el subconjunto de **riesgo alto** (o solo `cb_remux_opt` + `cb_futbol:schrun`/`close` + `cb_compress_opt`).
+- **B)** Parchear los **13 callbacks** con `authorize_callback_owner()` en 2 lotes ordenados (Lote 1: los 9 de `handlers/user_handlers.py`; Lote 2: `books`/`manga`/`pcgames`/`futbol`), incluyendo la guarda `len(parts) < 3` en `cb_chapters:6382` y tests de regresión en runtime.
+- **C)** Dejar este barrido registrado y pasar a **Fase 2 (Xiansear/Quetzal)**.
+
+Sin cambios de código ni ejecución de tests en este turno. Progreso se mantiene en **82/100** (pendiente decisión de parcheo y suite completa con dependencias reales en VPS).
+============================================================================================
+

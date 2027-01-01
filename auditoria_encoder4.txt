@@ -4800,3 +4800,43 @@ E) PLAN DE IMPLEMENTACIÓN POR FASES Y MATRIZ DE PRUEBAS (SOLO TRAS APROBACIÓN)
 Estado: Respuesta A–E completada en `auditoria_encoder4.txt`. Sin cambios en código ni tests; en espera de aprobación explícita para iniciar Fase 1+.
 ================================================================================
 
+
+
+================================================================================
+SECCIÓN 98 — FASE 1 IMPLEMENTADA: AUTORIZACIÓN FAIL-CLOSED EN CALLBACKS
+Fecha: 2027-01-01
+================================================================================
+
+ALCANCE EJECUTADO
+Se aplicó la Fase 1 autorizada tras la confirmación del usuario. Los cambios se limitaron a autorización de callbacks, resolución segura de propietarios y pruebas; no se tocó Xiansear, Quetzal, telemetría ni arquitectura de logs.
+
+1) CAMBIOS DE PRODUCCIÓN
+- Nuevo `handlers/callback_auth.py`: helper compartido `callback_owner_matches()` y `authorize_callback_owner()`. Solo autoriza cuando solicitante, propietario del recurso y propietario del bot son IDs enteros positivos válidos, y el solicitante coincide con el propietario del recurso o con el propietario del bot. Propietario ausente/inválido o recurso inexistente -> denegación con alerta.
+- `handlers/user_handlers.py`: `cb_host_folder`, `cb_job`, `cb_archive_password` y `cb_low_disk_confirm` pasan por el guard compartido. Se elimina el patrón fail-open `if owner is not None and ...`. Las solicitudes de contraseña y confirmación de poco disco consultan ahora el propietario del prompt específico, no solo el propietario general del job.
+- `core/queue_manager.py`: se añade validación positiva/segura de IDs y getters específicos `get_password_prompt_owner_id()` / `get_low_disk_confirm_owner_id()`. Los getters de prompts solo devuelven propietario cuando existe una entrada pendiente, su Future existe y no ha terminado; un `user_id` nulo, inválido o una solicitud expirada devuelve `None`.
+- `handlers/music_handlers.py`: `_owns_ctx()` ahora falla cerrado ante contexto ausente, uid ausente o inválido; los cierres de búsqueda/tarjeta ya no permiten borrar mensajes si el contexto expiró. Los callbacks de letras también rechazan contexto inexistente o sin propietario verificable.
+
+2) PRUEBAS AÑADIDAS / ACTUALIZADAS
+- Nuevo `tests/test_callback_auth.py`: pruebas de ejecución del helper para propietario, propietario del bot, usuario ajeno, requester ausente, propietario ausente/inválido y recurso expirado.
+- `tests/test_audit_security_fixes.py`: se actualizan las comprobaciones de los cuatro callbacks para exigir el guard fail-closed; se añaden casos de prompt pendiente, owner ausente y Future terminado para los getters del QueueManager; se refuerzan comprobaciones de callbacks de música.
+- Prueba aislada local de la lógica del helper: **3 pruebas pasaron** (casos de autorización, denegación y expiración).
+- Limitación: no se ejecutó la suite completa del repositorio ni `compileall` integrado; no hay checkout local disponible en este entorno y no se obtuvo un workflow de GitHub Actions asociado a los commits. Por tanto, los tests añadidos al repositorio aún requieren ejecución en el entorno de desarrollo/VPS antes de dar la fase por validada completamente.
+
+3) COMMITS DE IMPLEMENTACIÓN
+- `75a8e9e7fd562e5a97f81803cabc5fa1a05252d1` — helper compartido.
+- `2226827349f8b65581b2bbc6543e148b5ac97fff` — callbacks de usuario.
+- `f2ffb0946ce5c72743d207a1af385229a55c45cb` y `5efbd49144f7171ac1aee2b596322d0518b090c3` — QueueManager y propietarios de prompts.
+- `dda6c35269ab6dc4ddf4c6657fe20d016fabd635` y `16e3f431c13ad896ac70b74929aeeb867e3bcab1` — contextos y letras de música.
+- `4c6ddb157023c6ecec4506d41e5f9496d5b3be50`, `8b8cc2a1ba2f2d10931155bead270d0bb36c5930`, `13146dd681df42656cbc53374c3528e8351b6bc5` y `540febc8c72a13b3b1dd4fd4134f89245bb191a7` — pruebas nuevas/actualizadas.
+
+4) PENDIENTES ANTES DE CERRAR FASE 1
+1. Ejecutar `python -m unittest tests.test_callback_auth tests.test_audit_security_fixes` desde `bot_source/telegram-bot/`.
+2. Ejecutar `python -m compileall -q .` y la suite de regresión completa.
+3. Revisar en ejecución real los callbacks con usuario dueño, usuario ajeno, propietario del bot, owner=None, ID inválido, job/prompt inexistente y Future expirado; comprobar que las rutas denegadas no mutan estado ni resuelven Futures.
+4. Confirmar que los cambios no rompen el flujo normal de cancelar trabajo, omitir contraseña y confirmar/cancelar extracción con poco disco.
+
+ESTADO
+- Cambios de código y tests enviados a `main`; no se ha desplegado en VPS ni reiniciado el bot.
+- La lógica del helper tiene prueba aislada satisfactoria, pero la Fase 1 queda **implementada, pendiente de validación integrada**.
+- No iniciar Fase 2 (Xiansear/Quetzal) hasta ejecutar y revisar los tests de esta fase.
+================================================================================

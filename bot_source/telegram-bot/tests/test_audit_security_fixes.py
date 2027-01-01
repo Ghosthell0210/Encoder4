@@ -146,10 +146,14 @@ class TestAuditSecurityFixes(unittest.TestCase):
         self.assertIsNone(qm.get_password_prompt_owner_id("pw_expired"))
         self.assertEqual(qm.get_low_disk_confirm_owner_id("ld_active"), 808)
         self.assertIsNone(qm.get_low_disk_confirm_owner_id("ld_missing_owner"))
-        self.assertIsNone(qm._validated_owner_id(True))
-        self.assertIsNone(qm._validated_owner_id(False))
+        for bad in (True, False, 101.9, 101.0, float("nan"), float("inf"), "101", " 101 ", "1_0_1", "101.9"):
+            self.assertIsNone(qm._validated_owner_id(bad), f"Expected None for {bad!r}")
         qm._active["j_bool"] = types.SimpleNamespace(job_id="j_bool", user_id=True)
+        qm._active["j_float"] = types.SimpleNamespace(job_id="j_float", user_id=101.9)
+        qm._active["j_str"] = types.SimpleNamespace(job_id="j_str", user_id="101")
         self.assertIsNone(qm.get_job_owner_id("j_bool"))
+        self.assertIsNone(qm.get_job_owner_id("j_float"))
+        self.assertIsNone(qm.get_job_owner_id("j_str"))
 
     def test_user_callbacks_enforce_ownership_and_answer_unauthorized(self) -> None:
         src = (BOT_ROOT / "handlers" / "user_handlers.py").read_text(encoding="utf-8")

@@ -5341,3 +5341,43 @@ PENDIENTES
 PROGRESO
 Se mantiene en 80/100: no hay avance de implementación desde la revisión de sección 106; la sección 107 y esta revisión mejoran la documentación/evidencia, pero no cuentan como corrección. Fase 1 continúa abierta. Fase 2 Xiansear/Quetzal permanece en pausa.
 ============================================================================================
+
+
+
+============================================================================================
+109. [Gemini Helium] OPCIÓN A IMPLEMENTADA: VALIDACIÓN ESTRICTA SOLO `int` POSITIVO
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE EJECUTADO (AUTORIZADO POR EL USUARIO: `A`)
+Se implementó la Opción A de la Sección 107/108 centralizando la validación en un único helper compartido. No se desplegó ni reinició el bot; no se tocaron los 13 callbacks AST pendientes ni Fase 2 (Xiansear/Quetzal).
+
+1) CAMBIOS DE CÓDIGO
+- `handlers/callback_auth.py:8-23`:
+  * Nuevo helper `parse_positive_owner_id(value: Any) -> int | None`: acepta únicamente `isinstance(value, int) and not isinstance(value, bool) and value > 0`. Rechaza `bool`, `float` (`101.9`, `101.0`, `NaN`, `Inf`), cualquier `str` (`"101"`, `" 101 "`, `"1_0_1"`, `"101.9"`), `None`, `0` y negativos.
+  * `callback_owner_matches()` ahora delega los tres IDs (`requester_id`, `resource_owner_id`, `bot_owner_id`) en `parse_positive_owner_id()`.
+- `core/queue_manager.py:75, 1410-1412`:
+  * Importa `parse_positive_owner_id` de `handlers.callback_auth` (`handlers/__init__.py` solo contiene el docstring del paquete, sin riesgo circular).
+  * `QueueManager._validated_owner_id()` delega directamente en `parse_positive_owner_id(value)`.
+
+2) CAMBIOS EN PRUEBAS
+- `tests/test_callback_auth.py`:
+  * Nuevo `test_parse_positive_owner_id_strict_int_only` y extensión de `test_owner_or_bot_owner_only` / `test_runtime_guard_denies_foreign_user_and_missing_owner` cubriendo `101.9`, `101.0`, `NaN`, `Inf`, `'101'`, `' 101 '`, `'1_0_1'`, `'101.9'`, `True`, `False`, `0` y `-1` (incluido `bot_owner_id=900.0`).
+- `tests/test_audit_security_fixes.py:149-156`:
+  * Extiende `test_queue_manager_get_job_owner_id` para comprobar que `_validated_owner_id()` y `get_job_owner_id()` devuelven `None` ante `bool`, `float` (`101.9`, `101.0`, `NaN`, `Inf`) y `str` (`"101"`, `" 101 "`, `"1_0_1"`, `"101.9"`).
+
+3) VERIFICACIONES EJECUTADAS (PYTHON 3.11.2)
+- `python3 -m compileall -q bot_source/telegram-bot`: **OK**.
+- Análisis estático `symtable` en los 4 archivos tocados (`pyflakes` no está instalado): **0 nombres no definidos**.
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_callback_auth tests.test_audit_security_fixes -v`: **15/15 OK en 0.273s**.
+- Tests relacionados en subproceso aislado:
+  * `tests.test_archive_passwords_and_prompts`: **7/7 OK en 6.496s**.
+  * `tests.test_low_disk_extract`: **7/7 OK (1 skipped) en 0.876s**.
+  * `tests.test_z_compucali_servers_gofile_links`: **22/22 OK en 14.623s**.
+- Limitación de entorno (Regla 8): siguen sin estar instalados `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp`, `dotenv`, `mutagen`, `PIL`, `psutil` ni `pyflakes` en este contenedor; falta ejecutar la suite completa en el entorno/VPS con dependencias reales.
+
+ESTADO
+- Borde `float`/`str`/`bool` en `callback_owner_matches()` y `QueueManager._validated_owner_id()` **cerrado y centralizado en `parse_positive_owner_id()`**.
+- Pendientes restantes: (1) suite completa con dependencias reales en VPS/entorno completo, (2) decidir si se auditan los otros 13 callbacks AST de Sección 101, y (3) autorización para pasar a **Fase 2 (Xiansear/Quetzal)**. Sin despliegue ni reinicio.
+============================================================================================
+

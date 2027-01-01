@@ -72,6 +72,7 @@ from core.resource_monitor import (
     quick_owner_telemetry,
 )
 from core.net_guard import TORRENT_DISABLED_MSG, is_magnet_link
+from handlers.callback_auth import parse_positive_owner_id
 try:
     from core.compucalitv import (
         fetch_compucalitv_post,
@@ -1409,13 +1410,7 @@ class QueueManager:
 
     @staticmethod
     def _validated_owner_id(value: Any) -> int | None:
-        if isinstance(value, bool):
-            return None
-        try:
-            owner_id = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return owner_id if owner_id > 0 else None
+        return parse_positive_owner_id(value)
 
     def get_job_owner_id(self, job_id: str) -> int | None:
         jid = str(job_id or "")

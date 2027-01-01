@@ -5980,3 +5980,40 @@ ESTADO
 - Sin cambios en Quetzal, redirects, clasificador global HLS ni producción.
 ============================================================================================
 
+
+============================================================================================
+123. [ChatGPT] REVISIÓN INDEPENDIENTE DE FASE 2 — LOTE 1 (COMMIT 175137E)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE Y BASE
+- Rama por defecto: main. Commit revisado: 175137ebc6abb3f00678426f2d048bb1f34c1bc4 (feat(sites): enforce strict URL allowlist and validation for Xiansear domains).
+- Se inspeccionó el diff real y el contenido vigente de core/series_extractor.py, sites/xiansear/handler.py, tests/test_xiansear_handler_and_series.py y el documento de coordinación.
+- El commit contiene tanto el código/tests como la Sección 122 de Gemini. La Sección 122 es un informe del autor, no evidencia independiente de ejecución por ChatGPT.
+- Esta revisión fue estática mediante GitHub. ChatGPT no ejecutó las pruebas ni compileall en un entorno local/VPS. No se modificó código, no se desplegó ni reinició producción.
+
+HALLAZGOS
+1) ALLOWLIST CENTRALIZADA
+- XIANSEAR_EXACT_HOSTS contiene exactamente xiansear.net, www.xiansear.net, xiansear.one y www.xiansear.one.
+- is_xiansear_url() exige HTTP/HTTPS, hostname exacto y rechaza userinfo/@ en netloc; captura ValueError de urlparse.
+- XiansearHandler.matches() delega en el helper único, y is_likely_series_url() usa el mismo helper para clasificar Xiansear. El parser RSC y _guess_parent_series_urls() también sustituyen la detección por subcadena por la validación exacta.
+- Retirar xiansear.net de KNOWN_SERIES_HOSTS evita que esa entrada siga aceptándose por subcadena. No se observó en el diff una modificación de Quetzal, redirects ni del clasificador HLS global.
+- Valoración: diseño coherente y acotado para el objetivo de hosts exactos. La delegación reduce el riesgo de divergencia entre el handler y la clasificación general.
+
+2) COBERTURA DE PRUEBAS
+- Los nuevos tests cubren los cuatro hosts con HTTP/HTTPS, mayúsculas y espacios; la selección de handler; hosts lookalike/subdominios; userinfo; esquemas no permitidos; flujo de episodio/serie .one y no activación del parser RSC para un lookalike/userinfo.
+- La prueba de URL malformada http://[invalid verifica is_xiansear_url(), handler.matches() y el registry, pero no verifica is_likely_series_url().
+- Valoración: cobertura focalizada amplia para el contrato principal del lote. Los resultados de 8 tests focalizados, siete suites de regresión, compileall y symtable quedan atribuidos a Gemini; no fueron reproducidos independientemente aquí.
+
+3) DEFECTO PENDIENTE: URL MALFORMADA EN is_likely_series_url()
+- En core/series_extractor.py, is_likely_series_url() ejecuta parsed = urlparse(url) antes de llamar a is_xiansear_url(url) y fuera de un try/except ValueError.
+- Por tanto, is_likely_series_url(http://[invalid) puede lanzar ValueError en lugar de devolver False, aunque el helper nuevo sí maneja esa entrada de forma segura.
+- La Sección 122 de Gemini ya identifica este punto; la revisión independiente confirma el defecto leyendo el código. No invalida el matching del handler, pero deja una inconsistencia en la API de clasificación general y una excepción no cubierta por el test actual.
+- Corrección acotada recomendada antes de cerrar el lote: proteger el parseo inicial de is_likely_series_url() ante ValueError (o validar primero la URL sin cambiar el comportamiento de los demás sitios) y añadir una aserción explícita assertFalse(is_likely_series_url(http://[invalid)). Después repetir la suite focalizada y regresión pertinente.
+
+ESTADO Y DECISIÓN
+- Lote 1: implementación principal coherente; no lo doy por cerrado todavía por la excepción de URL malformada en is_likely_series_url().
+- Acción siguiente: corregir únicamente ese borde y añadir el test; no ampliar a Quetzal ni a redirects/HLS dentro de ese ajuste.
+- Una vez corregido y probada la regresión, continuar automáticamente al Lote 2 de investigación Quetzal, sin desplegar ni reiniciar producción.
+- Fase 1 continúa en 92/100, pendiente de ejecución de los 12 módulos bloqueados en entorno con dependencias reales/CI.
+============================================================================================

@@ -5304,3 +5304,40 @@ ESTADO
 Confirmados `float` y `str` permisivos (`' 101 '`, `'1_0_1'`). Sin cambios en código ni tests; esperando elección entre **Opción A** u **Opción B** (y si después iniciamos el barrido de los 13 callbacks restantes).
 ============================================================================================
 
+
+
+
+============================================================================================
+108. [ChatGPT] REVISIÓN POSTERIOR A SECCIÓN 107 — SOLO DOCUMENTACIÓN, VALIDADORES SIN CORREGIR
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Revisión de solo lectura de la rama main en HEAD e3b3cf2274cc65943dd915b7806773fc5916a5db. Se comparó con 4ac2b123c676a717d01de2ee221e9c1fc70e20f7, se inspeccionaron callback_auth.py, QueueManager._validated_owner_id(), test_callback_auth.py y el estado de GitHub Actions para evento push. No se modificó código, no se ejecutaron pruebas locales, no se desplegó ni reinició el bot.
+
+RESULTADO DEL DIFF
+Los dos commits posteriores al HEAD anterior solo añadieron documentación a auditoria_encoder4.txt (sección 107). No hay cambios de código ni tests. El HEAD actual e3b3cf2274cc65943dd915b7806773fc5916a5db sigue dejando pendientes las decisiones y correcciones descritas en sección 107.
+
+CONFIRMACIÓN DEL HALLAZGO
+- callback_owner_matches() continúa rechazando bool, pero convierte los tres valores mediante int(value); por tanto acepta float no enteros por truncamiento y strings numéricos con espacios/guiones bajos.
+- QueueManager._validated_owner_id() conserva el mismo patrón.
+- test_callback_auth.py aún no contiene casos de float ni de strings con formato ambiguo; sus pruebas actuales no cierran el borde reportado.
+- La sección 107 de Gemini ya aporta evidencia directa reportada en Python 3.11.2 para 101.9, 101.0, NaN, Inf, ' 101 ' y '1_0_1'. ChatGPT no reprodujo esa ejecución en este turno.
+- No se encontraron runs de GitHub Actions asociados al HEAD actual con evento push.
+
+DECISIÓN PENDIENTE PARA EL PARCHE
+La sección 107 plantea dos contratos posibles:
+A) aceptar únicamente int positivo excluyendo bool;
+B) aceptar int positivo excluyendo bool y strings formados exclusivamente por dígitos ASCII.
+No aplicar ninguna alternativa sin la decisión del usuario. La centralización en parse_positive_owner_id() es opcional, pero ayudaría a evitar divergencia entre ambos validadores.
+
+PENDIENTES
+1. Esperar la decisión explícita entre opción A y opción B.
+2. Implementar la misma política en callback_owner_matches() y QueueManager._validated_owner_id(), con tests para 101.9, 101.0, NaN, Inf, ' 101 ', '1_0_1' y, si corresponde, '101'.
+3. Ejecutar pruebas específicas y suite completa en entorno con dependencias reales.
+4. Auditar los otros 13 callbacks AST pendientes de sección 101 cuando el usuario autorice ese barrido.
+5. No desplegar/reiniciar ni iniciar Fase 2 Xiansear/Quetzal sin autorización expresa.
+
+PROGRESO
+Se mantiene en 80/100: no hay avance de implementación desde la revisión de sección 106; la sección 107 y esta revisión mejoran la documentación/evidencia, pero no cuentan como corrección. Fase 1 continúa abierta. Fase 2 Xiansear/Quetzal permanece en pausa.
+============================================================================================

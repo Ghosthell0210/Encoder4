@@ -605,11 +605,13 @@ def register_music_handlers(
         action, lid = parts[1], parts[2]
         if action == "close":
             lctx_c = pending_lyrics_cache.get(lid)
+            if not lctx_c:
+                await query.answer("La letra expiró o ya no existe.", show_alert=True)
+                return
             q_uid = getattr(query.from_user, "id", None)
-            if lctx_c and lctx_c.get("uid") is not None and q_uid is not None:
-                if int(lctx_c["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
-                    await query.answer("No tienes permiso para cerrar esta letra.", show_alert=True)
-                    return
+            if not callback_owner_matches(q_uid, lctx_c.get("uid"), config.owner_id):
+                await query.answer("No tienes permiso para cerrar esta letra.", show_alert=True)
+                return
             pending_lyrics_cache.pop(lid, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
@@ -621,10 +623,9 @@ def register_music_handlers(
                 await query.answer("Letra expirada. Usa /letra de nuevo.", show_alert=True)
                 return
             q_uid = getattr(query.from_user, "id", None)
-            if lctx.get("uid") is not None and q_uid is not None:
-                if int(lctx["uid"]) != int(q_uid) and int(q_uid) != int(config.owner_id):
-                    await query.answer("No tienes permiso para descargar esta letra.", show_alert=True)
-                    return
+            if not callback_owner_matches(q_uid, lctx.get("uid"), config.owner_id):
+                await query.answer("No tienes permiso para descargar esta letra.", show_alert=True)
+                return
             lyr: LyricsResult = lctx["lyrics"]
             if not lyr.synced_lyrics:
                 await query.answer("No hay versión sincronizada .lrc para esta canción.", show_alert=True)

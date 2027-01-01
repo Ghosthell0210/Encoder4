@@ -1407,22 +1407,45 @@ class QueueManager:
         async with self._sched_cond:
             self._sched_cond.notify_all()
 
+    @staticmethod
+    def _validated_owner_id(value: Any) -> int | None:
+        try:
+            owner_id = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return owner_id if owner_id > 0 else None
+
     def get_job_owner_id(self, job_id: str) -> int | None:
         jid = str(job_id or "")
         job = self._active.get(jid) or self._pending.get(jid)
         if job is not None:
-            return int(job.user_id)
+            return self._validated_owner_id(getattr(job, "user_id", None))
         for batch in self._batches.values():
             for item in batch.items.values():
                 if item.job.job_id == jid:
-                    return int(item.job.user_id)
-        pw_entry = self._password_prompts_by_job.get(jid)
-        if pw_entry is not None and pw_entry.get("user_id") is not None:
-            return int(pw_entry["user_id"])
-        ld_entry = self._low_disk_confirms_by_job.get(jid)
-        if ld_entry is not None and ld_entry.get("user_id") is not None:
-            return int(ld_entry["user_id"])
-        return None
+                    return self._validated_owner_id(getattr(item.job, "user_id", None))
+        pw_owner = self.get_password_prompt_owner_id(jid)
+        if pw_owner is not None:
+            return pw_owner
+        return self.get_low_disk_confirm_owner_id(jid)
+
+    def get_password_prompt_owner_id(self, job_id: str) -> int | None:
+        entry = self._password_prompts_by_job.get(str(job_id or ""))
+        if not entry:
+            return None
+        future = entry.get("future")
+        if future is None or future.done():
+            return None
+        return self._validated_owner_id(entry.get("user_id"))
+
+    def get_low_disk_confirm_owner_id(self, job_id: str) -> int | None:
+        entry = self._low_disk_confirms_by_job.get(str(job_id or ""))
+        if not entry:
+            return None
+        future = entry.get("future")
+        if future is None or future.done():
+            return None
+        return self._validated_owner_id(entry.get("user_id"))
 
     def cancel_job(self, job_id: str) -> bool:
         self.resolve_password_prompt_by_job(job_id, None)

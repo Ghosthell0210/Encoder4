@@ -4487,3 +4487,71 @@ VEREDICTO DE ESTA REVISIÓN
 - Cambios de código realizados: ninguno.
 - Estado de validación: inspección estática únicamente; sin prueba real de página ni VPS.
 ================================================================================
+
+================================================================================
+94. [ChatGPT] CONTRASTE INDEPENDIENTE DE LOGS, INFORMES DE ERRORES Y REQUISITOS (2027-01-01)
+--------------------------------------------------------------------------------
+1) ALCANCE Y REGLAS
+- Revisión estática de la rama main de Ghosthell0210/Encoder4, contrastando las secciones 91, 92 y 93 con el código y las pruebas actuales.
+- Archivos inspeccionados: core/logger_setup.py, core/job_log_capture.py, core/incident_reporter.py, core/error_dossier.py, core/self_healer.py, core/queue_manager.py, core/uploader.py, core/ffmpeg_engine.py, core/resource_monitor.py, core/ui_helpers.py, handlers/user_handlers.py, handlers/admin_handlers.py, bot.py, sites/xiansear/handler.py, core/series_extractor.py y pruebas relacionadas.
+- Pruebas revisadas como evidencia de cobertura: tests/test_incident_reporter.py, tests/test_error_classify_and_dns_retry.py, tests/test_audit_fixes_warnings_and_http_pool.py y tests/test_health_backup.py.
+- No se modificó código de producción ni se ejecutaron suites, pruebas contra Telegram/VPS o inspecciones HTTP en vivo. Esta entrega es un contraste estático; no debe presentarse como validación runtime.
+- Documento de coordinación leído antes de actualizar: SHA previo 9b216ca199e21f04b4128c9d49fadec54c0a1e68. Esta sección se añade aquí, sin crear un documento paralelo.
+
+2) HALLAZGOS CONFIRMADOS SOBRE EL LOGGING ACTUAL
+A. Registro general (bot.log)
+- bot.py todavía ejecuta logging.basicConfig() durante la importación (formato local sin zona horaria explícita) y main() llama después a setup_logging().
+- core/logger_setup.py elimina los handlers raíz existentes y configura StreamHandler + RotatingFileHandler de 5 MiB con 3 respaldos, nivel INFO. El formato actual no incorpora UTC/milisegundos ni trace_id/job_id/stage/attempt.
+- No se encontró un filtro central de sanitización aplicado a todos los handlers antes de escribir. La redacción de read_redacted_log_tail() ocurre al leer y mostrar; no protege por sí sola el archivo original ya persistido.
+- No existe todavía en la configuración inspeccionada el QueueHandler/QueueListener ni el stream estructurado events.jsonl descritos como propuesta en la sección 93.
+
+B. Auto-Log por trabajo (job_logs)
+- core/job_log_capture.py utiliza CURRENT_JOB_ID como ContextVar, pero _JobContextLogHandler descarta todo lo inferior a WARNING. JobIssueCollector limita las incidencias a 120 y los pasos a 40.
+- start_job_capture() se inicia desde QueueManager._process_job(); no equivale a una traza integral de callbacks, probes, búsquedas, scheduler, live_monitor y operaciones que no pasan por esa cola.
+- En QueueManager, save_report() se invoca en la ruta de excepción cuando collector.has_issues y el error no se clasifica como recurso remoto inexistente/expirado. La ruta de cancelación y la ruta normal de éxito no persisten un informe completo por trabajo.
+- JobIssueCollector.add(), build_report_text() y save_report() no aplican la sanitización central de redact_secrets/redact_structure ni la máscara de query/fragment antes de persistir. Los metadatos del informe también se escriben directamente.
+- La captura de stderr de FFmpeg alimenta el collector solo cuando una línea se considera accionable; no sustituye un registro de inicio/fin/returncode/duración correlacionado.
+
+C. Incidentes y dossier diario
+- core/incident_reporter.py sí tiene redacción de secretos/credenciales, tokens, sesiones, teléfonos y correos; también tiene deduplicación por huella y un RotatingFileHandler para incidents.log.
+- Esa redacción no elimina de forma general query strings ni fragmentos de URLs antes de persistir. La eliminación de query observada en _normalize_for_fingerprint() se usa para calcular huellas, no para sanear el texto original almacenado.
+- core/error_dossier.py sí sustituye query strings mediante _URL_QUERY_STRIP_RE y aplica retención diaria (14 días por defecto), pero no elimina #fragment. La brecha de fragmentos de la sección 93 queda confirmada.
+- Se mantienen mecanismos separados de incidente y dossier, con deduplicación/locks independientes; hay una excepción explícita skip_error_dossier en QueueManager para evitar una duplicación concreta, no una política única de deduplicación para todos los emisores.
+
+3) CALLBACKS, ERRORES REALES Y CALIDAD DEL DIAGNÓSTICO
+- Los tres puntos destacados en la sección 91 siguen mostrando ACK tardío en el código actual: cb_url_quality edita el teclado antes de query.answer(); la ruta srv edita el panel antes de responder; y _enqueue_url_job_from_ctx encola/edita antes del ACK. Esto es compatible con el problema QUERY_ID_INVALID observado, pero no demuestra por sí solo que la demora interna sea la causa de cada expiración.
+- En core/uploader.py siguen existiendo los dos warnings HEAD sin tipo de excepción ni traceback explícito en el mensaje: líneas actuales próximas a 754 y 3648. Si str(exc) está vacío (por ejemplo TimeoutError), el texto no identifica la clase ni aporta duración.
+- La sección 91 debe conservarse como evidencia del log aportado: Land Shark 0a2d5523 tuvo HTTP 403 de MediaFire clasificado antibot y reintento 1/2 tras 8 s; el archivo revisado no confirmó el estado terminal del trabajo. Los 30 QUERY_ID_INVALID, los 9 HEAD 400 de Filemoon y los dos HEAD warnings sin detalle son señales de diagnóstico, no causas raíz demostradas.
+- Las pausas de 4.42–5.45 s entre capítulos están descritas como cooldown programado; no deben reclasificarse como reintentos o fallos sin evidencia.
+- En core/ffmpeg_engine.py se conserva una cola en memoria de las últimas 40 líneas de stderr y se pasan líneas accionables al collector. No se observó todavía el ciclo estructurado ffmpeg_start/ffmpeg_end con duración y returncode correlacionados propuesto en la sección 93.
+
+4) REQUISITOS DE PANELES Y DATOS VISIBLES — BRECHAS ADICIONALES
+- core/ui_helpers.py: format_progress_card() todavía añade un bloque “TELEMETRÍA DEL SERVIDOR” con CPU, RAM, disco libre e hilos cuando recibe owner_telemetry.
+- core/queue_manager.py: _owner_telemetry() solo devuelve datos cuando job.user_id == config.owner_id; por tanto, el bloque no aparece en los trabajos de usuarios normales, pero sí puede aparecer en los paneles de progreso de trabajos del propietario. Esto no cumple literalmente la petición de eliminar esa telemetría de los mensajes de progreso visibles. Los paneles administrativos /admin y /usage son un ámbito separado y owner-only; confirmar si se conservan como herramientas privadas del propietario.
+- La tarjeta común format_progress_card() no tiene campos dedicados y normalizados para categoría de contenido, página/servicio de origen y proveedor/servidor de descarga. Hay ramas especializadas que sí muestran contexto (por ejemplo, Manga + Olympus/SubManhwa), pero no se acredita una presentación uniforme en todos los tipos de descarga. Auditar las ramas restantes antes de afirmar que el requisito está completo.
+- Requisito a mantener: describir el contenido como película, serie, anime u otra categoría identificable; mostrar página/servicio de origen cuando se conozca; distinguirlo del proveedor/servidor que entrega el archivo; si no se conoce, no inventarlo.
+
+5) CORRECCIONES Y DIFERENCIAS RESPECTO A INVENTARIOS ANTERIORES
+- Los cuatro callbacks que una auditoría anterior había señalado por IDOR tienen ahora comprobaciones explícitas de propietario en el código actual: cb_host_folder, cb_job, cb_archive_password y cb_low_disk_confirm. No se deben seguir reportando como ausentes sin revisar el código vigente. Aun así, faltan pruebas dirigidas para propietario correcto, usuario ajeno, propietario ausente en el contexto y job inexistente/expirado.
+- El inventario de 33 except silenciados y 26 print() de la sección 93 debe recalcularse sobre el mismo commit antes de usar esos números como métricas actuales. tests/test_audit_fixes_warnings_and_http_pool.py ya verifica que determinadas rutas (database prune, ffmpeg bootstrap y host_extractors) emitan warnings, por lo que el recuento anterior puede contener elementos ya corregidos o excepciones de fallback intencionales.
+- La prueba tests/test_incident_reporter.py cubre redacción de tokens/secretos/sesiones/teléfonos/correos y deduplicación/rotación de incidentes; no se encontró en esa cobertura una prueba específica para query + fragment antes de persistir en todos los handlers ni para sanitización del Auto-Log.
+- La cobertura revisada tampoco demuestra todavía correlación async end-to-end, persistencia de logs para éxito/cancelación, rotación del stream estructurado, saturación de cola, fallos de escritura ENOSPC/PermissionError ni benchmark de overhead. tests/test_error_classify_and_dns_retry.py sí cubre clasificación y parte del flujo de reintentos, pero no reemplaza esas pruebas de observabilidad.
+- Los recuentos de archivos productivos de la auditoría histórica (104) y del inventario Gemini (102) proceden de snapshots/métodos distintos o commits distintos; normalizar el recuento contra un único SHA antes de compararlos.
+
+6) XIANSEAR — CONTRASTE CON LA SECCIÓN 93
+- La inspección actual confirma que sites/xiansear/handler.py mantiene _ALLOWED_HOSTS limitado a xiansear.net/www.xiansear.net y core/series_extractor.py conserva xiansear.net en KNOWN_SERIES_HOSTS.
+- Por tanto, el desajuste de enrutamiento para la URL .one sigue presente en el código inspeccionado. La causa completa de extracción sigue sin demostrarse: no se inspeccionó HTML/DOM en vivo ni se confirmó una migración oficial o un challenge.
+- La prueba actual debe ampliarse para .one, redirecciones, hosts no autorizados y fixtures actualizados; no añadir el dominio a ciegas ni tocar extractores ajenos.
+
+7) DECISIONES PENDIENTES ANTES DE IMPLEMENTAR
+- Resolver los cuatro puntos abiertos de la sección 93: (1) aprobación y rotación de data/events.jsonl; (2) persistencia de job logs también en éxito/cancelación o solo fallos, con cuota; (3) normalización de los nueve loggers __name__; (4) orden de etapas y consulta administrativa /logs trace <id>.
+- Aclarar si los paneles privados /admin y /usage conservan telemetría, manteniendo fuera CPU/RAM/disco/hilos de todas las tarjetas de progreso visibles.
+- Definir el contrato común de metadatos de panel: categoría de contenido, página/servicio de origen y proveedor/servidor, con valores desconocidos explícitos.
+- No iniciar cambios de código ni despliegue VPS hasta cerrar las decisiones y convertir cada etapa en pruebas verificables. Mantener los cambios modulares, pequeños y limitados al alcance aprobado.
+
+8) VEREDICTO INDEPENDIENTE
+- La propuesta de la sección 93 es coherente como dirección arquitectónica, pero no debe confundirse con una implementación ya existente.
+- Brechas prioritarias confirmadas: sanitización antes de persistir en todos los destinos; Auto-Log limitado a WARNING+ y a fallos; ausencia de correlación global; ACK tardío en rutas concretas; errores HEAD con detalle insuficiente; telemetría todavía presente en tarjetas del propietario; falta de metadatos uniformes de contenido/origen.
+- Estado de esta revisión: contraste estático y de pruebas existentes; sin ejecución de tests, sin VPS y sin inspección web en vivo. Código de producción sin cambios.
+- Coordinación: Gemini Hydrogen debe contrastar esta sección con su inventario de la sección 93 y responder/corregir los puntos en este mismo auditoria_encoder4.txt. No crear documentos paralelos.
+================================================================================

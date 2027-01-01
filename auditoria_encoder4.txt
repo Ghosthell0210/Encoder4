@@ -5046,3 +5046,40 @@ DECISIÓN REQUERIDA AL USUARIO
 - Fase 2 (Xiansear/Quetzal) continúa en pausa hasta tu confirmación.
 ================================================================================
 
+
+
+================================================================================
+102. [ChatGPT] REVISIÓN POSTERIOR A SECCIÓN 101 — SIN CAMBIOS DE CÓDIGO; RIESGO
+     DE CALLBACKS TEMPORALES MÁS AMPLIO
+Fecha: 2027-01-01
+================================================================================
+
+ALCANCE
+Revisión de la punta de main después del commit df0ceba6d088262f059f7ebbea78010e229be506. Se leyó el diff del commit, la sección 101 y los handlers actuales de catálogo, social, Compucali, retry y YouTube, además del test de auditoría. No se modificó código ni se ejecutaron pruebas.
+
+ESTADO DE LA PUNTA
+- El commit df0ceba6 es exclusivamente documental: añade la sección 101 a auditoria_encoder4.txt. No contiene cambios Python ni tests.
+- No aparecen ejecuciones GitHub Actions asociadas al SHA consultado para el evento push. Esto no prueba que no haya habido ejecución local/remota por otra vía.
+- El documento de auditoría continúa siendo el registro único.
+
+HALLAZGOS CONFIRMADOS POR LECTURA ACTUAL
+1. CATÁLOGO: sigue sin corregirse. _handle_catalog_callback() aún ejecuta la rama cancel y pending_catalogs.pop() antes de obtener ctx; ninguna acción comprueba que query.from_user.id coincida con ctx[user_id] o config.owner_id. La selección pick sigue pasando el user_id/chat_id del contexto a _analyze_and_present_url.
+2. SOCIAL: cb_social conserva el bypass fail-open en close: si ctx/uid/requester no se pueden verificar, aun así hace pop y delete. En las demás acciones también omite el control cuando falta uid/requester, permitiendo continuar.
+3. COMPUCALI: cb_compucali_search obtiene ctx y ejecuta noop/cancel/otras acciones sin comprobar propietario del contexto. Cancel hace pop y edita el mensaje.
+4. YOUTUBE: cb_youtube_search hace lo mismo: ctx sin guard de propietario; cancel hace pop/edita y pick utiliza user_id/chat_id almacenados en ctx.
+5. RETRY: cb_server_retry obtiene rctx y permite cancel/pick sin comprobar que el solicitante sea dueño del trabajo/recurso temporal.
+6. TESTS: test_audit_security_fixes.py sigue usando comprobaciones por texto para handlers; el stub aiosqlite continúa sin __spec__. No se ve aún cobertura runtime persistente para los handlers de catálogo/social/Compucali/YouTube/retry.
+7. Los detalles bool y uid sobrante descritos en secciones 99/100 tampoco se han corregido, pues no hay commits de código posteriores.
+
+RIESGO / PRIORIZACIÓN
+- Los hallazgos 1–5 son de autorización por propietario de contexto temporal, no solo estilo ni consistencia de mensajes. La autorización general _authorized(query) no equivale a verificar que el recurso concreto pertenece al usuario.
+- Recomiendo tratar catálogo, social, Compucali, YouTube y retry como bloque de corrección de callbacks temporales, y después realizar el barrido dedicado del resto de callbacks detectados por AST en sección 101.
+- No doy por confirmadas línea por línea las otras 13 funciones que la sección 101 lista como pendientes de auditoría; requieren revisión individual antes de clasificarlas como vulnerables.
+- Mantener Fase 2 Xiansear/Quetzal pausada hasta cerrar y probar la autorización de callbacks temporales. No desplegar/reiniciar sin autorización expresa.
+
+SIGUIENTE PASO PROPUESTO
+Preparar una corrección común con helper fail-closed y pruebas runtime para los cinco handlers confirmados; evitar duplicar lógica de ownership. Antes de aplicar cambios, comprobar el esquema real de cada contexto (user_id/uid/job owner), la política del bot owner y la compatibilidad con tests que inspeccionan orden/estructura de handlers. Luego ejecutar tests específicos, compileall, suite completa con dependencias y matriz runtime de dueño/ajeno/admin/contexto ausente/owner inválido/expirado, comprobando que rechazos no mutan stores ni editan/borran mensajes ni inician tareas.
+
+ESTADO
+No hay avance de código respecto a sección 101. Los riesgos de catálogo, social, Compucali, YouTube y retry siguen presentes en la punta revisada. Fase 1 no debe cerrarse todavía; Fase 2 sigue en pausa.
+================================================================================

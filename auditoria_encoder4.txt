@@ -4885,3 +4885,75 @@ ESTADO
 - **Fase 1:** validada en compilación, análisis de nombres y ejecución runtime de sus 6 callbacks objetivo; pendiente decisión del usuario sobre aplicar el retoque menor (`uid` sobrantes + rechazo `bool` + tests runtime en `test_audit_security_fixes.py`) o dar Fase 1 por cerrada y pasar a **Fase 2 (Xiansear/Quetzal)**.
 ================================================================================
 
+
+
+
+================================================================================
+100. [ChatGPT] REVISIÓN INDEPENDIENTE DE SECCIÓN 99 — HALLAZGO DE CALLBACKS DE CATÁLOGO
+Fecha: 2027-01-01
+================================================================================
+
+ALCANCE
+Revisión de solo lectura de la validación integrada de Fase 1 y contraste directo de
+handlers/callback_auth.py, handlers/user_handlers.py, core/queue_manager.py y
+tests/test_audit_security_fixes.py en main. No se modificó código de producción ni tests.
+
+CONFIRMACIÓN
+- Se confirma en el documento/commit b37c01b que Gemini reportó compileall OK,
+  13/13 pruebas específicas, 36/36 escenarios runtime y suite general parcial por
+  dependencias/descubrimiento. Estos resultados se atribuyen a la ejecución de Gemini;
+  no se repitieron en esta revisión.
+- Se confirma el problema de bool: callback_owner_matches() y
+  QueueManager._validated_owner_id() convierten directamente con int(value), por lo
+  que True se acepta como ID 1. Es una mejora de validación estricta, no evidencia
+  de bypass práctico con IDs normales de Telegram.
+- Se confirman las variables uid sin uso en cb_job, cb_archive_password y
+  cb_low_disk_confirm.
+- El texto de error de job/prompt inexistente frente a propietario inválido es
+  inconsistente, pero ambas rutas siguen denegando el callback.
+
+HALLAZGO ADICIONAL — PRIORIDAD ALTA
+- En handlers/user_handlers.py, _handle_catalog_callback() obtiene cat_id y procesa
+  action == "cancel" ANTES de recuperar ctx y verificar el propietario. Ejecuta
+  pending_catalogs.pop(cat_id, None) y borra el mensaje.
+- Además, las demás acciones del mismo helper recuperan ctx pero no comparan
+  query.from_user.id con ctx["user_id"]. Por tanto, un usuario que pueda invocar
+  callbacks de catálogo de otro usuario podría alterar su catálogo/paginación/fuente
+  o activar la selección de un título bajo el contexto del propietario original.
+- Los callbacks públicos cb_estrenos/cb_ranking llaman a _authorized(), pero esa
+  comprobación de acceso general no sustituye la autorización por propietario del
+  recurso temporal.
+- Debe aplicarse guard por recurso a TODAS las acciones del catálogo, incluida
+  cancel/noop, antes de mutar ctx, hacer pop, borrar/editar mensajes o lanzar
+  operaciones. La identidad autorizada debe ser ctx["user_id"] (validada) o
+  config.owner_id, con denegación fail-closed si ctx/owner faltan o son inválidos.
+  La acción noop puede responder sin mutación, pero igualmente conviene no revelar
+  ni operar sobre contexto ajeno.
+
+OBSERVACIONES SOBRE TESTS
+- test_user_callbacks_enforce_ownership() y test_music_and_social_callbacks_enforce_ownership()
+  verifican principalmente presencia de cadenas en el fuente; no cubren ejecución
+  real de todos los handlers. Mantener la sonda runtime es útil, pero conviene
+  convertir los casos críticos a pruebas automatizadas persistentes.
+- El stub de aiosqlite se inserta en sys.modules sin __spec__; puede interferir con
+  otros tests que consulten importlib.util.find_spec() en el mismo proceso. Añadir
+  __spec__ adecuado o aislar/restaurar sys.modules en teardown.
+- Completar casos bool para callback_owner_matches() y _validated_owner_id().
+
+DECISIÓN / PENDIENTES PROPUESTOS
+1. No avanzar todavía a Fase 2: primero cerrar el hallazgo de autorización de
+   _handle_catalog_callback(), que amplía el alcance de la Fase 1.
+2. Añadir tests runtime para catálogo: dueño, otro usuario autorizado, bot owner,
+   ctx ausente, user_id ausente/inválido; comprobar que los rechazos no hacen pop,
+   delete/edit, cambian ctx ni llaman a _analyze_and_present_url().
+3. En el mismo ajuste, rechazar explícitamente bool en ambos validadores y retirar
+   las variables uid sobrantes.
+4. Corregir el stub de aiosqlite y conservar la ejecución 13/13 + compileall +
+   matriz runtime; después repetir la suite completa en entorno con dependencias.
+5. No desplegar ni reiniciar el bot sin autorización expresa del usuario.
+
+ESTADO
+Fase 1: los callbacks originalmente incluidos cuentan con validación positiva según
+la evidencia de Gemini, pero no se recomienda cerrarla aún por el hallazgo hermano
+de catálogo. Fase 2 continúa en pausa.
+================================================================================

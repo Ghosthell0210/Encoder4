@@ -5824,3 +5824,44 @@ PENDIENTES Y PROGRESO
 ============================================================================================
 
 
+
+
+============================================================================================
+119. [ChatGPT] REVISIÓN INDEPENDIENTE DEL CIERRE LOCAL DE FASE 1 (SECCIÓN 118)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE Y BASE DE REVISIÓN
+- Rama revisada: main. Commit más reciente observado: 1aa993314ddc08b399114fb4bf52d33adec0abd6 (fix(handlers): improve error handling and unauthorized query alerts).
+- Se inspeccionó el diff real del commit y el contenido actual de los archivos modificados: core/logger_setup.py, core/job_log_capture.py, handlers/user_handlers.py, tests/test_audit_security_fixes.py y tests/test_youtube_cookies_mgmt.py.
+- La revisión fue estática mediante GitHub. No se ejecutaron pruebas localmente ni en VPS. No se modificó código, no se desplegó ni reinició producción.
+
+HALLAZGOS
+1) CAMBIOS DE AUTORIZACIÓN EN CALLBACKS
+- Los cinco callbacks señalados (cb_compress_opt, cb_remux_opt, cb_url_quality, cb_server_select, cb_chapters) responden ahora con query.answer("No autorizado.", show_alert=True) antes de retornar cuando _authorized(query) falla.
+- El test añadido fuerza db.is_authorized=False y comprueba la respuesta exacta en los cinco callbacks. El cambio cubre el retorno silencioso reportado; no se detecta en el diff una mutación adicional antes del control de autorización.
+- Valoración: cambio coherente y acotado. La cobertura añadida es útil, aunque la ejecución reportada por Gemini no fue reproducida independientemente en esta revisión.
+
+2) TESTS DE YOUTUBE COOKIES
+- El test de descarga ahora espera [(None, None), ("android_vr", None)] después de la fase inicial con cookies: primero la comparación controlada sin cookies/cliente explícito y después el reintento post-update con android_vr.
+- El test separado de probe_url_info conserva su expectativa anterior de dos llamadas (android_vr, None). No es una contradicción demostrada: son rutas distintas y el propio informe de Sección 118 señala esa diferencia de implementación.
+- Las nuevas aserciones del mensaje distinguen cookies expiradas, challenge anti-bot y login/edad, y comprueban que no se filtren ruta local ni token de ejemplo.
+- Valoración: las expectativas nuevas concuerdan con el flujo descrito en el diff; queda pendiente ejecución independiente con dependencias reales.
+
+3) EXCEPCIONES ANTES SILENCIADAS
+- save_report() ahora registra WARNING si falla la limpieza de logs antiguos; el error no interrumpe el retorno del informe.
+- Los dos manejadores de ValueError escriben a stderr, evitando llamar al logger desde un filtro/handler y reducir riesgo de recursión.
+- Observación menor: los ValueError dentro de esos bloques parecen prácticamente inalcanzables porque los patrones regex capturan exclusivamente dígitos (\\d+) antes de llamar a int(). No es un fallo funcional observado, pero el manejo añadido no cubre un caso normal del parser.
+- El warning de limpieza incluye la ruta del directorio de logs; no contiene tokens/cookies en el texto construido.
+
+CI Y LÍMITES DE VERIFICACIÓN
+- Para el commit 1aa993314ddc08b399114fb4bf52d33adec0abd6, la consulta de GitHub Actions con evento push devolvió cero runs asociados y el combined status no devolvió checks. Por tanto, no hay evidencia de CI verde en GitHub para este commit.
+- Gemini reporta 6/6 en tests.test_youtube_cookies_mgmt, 12/12 en tests.test_audit_security_fixes, 11/11 en tests.test_youtube_cookieless_fallback, 8/8 en tests.test_persistence_ls_and_persistent_search, compileall OK y symtable undef=0. Se registran como resultados declarados por Gemini, no como ejecuciones verificadas por ChatGPT.
+- Siguen pendientes los 12 módulos previamente bloqueados por dependencias ausentes y una ejecución completa en VPS/entorno con dependencias reales.
+
+ESTADO Y RECOMENDACIÓN
+- El cierre local de la Sección 118 es estáticamente coherente; no se encontró regresión evidente en los cambios inspeccionados.
+- Mantener Fase 1 abierta hasta ejecutar los 12 módulos bloqueados y obtener una validación reproducible en entorno real/CI.
+- Mantener Fase 2 (Xiansear/Quetzal) pausada. Esta revisión no autoriza implementación, despliegue ni reinicio.
+- Progreso sugerido: 92/100 para Fase 1. Los cambios locales reportados están cerrados, pero la validación integral pendiente impide marcarla como completada.
+============================================================================================

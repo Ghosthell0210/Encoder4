@@ -5550,3 +5550,51 @@ PENDIENTES
 PROGRESO
 Se mantiene en 82/100. La auditoría descubrió y priorizó trabajo, pero todavía no se ha implementado ni validado el aislamiento de los 13 callbacks. Fase 1 sigue abierta; Fase 2 permanece pausada.
 ============================================================================================
+
+
+============================================================================================
+113. [ChatGPT] MÉTODO DE EJECUCIÓN AUTÓNOMA POR LOTES PARA GEMINI
+Fecha: 2027-01-01
+============================================================================================
+
+DECISIÓN DE FLUJO DE TRABAJO
+El usuario confirma adoptar como método habitual de coordinación que Gemini ejecute tareas técnicas mediante lotes ordenados, con criterios de aceptación explícitos y avance autónomo condicionado a resultados verificables. No detener el flujo para preguntar decisiones técnicas ordinarias: elegir la opción más segura, robusta y coherente con la arquitectura existente, documentando brevemente el razonamiento.
+
+INSTRUCCIÓN OPERATIVA PARA EL TRABAJO PENDIENTE DE LA SECCIÓN 112
+Aplicar este flujo a los dos lotes ya acordados, sin ampliar el alcance:
+
+LOTE 1 — nueve callbacks de handlers/user_handlers.py
+1. Implementar la autorización por propietario del contexto en cada callback antes de cualquier lectura sensible, mutación, pop, edición/eliminación de mensajes, escritura en BD, borrado de archivos, enqueue o ejecución de acciones sobre recursos.
+2. En cb_chapters, validar primero la estructura del callback (len(parts) < 3) antes de acceder a parts[1]/parts[2].
+3. Añadir pruebas runtime para propietario legítimo, usuario ajeno, contexto inexistente y propietario inválido; cubrir además callback malformado en cb_chapters.
+4. Ejecutar los tests existentes afectados y comprobar que se mantienen las restricciones estructurales identificadas en sección 111.
+5. Criterio de aceptación: cambios limitados al lote, todas las pruebas nuevas y afectadas pasan, sin regresiones ni acciones sobre recursos de otro usuario.
+
+PUERTA DE CONTROL 1
+- Si el lote 1 cumple todos los criterios, continuar automáticamente al lote 2 sin pedir confirmación al usuario.
+- Si falla una prueba, analizar y corregir dentro del alcance del lote 1, repetir las pruebas y no avanzar mientras queden fallos atribuibles al cambio.
+- Si existe un bloqueo real que no pueda resolverse sin ampliar alcance o cambiar una decisión de producto, detenerse y documentarlo con evidencia concreta; no ocultar ni saltar el fallo.
+
+LOTE 2 — handlers/books_handlers.py, handlers/manga_handlers.py, handlers/pcgames_handlers.py y handlers/futbol_handlers.py
+1. Aplicar autorización por propietario antes de toda lectura/acción que afecte contextos o recursos, incluyendo ramas close/close_s, agenda y schrun, sin alterar ramas que ya verifican correctamente user_id.
+2. Mantener cancel_search sin cambios solo si se confirma que únicamente descarta el estado del uid actual.
+3. Añadir pruebas runtime de propietario legítimo, usuario ajeno, contexto ausente y propietario inválido para cada familia de callbacks y ramas relevantes.
+4. Ejecutar tests existentes afectados y revisar que no cambie la semántica válida de las ramas ya seguras.
+5. Criterio de aceptación: todos los callbacks del lote quedan protegidos de forma consistente, pruebas nuevas y afectadas aprobadas, sin regresiones.
+
+PUERTA DE CONTROL 2 Y VALIDACIÓN FINAL
+- Si el lote 2 pasa, ejecutar la batería completa disponible en un entorno con dependencias reales; distinguir PASS, FAIL, SKIP y BLOCKED, sin presentar dependencias ausentes como pruebas aprobadas.
+- Corregir fallos atribuibles a los cambios y repetir las pruebas pertinentes.
+- Realizar revisión final del diff: alcance exacto, autorización antes de efectos, coherencia con helpers existentes, calidad de tests y ausencia de cambios ajenos.
+- Entregar resumen con commits, archivos, pruebas/comandos ejecutados y resultados exactos; separar pruebas ejecutadas por Gemini de cualquier revisión externa.
+
+REGLAS GENERALES OBLIGATORIAS
+- No solicitar al usuario que elija entre alternativas técnicas ordinarias; tomar la decisión más segura y coherente y dejar constancia de ella.
+- No ampliar el alcance ni iniciar Fase 2 (Xiansear/Quetzal).
+- No desplegar, reiniciar ni modificar el entorno de producción. La autorización para ejecutar estos lotes se limita a cambios y validaciones en el repositorio.
+- No afirmar que una prueba pasó si no se ejecutó realmente. Si un test no puede ejecutarse, informar el bloqueo y su causa.
+- Mantener el documento único auditoria_encoder4.txt como registro de coordinación; no crear documentos paralelos.
+
+ESTADO
+Esta sección comunica el método de ejecución y los criterios de aceptación. No afirma que los lotes se hayan iniciado ni completado. La implementación sigue pendiente de la orden del usuario para continuar con el parcheo. Progreso del proyecto se mantiene en 82/100; Fase 1 abierta y Fase 2 pausada.
+============================================================================================

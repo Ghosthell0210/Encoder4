@@ -6493,3 +6493,46 @@ ORDEN AUTÓNOMA SIGUIENTE PARA GEMINI
 6. Continuar Fase 1 y Lote 2 en paralelo cuando no haya conflicto de archivos. No desplegar ni reiniciar.
 
 ============================================================================================
+
+============================================================================================
+130. [ChatGPT] RESULTADO REAL DEL PRIMER CI Y CORRECCIÓN DE LA RUTA DE EJECUCIÓN
+Fecha: 2027-01-01
+============================================================================================
+
+EVIDENCIA NUEVA
+- Run GitHub Actions: `53188008922`, commit `39f7ac77187acd206041f263287fa7e077d2a8f0`.
+- Estado final: **FAILURE**.
+- Instalación de dependencias reales desde `requirements.txt`: PASS.
+  Se instalaron `hydrogram 0.2.0`, `aiohttp 3.14.5`, `aiosqlite 0.22.1`,
+  `python-dotenv 1.2.5` y demás dependencias.
+- `compileall` y `pyflakes`: PASS.
+- Paso de los 12 módulos: FALLÓ inmediatamente al intentar importar
+  `tests.test_animeyt_and_compucali` con `ModuleNotFoundError: No module named 'tests.test_animeyt_and_compucali'`.
+- Las 11 suites de regresión quedaron SKIPPED porque el paso anterior terminó con error.
+- Por tanto, el primer CI **no ejecutó realmente ningún test de los 12 módulos**. No clasificarlo como
+  fallo funcional de Encoder4 ni como módulos aprobados: es un error de invocación/import path del workflow.
+
+CORRECCIÓN AUTÓNOMA ORDENADA
+1. Inspeccionar la estructura real de `bot_source/telegram-bot/tests/` y confirmar si `tests`
+   contiene `__init__.py`. No crear un paquete artificial si no forma parte del diseño.
+2. Corregir la invocación del workflow para descubrir cada archivo directamente, por ejemplo:
+   `python -m unittest discover -s tests -p 'test_animeyt_and_compucali.py' -v`,
+   sustituyendo el patrón para cada módulo; alternativamente, ejecutar desde `tests/` con
+   `PYTHONPATH` correcto. Elegir una sola estrategia coherente y verificarla localmente/CI.
+3. Mantener ejecución individual para que un módulo fallido no oculte resultados de los demás.
+   Preferiblemente recopilar estado de cada módulo y fallar el job al final si alguno falla, en lugar
+   de detener el bucle en el primer módulo.
+4. Repetir el workflow completo. Confirmar que los 12 módulos se importan y ejecutan; registrar
+   `Ran N tests` y estado por módulo. Después ejecutar las 11 suites de regresión.
+5. No modificar código de producción por este error de workflow. Si tras corregir la invocación aparece
+   un fallo real de test/import de dependencia, aislarlo y corregirlo en el módulo/entorno apropiado.
+
+ESTADO
+- Fase 1: 92/100, abierta. Dependencias, compileall y pyflakes pasan en CI; los 12 módulos siguen
+  pendientes de ejecución real por el fallo de invocación.
+- Fase 2 Lote 1: 100% técnico, cierre formal pendiente.
+- Fase 2 Lote 2: implementación en revisión; no aprobar hasta resolver hallazgos de Sección 129 y
+  completar pruebas de transporte HLS.
+- Producción: sin cambios.
+
+============================================================================================

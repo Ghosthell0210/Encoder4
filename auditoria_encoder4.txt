@@ -6190,3 +6190,143 @@ Entorno local `/app/applet` verificado hoy:
 - **Producción:** sin cambios, sin despliegue, sin reinicio.
 ============================================================================================
 
+============================================================================================
+127. [ChatGPT] PLAN OPERATIVO AUTÓNOMO, CONTINGENCIAS Y CONTINUIDAD DE EJECUCIÓN
+Fecha: 2027-01-01
+============================================================================================
+
+PROPÓSITO
+Esta sección corrige el modo de trabajo: no entregar a Gemini una tarea aislada y dejarlo detenido ante
+el primer imprevisto. Gemini debe recibir el objetivo global, el orden de ejecución, criterios de
+aceptación, alternativas y límites. Debe continuar autónomamente dentro del alcance autorizado.
+
+REGLAS DE EJECUCIÓN OBLIGATORIAS PARA GEMINI
+1. Antes de cada lote, leer esta sección y las secciones técnicas relacionadas; verificar HEAD de main,
+   estado del árbol y commits recientes. No asumir que el repositorio sigue en la base histórica.
+2. Ejecutar cada lote como ciclo completo: inspeccionar → implementar → probar → corregir → repetir
+   pruebas → documentar evidencia. No limitarse a redactar diagnósticos cuando ya existe evidencia
+   suficiente para implementar con seguridad.
+3. No detenerse por errores ordinarios. Investigar la causa y elegir una solución conservadora dentro
+   del alcance. Si una prueba falla, aislar el fallo, corregirlo y repetir tanto la prueba focalizada
+   como la regresión afectada.
+4. Si falta una dependencia, primero identificar el gestor, versión Python, requirements y entorno
+   reproducible existente. Usar un entorno aislado/CI; no alterar el entorno de producción. No crear
+   stubs que simulen dependencias reales para declarar pruebas aprobadas.
+5. Si la evidencia es incompleta, buscarla en el historial del repositorio y en las secciones previas
+   de este documento antes de pedir nuevas capturas. Si todavía falta, crear un test de caracterización
+   con lo conocido y dejar únicamente la parte no demostrable como bloqueada.
+6. Ante un cambio de esquema, host, respuesta o comportamiento: adaptar parser/fixtures a la evidencia,
+   conservar compatibilidad con el flujo anterior y añadir pruebas negativas. No inventar datos.
+7. Ante un riesgo de seguridad (SSRF, redirect externo, token, credenciales, path traversal, permisos),
+   aplicar fallo cerrado, redacción de secretos y límites explícitos. No relajar validaciones para
+   hacer pasar una prueba.
+8. Mantener el cambio mínimo. No refactorizar módulos globales ni modificar funciones ajenas al lote
+   salvo que una dependencia técnica lo haga imprescindible; justificarlo y probar regresión.
+9. Al completar un lote, avanzar al siguiente automáticamente. No esperar autorización para decisiones
+   técnicas reversibles y de bajo riesgo. Sí detener la acción concreta si exige secretos, acceso a
+   cuentas externas, tráfico no autorizado, cambios de producto, despliegue/reinicio o cambios
+   destructivos. Mientras tanto, continuar con tareas independientes que sí estén autorizadas.
+10. No desplegar, reiniciar ni modificar producción. No imprimir tokens, cookies, URLs firmadas ni
+    datos privados en logs, fixtures o este documento.
+11. Si no puede resolver un bloqueo tras dos enfoques razonables, registrar evidencia, causa probable,
+    intentos, impacto y alternativa; continuar con el siguiente lote independiente en vez de quedarse
+    inactivo.
+12. Cada informe debe incluir: fase/lote, porcentaje basado en criterios reales, HEAD inicial/final,
+    commits, archivos, comandos exactos, resultados completos, pruebas omitidas y causa, riesgos,
+    pendientes y siguiente acción automática.
+
+ORDEN PRINCIPAL DE EJECUCIÓN
+
+A. FASE 2 — CERRAR LOTE 1 XIANSEAR
+- Verificar en GitHub el commit f803d03c9f6a67b2ba61fdd5a2360df60124e1ab y el commit padre
+  175137ebc6abb3f00678426f2d048bb1f34c1bc4; inspeccionar diff real y comprobar que el test
+  http://[invalid cubre is_likely_series_url.
+- Ejecutar/reproducir la suite focalizada y regresión si el entorno lo permite. Si faltan dependencias,
+  separar claramente pruebas ejecutadas y bloqueadas; no repetir trabajo ya verificado sin motivo.
+- Si el diff coincide con lo documentado y no aparece regresión, marcar Lote 1 cerrado técnicamente
+  en el próximo informe. No modificar su código por estilo.
+
+B. FASE 2 — LOTE 2 QUETZAL / HLS SIN EXTENSIÓN
+La evidencia necesaria ya está en Secciones 95 y 97, rectificada en Sección 126. No volver a bloquear
+el lote solicitando muestras que ya existen.
+1. Releer Secciones 95, 97, 125 y 126. Recuperar fixtures/evidencia de Ep 24 SSR legacy y Ep 25
+   Quetzal, JSON meta, secuencia master→m3u8→seg, hosts, respuestas y casos no-source.
+2. Crear primero fixtures offline redactados y pruebas para: respuesta válida, no-source 404, JSON
+   inválido, timeout, índice agotado, host/redirect no autorizado, URL malformada, secretos redactados,
+   episodio SSR legacy intacto y HLS sin extensión.
+3. Implementar resolver Quetzal acotado en sites/xiansear/handler.py. Probar i=0..N con límite
+   conservador; no abortar fuentes restantes ante no-source/timeout individual. Restringir endpoint
+   y destino al host oficial Xiansear observado; validar cada redirect manualmente y limitar saltos,
+   tamaño y tiempo.
+4. Mantener Quetzal HLS como primera opción según evidencia ffprobe de Sección 126; byse/voe como
+   alternativas de respaldo solo si se extraen y validan URLs seguras. Preservar el parser SSR legacy.
+5. Añadir stream_type opcional retrocompatible a SiteOption si la inspección actual confirma que es
+   la opción más limpia. Propagar la marca HLS solo por la ruta SiteOption/Xiansear; no ampliar la
+   detección global a URLs arbitrarias.
+6. Corregir validación de redirects y DNS en el recorrido específico necesario. No permitir que
+   allow_ffmpeg_any=true eluda validación. Si la validación global requiere un cambio compartido,
+   añadir tests SSRF y regresión antes de aceptarlo.
+7. Revisar caché de URLs firmadas: no reutilizar respuestas caducables mt/t. No registrar query tokens.
+8. Ejecutar tests focalizados, suites de series, uploader/HLS y regresión. Si falla una suite no
+   relacionada, clasificarla y continuar las suites independientes.
+9. Criterios de cierre: fixtures reproducibles; SSR legacy conservado; Quetzal meta resuelto; HLS
+   sin extensión reconocido explícitamente; redirects/SSRF bloqueados; secretos redactados; pruebas
+   focalizadas y regresión aprobadas. Separar pruebas offline de verificación real con yt-dlp/ffmpeg.
+
+C. FASE 1 — DESBLOQUEAR LOS 12 MÓDULOS
+1. Inspeccionar requirements.txt, versiones Python, estructura de tests y si ya existe workflow CI
+   en el HEAD actual. No asumir que el diagnóstico de Sección 126 sigue vigente sin verificarlo.
+2. Si no existe CI reproducible, crear un workflow mínimo en rama de trabajo que instale las
+   dependencias declaradas del proyecto y ejecute los 12 módulos BLOCKED (y las suites relevantes).
+   No añadir versiones arbitrarias ni secretos; respetar versiones/constraints del proyecto.
+3. Si requirements completo incluye dependencias opcionales pesadas o incompatibles con CI, identificar
+   extras reales y diseñar matriz/instalación por grupos sin editar requirements a ciegas.
+4. Ejecutar cada módulo individualmente y después el conjunto. Registrar versiones instaladas y
+   errores completos. Resolver incompatibilidades de imports/test harness si son reales, sin stubs.
+5. Si CI no puede instalar una dependencia por plataforma, probar una alternativa reproducible
+   compatible con el proyecto y documentar la limitación; no marcar el módulo como PASS.
+6. Criterios de cierre: los 12 módulos ejecutados con dependencias reales; resultados reproducibles
+   en CI/entorno equivalente; fallos corregidos o clasificados con causa; ninguna suite declarada
+   aprobada si no se ejecutó.
+
+D. REGRESIÓN Y CIERRE
+- Después de B y C, ejecutar la batería completa disponible, compileall, análisis estático y tests de
+  seguridad. Distinguir PASS/FAIL/BLOCKED/SKIP y conservar logs sin secretos.
+- Revisar diffs y buscar regresiones cruzadas entre SiteOption, uploader, HLS y handlers.
+- Actualizar porcentajes solo según criterios completados; no subirlos por cantidad de commits.
+- Registrar hashes reales de código y documento, y verificar readback del documento tras cada cambio.
+
+ÁRBOL DE CONTINGENCIAS
+- Quetzal meta devuelve claves distintas: guardar fixture redactado, adaptar parser tolerante con
+  validación de tipos y probar respuesta antigua/nueva; no asumir campos ausentes.
+- Quetzal devuelve no-source/404: continuar con el siguiente índice y luego fallback SSR/embeds.
+- Token caduca o playlist falla: no persistir URL firmada; volver a resolver meta por episodio y
+  medir comportamiento en test controlado. No inventar TTL ni reutilizar token.
+- Redirect sale de host permitido: bloquear ese candidato, registrar destino saneado y continuar con
+  otras fuentes válidas; nunca seguirlo automáticamente.
+- CDN nuevo: inspeccionar evidencia y validar DNS/IP/redirect; añadirlo solo si se demuestra que forma
+  parte legítima del flujo y se puede restringir de forma segura. Si no, bloquearlo.
+- HLS sin extensión no se detecta: usar stream_type explícito de SiteOption; no cambiar heurísticas
+  globales para cualquier URL.
+- FFmpeg recibe URL no validada: detener esa ruta, reforzar la validación antes de invocarlo y añadir
+  test de regresión.
+- Dependencia no instala: revisar Python/constraints/ruedas y separar extras; continuar con los lotes
+  independientes mientras se resuelve.
+- Test antiguo falla por texto/UI: determinar si es contrato intencional o regresión; actualizar test
+  solo si el cambio de interfaz está documentado y no elimina cobertura funcional.
+- Falla nueva fuera de alcance: aislarla, añadir evidencia y no mezclar refactor amplio; continuar con
+  trabajo independiente.
+- Conflicto SHA al actualizar este documento: volver a leer la versión actual, integrar cambios sin
+  sobrescribir aportes ajenos y actualizar con el SHA nuevo; nunca forzar ni reemplazar a ciegas.
+
+ESTADO DE PARTIDA (NO ALTERAR SIN NUEVA EVIDENCIA)
+- Fase 1: 92/100, abierta; 12 módulos pendientes de ejecución real con dependencias reales.
+- Fase 2 Lote 1: corrección reportada y commit f803d03...; pendiente cierre independiente formal.
+- Fase 2 Lote 2: investigación previa y evidencia real disponible en Secciones 95/97/126; implementación
+  todavía no completada.
+- Producción: sin deploy, reinicio ni cambios.
+- Próximo paso inmediato: Gemini debe ejecutar A y empezar B y C en paralelo cuando no compartan
+  archivos; si hay conflicto de archivos, priorizar B en sites/xiansear y C en CI/workflow. No esperar
+  una nueva orden para avanzar entre subtareas que cumplan los límites anteriores.
+
+============================================================================================

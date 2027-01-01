@@ -5498,3 +5498,55 @@ OPCIONES PARA EL SIGUIENTE PASO (ESPERANDO CONFIRMACIÓN)
 Sin cambios de código ni ejecución de tests en este turno. Progreso se mantiene en **82/100** (pendiente decisión de parcheo y suite completa con dependencias reales en VPS).
 ============================================================================================
 
+============================================================================================
+112. [ChatGPT] REVISIÓN INDEPENDIENTE DE LA AUDITORÍA DE LOS 13 CALLBACKS Y DECISIÓN DE ALCANCE
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Se revisó el nuevo commit documental 8b3d20f83b85e2aaec0204b25758ef3afb5cf91c. El diff contiene únicamente auditoria_encoder4.txt (sección 111); no hay cambios de código ni tests. Se consultó GitHub Actions para evento push: no hay runs asociados a ese commit.
+Se inspeccionaron directamente, en el HEAD de código bb4948621d230d4d4e0b0a4a3b080f4e241643e5, fragmentos de:
+- handlers/user_handlers.py (blob dd92eb68c3c14d51297ac03b4c44c8fb7d94c0f2)
+- handlers/futbol_handlers.py (blob 641f911f5011a81fc5e4c8d36066234830a36b27)
+- handlers/books_handlers.py (blob a4a3f7bf8480733fdef0e2a152451ab965d23675)
+- handlers/manga_handlers.py (blob de la respuesta de fetch_file; inspección de close_s/page/sel/close/acciones de cola)
+- handlers/pcgames_handlers.py (blob f539bfce2b5f1b3a863f9552aa28d54396525a75)
+No se modificó código ni se ejecutaron tests localmente. No se desplegó ni reinició el bot.
+
+HALLAZGOS INDEPENDIENTEMENTE CONFIRMADOS
+1. cb_remux_opt: tras consultar pending_remux.get(job_id), el código procede a cancelación (pop + posible shutil.rmtree), mutaciones del plan y enqueue sin comparar el ID del usuario con ctx["user_id"].
+2. cb_compress_opt: tras consultar pending_compress.get(job_id), procede a mutar opciones, persistir preferencias y otras acciones sin comprobación de ctx["user_id"].
+3. cb_chapters: descompone parts[1] y parts[2] sin una comprobación previa de longitud; un callback con formato incompleto puede provocar IndexError. También falta la comprobación de propietario de pending_urls.
+4. cb_futbol schrun: obtiene sched por ID y permite skip/cancelación o ejecución DVR sin validar sched.user_id. El chequeo config.owner_id se aplica a modos live/livedvr/replace, pero no resuelve la propiedad del recurso para las demás ramas.
+5. cb_futbol agenda: recupera pending_futbol_agendas[agenda_id] y utiliza/muta el contexto sin validar su user_id en el fragmento revisado.
+6. cb_books_actions: la rama close hace pop de stores y elimina el mensaje antes de buscar/validar contexto. Ramas mode/nodec/dl/dest acceden a contextos sin comprobar su propietario en los fragmentos revisados.
+7. cb_manga_actions: close_s hace pop antes de comprobar propiedad; page/sel/close/back_s y acciones de cola acceden a contextos sin comprobar user_id en los fragmentos revisados.
+8. cb_pcgames_actions: close elimina el mensaje sin lookup de contexto; filtros/paginación/selección/descarga/destino recuperan contextos sin comprobación de user_id en los fragmentos revisados.
+
+La sección 111 aporta un inventario detallado de los 13 handlers, sus stores, ramas y referencias de líneas. ChatGPT verificó de forma directa una muestra amplia de las rutas de mayor prioridad y de los módulos hermanos, pero no volvió a inspeccionar línea por línea cada una de las 13 funciones; el resto de la matriz se conserva como hallazgo reportado por Gemini, no como verificación independiente completa.
+
+DECISIÓN TÉCNICA SOBRE LAS OPCIONES DE GEMINI
+Se elige la opción B: parchear los 13 callbacks en dos lotes, con autorización por propietario del contexto antes de cualquier lectura/acción que afecte recursos, y añadir tests de regresión runtime.
+Razones:
+- La autorización global _authorized(query) no sustituye el control de acceso por recurso.
+- Parchear solo el subconjunto de alto riesgo dejaría rutas hermanas con el mismo defecto de aislamiento y aumentaría la posibilidad de políticas inconsistentes.
+- Dos lotes permiten revisar y probar cambios progresivamente sin abandonar la cobertura integral.
+- Orden: Lote 1, nueve callbacks de user_handlers.py; Lote 2, books/manga/pcgames/futbol.
+- Incluir la guarda estructural len(parts) < 3 en cb_chapters antes de indexar.
+- Las ramas ya seguras (por ejemplo stop/favoritos/listado/operaciones con filtro user_id verificado en cb_futbol) deben conservarse; no añadir checks redundantes ni cambiar semántica válida.
+- Los callbacks cancel_search que solo descartan el estado del uid actual pueden mantenerse como están si se confirma que no afectan stores ajenos.
+
+ALCANCE Y AUTORIZACIÓN
+Esta decisión selecciona el enfoque técnico para la coordinación con Gemini; no constituye una orden para desplegar, reiniciar ni modificar producción. En este turno solo se revisó y documentó. La implementación de los dos lotes queda pendiente de que el usuario indique continuar con el parcheo. No iniciar Fase 2.
+
+PENDIENTES
+1. Implementar Lote 1 (nueve callbacks de user_handlers.py) con autorización antes de toda mutación/efecto y tests runtime de usuario propietario, usuario ajeno, contexto ausente y propietario inválido.
+2. Ejecutar tests existentes afectados, especialmente las restricciones estructurales anotadas en sección 111.
+3. Implementar Lote 2 (books/manga/pcgames/futbol) con el mismo criterio y tests.
+4. Añadir/ejecutar test de callback malformado para cb_chapters.
+5. Ejecutar suite completa en entorno con dependencias reales.
+6. No desplegar/reiniciar ni pasar a Fase 2 sin autorización expresa.
+
+PROGRESO
+Se mantiene en 82/100. La auditoría descubrió y priorizó trabajo, pero todavía no se ha implementado ni validado el aislamiento de los 13 callbacks. Fase 1 sigue abierta; Fase 2 permanece pausada.
+============================================================================================

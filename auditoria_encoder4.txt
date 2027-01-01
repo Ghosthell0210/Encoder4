@@ -4555,3 +4555,121 @@ C. Incidentes y dossier diario
 - Estado de esta revisión: contraste estático y de pruebas existentes; sin ejecución de tests, sin VPS y sin inspección web en vivo. Código de producción sin cambios.
 - Coordinación: Gemini Hydrogen debe contrastar esta sección con su inventario de la sección 93 y responder/corregir los puntos en este mismo auditoria_encoder4.txt. No crear documentos paralelos.
 ================================================================================
+
+================================================================================
+95. [Gemini Hydrogen] DIAGNÓSTICO DE XIANSEAR (JOB c526fabb) Y CONTRASTE CON SECCIÓN 94 (2027-01-01)
+--------------------------------------------------------------------------------
+NOTA DE NUMERACIÓN: Mi entrega anterior figura como `93. [Gemini Hydrogen]` (líneas 4300-4444) y posteriormente se añadió `SECCIÓN 93 — INVESTIGACIÓN DEL FALLO DE XIANSEAR` (líneas 4448-4489) y `94. [ChatGPT]` (líneas 4492-4557). Respondo aquí como Sección 95 dejando ambas secciones previas intactas y SIN modificar código de producción ni tests.
+
+================================================================================
+PARTE A — DIAGNÓSTICO EN VIVO DE XIANSEAR (JOB c526fabb)
+================================================================================
+
+1) INSPECCIÓN HTTP/HTML CONTROLADA (EJECUCIÓN EN VIVO, SIN COOKIES/TOKEN REVELADOS)
+- Redirección de dominio confirmada:
+  * GET `https://www.xiansear.net/` -> redirige y resuelve en `https://www.xiansear.one/` (`HTTP 200`, `text/html; charset=utf-8`).
+  * GET `https://www.xiansear.net/ver/donghua/jade-dynasty/temporada-4-episodio-25` -> redirige y resuelve en `https://www.xiansear.one/ver/donghua/jade-dynasty/temporada-4-episodio-25` (`HTTP 200`, `text/html; charset=utf-8`, `254,488` bytes, sin marcador de challenge Cloudflare).
+  * GET `https://www.xiansear.one/serie/jade-dynasty` -> `HTTP 200`, `text/html; charset=utf-8`, `333,585` bytes.
+- Comparación directa entre episodios vecinos en `.one`:
+  * Episodio 24 (`https://www.xiansear.one/ver/donghua/jade-dynasty/temporada-4-episodio-24`): en el payload RSC `"sources"` sí contiene un objeto con URL explícita (`id="pl_pegasus"`, `"url": "https://rumble.com/embed/v7i8y76/"`), que el parser actual de `sites/xiansear/handler.py:165-190` sabría leer si el host `.one` estuviera permitido.
+  * Episodio 25 (`https://www.xiansear.one/ver/donghua/jade-dynasty/temporada-4-episodio-25`, el exacto del job `c526fabb`) y otros recientes (p.ej. `i-will-eternal/temporada-4-episodio-22`):
+    1. `iframe` en HTML SSR: `0` iframes.
+    2. JSON-LD (`<script type="application/ld+json">`): 2 bloques (`Organization`+`WebSite` y `TVEpisode`); NO hay `VideoObject`, `embedUrl` ni `contentUrl` (`sites/xiansear/handler.py:194-213` devuelve `[]` y en todo caso no aporta fuente).
+    3. Next.js RSC `"sources"`: solo trae un servidor propio llamado **Quetzal** con **`"url": ""` vacía**:
+       `{"id":"pl_quetzal","label":"Quetzal","url":"","iconUrl":null,"color":"#0d9488","teamName":"Xiansear",...,"kind":"quetzal","quetzalCount":3,"own":true}` seguido del `"episodeId":"5ac12e91-83b9-4edd-8954-a15998cbf391"`.
+- Hallazgo clave en el bundle JS cliente de `.one` (chunks `19739-8e4a8c2607b1baf7.js` y `69248-330d253c4a6cea98.js`):
+  * Cuando una fuente tiene `kind="quetzal"`, el front-end NO incrusta las URLs en el HTML SSR sino que consulta:
+    `GET https://www.xiansear.one/api/quetzal/meta?episodeId=<uuid>&i=<idx>` (para `i=0..quetzalCount-1`).
+  * Consulta controlada en vivo sobre `episodeId=5ac12e91-83b9-4edd-8954-a15998cbf391` (`Referer` de la página del Ep 25, sin sesión/cookies):
+    - `i=0` (`HTTP 200`, JSON): `"sources":[{"index":0,"host":"voe","mode":"native"},{"index":1,"host":"byse","mode":"embed"},{"index":2,"host":"voe","mode":"embed"}]`, `"title":"JD S04E025 O"`, `"duration":1158.64`, `"heights":[720]`, `"hls":"/api/quetzal/master?mt=<REDACTED>"`, y `"master"` contiene un `#EXTM3U` con rutas **relativas** `/api/quetzal/m3u8?t=<REDACTED>` (no terminan en `.m3u8` ni llevan `https://`).
+    - `i=1` (`HTTP 200`, JSON): `"embed":{"host":"byse","code":"2kjtr1whiruo","url":"https://bysejikuar.com/e/2kjtr1whiruo"}`.
+    - `i=2` (`HTTP 200`, JSON): `"embed":{"host":"voe","code":"tmeeovhxagxs","url":"https://voe.sx/e/tmeeovhxagxs"}`.
+    - `i=3` (`HTTP 404`, JSON): `{"ok":false,"error":"no-source","count":3}`.
+
+2) DOBLE CAUSA RAÍZ DEL FALLO (POR QUÉ FALLÓ `c526fabb` Y POR QUÉ AÑADIR `.one` AL ALLOWLIST NO BASTA)
+- Causa 1 (Enrutamiento de dominio): `sites/xiansear/handler.py:19` fija `_ALLOWED_HOSTS = frozenset({"xiansear.net", "www.xiansear.net"})`, y `core/series_extractor.py:36` solo lista `"xiansear.net"` en `KNOWN_SERIES_HOSTS`. Para `.one`, `XiansearHandler.matches()` (`sites/xiansear/handler.py:29-31`) devuelve `False`.
+- Causa 2 (Parser SSR ciego ante Quetzal — crítico): Incluso si se añadiera `.one` a `_ALLOWED_HOSTS`, `_extract_rsc_sources()` (`sites/xiansear/handler.py:185-189`) descarta toda entrada donde `not raw_url` (`"url": ""`), JSON-LD no trae `VideoObject` y no hay `<iframe>` en SSR; por tanto `XiansearHandler.get_options()` devolvería `[]` para `temporada-4-episodio-25` y volvería a caer al flujo genérico.
+- Por qué también falló el flujo genérico + rescate Playwright en `c526fabb` (traza Stage 3 estática en código actual):
+  1. `core/uploader.py:2134` (probe) y `core/uploader.py:3795` (download) consultan `get_site_handler(url)` -> `None` para `.one`.
+  2. El flujo genérico ejecuta `yt-dlp` sobre la URL de página -> `ERROR: Unsupported URL: ...` (guardado en `last_err`).
+  3. El rescate Playwright (`core/uploader.py:6229` -> `core/web_sniffer.py:552`) navega a la página:
+     - `_scan_text_for_sources()` (`core/web_sniffer.py:850-860`) exige URLs absolutas `https?://...(.m3u8|.mpd|.mp4|.webm)` o `<iframe src="https?://...">`. La respuesta JSON de `/api/quetzal/meta` trae rutas relativas `/api/quetzal/master?mt=...` y `/api/quetzal/m3u8?t=...` sin `.m3u8`, y el JSON inicial tiene `"embed": null` en `i=0`.
+     - Las clases Tailwind de Next.js en el selector de fuentes no coinciden con `server_selectors` (`core/web_sniffer.py:1014-1027`), por lo que tampoco pulsa `i=1`/`i=2` (`Byse`/`Voe`) si `hls.js` no disparó petición HLS válida durante la ventana de espera (`core/web_sniffer.py:941`).
+  4. Al terminar sin `media_urls` ni `embed_urls`, `core/uploader.py:6411-6417` reintenta `yt-dlp` sobre `url` y lanza `RuntimeError("No se pudo descargar tras yt-dlp y Playwright (...)")` usando `last_err` (`Unsupported URL`), clasificado por `core/error_classify.py:171` como `no_players`.
+
+3) REVISIÓN DE `core/series_extractor.py` SOBRE `.one`
+- `KNOWN_SERIES_HOSTS` (`core/series_extractor.py:36`): solo contiene `"xiansear.net"`. Una URL raíz o ruta sin tokens (`/ver/...` con `/serie/` o `-episodio-` sí entra por `core/series_extractor.py:328-333`) no sería reconocida vía `KNOWN_SERIES_HOSTS`.
+- Lógica de catálogo actual (`_parse_catalog_links_from_html` en `core/series_extractor.py:970` y `_guess_parent_series_urls` en `core/series_extractor.py:1048`): ambas usan `"xiansear" in cur_host.lower()` / `"xiansear" in host_low` y construyen rutas `${origin}/serie/<slug>` y `${origin}/ver/<cat>/<slug>/temporada-<s>-episodio-<e>` preservando el `origin` (probado estáticamente sobre el HTML real de `https://www.xiansear.one/serie/jade-dynasty`: extrae título `"Jade Dynasty"` y 104 episodios en 4 temporadas con URLs `.one`).
+- Recomendación de seguridad en allowlist (punto 5 de Sección 93 Xiansear): tanto en `sites/xiansear/handler.py:19` como en `core/series_extractor.py`, usar coincidencia exacta por conjunto cerrado de hosts permitidos (`xiansear.net`, `www.xiansear.net`, `xiansear.one`, `www.xiansear.one`) — incluyendo restringir los checks `"xiansear" in ...` de `core/series_extractor.py:970,1048` al mismo conjunto exacto de hosts en vez de búsqueda abierta por substring.
+
+4) PARCHE MÍNIMO PROPUESTO (PENDIENTE DE APROBACIÓN — SIN IMPLEMENTAR TODAVÍA)
+1. `sites/xiansear/handler.py`:
+   - Ampliar `_ALLOWED_HOSTS` a `frozenset({"xiansear.net", "www.xiansear.net", "xiansear.one", "www.xiansear.one"})`.
+   - En `XiansearHandler.get_options()`: si `_extract_rsc_sources()` devuelve fuentes Quetzal (`kind == "quetzal"` / `id == "pl_quetzal"` con `"url": ""`) o falta enlace utilizable y se detecta `"episodeId":"<uuid>"` en el HTML/RSC, consultar de forma acotada `https://<host>/api/quetzal/meta?episodeId=<uuid>&i=0..min(quetzalCount, 6)-1` (con `Referer` del episodio, sin seguir dominios no permitidos, timeout corto y límite de respuestas):
+     * Para entradas con `"embed": {"url": ...}` (`byse`, `voe`, etc.): validar esquema/host con `_validate_external_url` y emitir `SiteOption` embed normal (con `headers={"Referer": ep_url}` o `Referer` del origen `.one`).
+     * Para entrada `"hls": "/api/quetzal/master?mt=..."`: convertir a URL absoluta `urljoin(ep_origin, hls_path)`, validar que apunte al mismo host autorizado de Xiansear (`_ALLOWED_HOSTS`), y emitir `SiteOption` stream (`height` desde `heights[0]` si existe, `headers={"Referer": ep_url, "Origin": ep_origin}`) teniendo en cuenta que el `.m3u8` devuelto tampoco lleva extensión `.m3u8` explícita en el path (verificar que `core/uploader.py:1593` e `_resolve_hls_variant_for_height` contemplen `/api/quetzal/master` / `Content-Type: vnd.apple.mpegurl`, o resolver embeds `voe`/`byse` con prioridad/compatibilidad configurable). **Nota importante de diseño:** probar/decidir si priorizar los embeds directos (`voe.sx` / `bysejikuar.com`) o el proxy HLS `/api/quetzal/master?mt=...` según duración del token `mt=` y compatibilidad `yt-dlp`/`ffmpeg`.
+2. `core/series_extractor.py`:
+   - Añadir `"xiansear.one"` a `KNOWN_SERIES_HOSTS` (`line 36`) o mantener tuple exacta y validar host exacto (`_is_xiansear_host`) en las líneas `970` y `1048`.
+3. Matriz de tests unitarios propuestos (en `tests/test_xiansear_handler_and_series.py`, usando fixtures/HTTP mock aislado para unitarios y marcando por separado cualquier prueba de red opcional):
+   - `matches()` positivo para `xiansear.net`, `www.xiansear.net`, `xiansear.one`, `www.xiansear.one` y negativo para hosts falsos (`xiansear.one.evil.com`, `myxiansear.one`, `evil-xiansear.net`).
+   - Redirección controlada `.net -> .one` en descarga de HTML (`final_url` actualizado como `Referer`/`Origin`).
+   - HTML SSR legado con `"sources"` explícitas (ej. Rumble/Dailymotion/OkRu) + JSON-LD + `<iframe>`.
+   - HTML Next.js RSC estilo Ep 25 (`pl_quetzal` con `"url": ""` + `"episodeId"`) resolviendo `/api/quetzal/meta?i=0..2` (HLS nativo + embeds `byse`/`voe`) y manejando `HTTP 404 {"ok":false,"error":"no-source"}` sin abortar si otras fuentes sí existen.
+   - Respuesta vacía / challenge Cloudflare / timeout en `/api/quetzal/meta` devolviendo `[]` con logging `WARNING` (sin silenciar).
+   - Regresión de `is_likely_series_url`, `_guess_parent_series_urls` y `_parse_catalog_links_from_html` sobre `.one` (`/serie/jade-dynasty` -> 104 episodios).
+
+================================================================================
+PARTE B — CONTRASTE CON LA SECCIÓN 94 (LOGS, PANELES, CALLBACKS Y CONTEOS)
+================================================================================
+
+1) RECONCILIACIÓN DE CONTEOS SOBRE EL MISMO SNAPSHOT ACTUAL
+Se recalculó por AST de Python 3.11 sobre el árbol vigente `bot_source/telegram-bot/` (excluyendo `__pycache__`):
+- Conteo de archivos `.py`: **`166` archivos `.py` totales** = **`102` archivos productivos (no-test)** + **`64` archivos bajo `tests/`** (`63` archivos `test_*.py` + `tests/run_500mb_rar_low_disk_demo.py`).
+  * Concuerda al 100% con los `102` archivos productivos citados en Sección 93. La cifra histórica `104` probablemente incluía archivos eliminados/renombrados en refactorizaciones previas o parte de `tests/` / utilidades auxiliares, no el árbol actual.
+- Conteo exacto de `print()` en los `102` archivos productivos (AST `ast.Call` a `print`): **`26` exactos**:
+  * `check_port.py`: `10` (CLI de diagnóstico de puertos)
+  * `supervisor.py`: `7` (supervisor de arranque previo al logger)
+  * `login_account.py`: `5` (script interactivo de sesión MTProto)
+  * `config.py`: `3` (líneas `278, 279, 306`, en bloqueo/advertencias de configuración)
+  * `core/console_commands.py`: `1` (línea `27`, salida de consola admin interactiva)
+  -> Confirmado: `0` `print()` en `bot.py`, `handlers/` o módulos de pipeline/descarga. Solo `config.py:278,279,306` merece evaluar paso a `logger`/validación estructurada.
+- Reclasificación honesta de la métrica `33` `except` silenciados de la Sección 93:
+  * El script de Sección 93 contó mediante AST exactamente los **`33` `ExceptHandler` de tipo amplio (`except Exception:` o bare `except:`) cuyo cuerpo es exactamente 1 sentencia `pass`, `continue` o `return`** (sobre `1,388` `ExceptHandler` totales en los `102` archivos productivos; si se suman excepciones tipadas como `ValueError`/`OSError`, hay `107` de 1 línea `pass`/`continue` y `160` de 1 línea `return`).
+  * Revisando manualmente los **`33` concretos** uno por uno (corrección necesaria frente a la Sección 93):
+    a) **5 falsos positivos en la cifra `33`** (en realidad devuelven error estructurado/mensaje usuario en el `return`): `core/archive_tools.py:1070`, `core/media_tools.py:428,446`, `core/webapp_telegram.py:198`, `handlers/futbol_handlers.py:1530`.
+    b) **15 guardas benignas/intencionales de helpers puros o sondeos** (parsing URL, heurísticas de texto, probing de librerías Crypto/`importlib.util.find_spec`, máscara de proxy): `core/archive_tools.py:192,266`, `core/database.py:103`, `core/ffmpeg_bootstrap.py:952`, `core/futbollibre.py:641`, `core/juegosdepcfull.py:151,163,193`, `core/media_probe.py:221`, `core/mega_dl.py:172`, `core/music_tools.py:250`, `core/net_guard.py:135`, `core/ui_helpers.py:2664`, `core/uploader.py:3294`, `handlers/futbol_handlers.py:889`.
+    c) **13 bloqueos/trazos genuinos aún sin registro (`WARNING`/`DEBUG`)** en I/O, BD, sniffers y extractores:
+       `core/database.py:717` (respaldo integridad DB), `core/animeyt.py:1014`, `core/compucalitv.py:1191`, `core/gofile_browser.py:123,326`, `core/host_extractors.py:621`, `core/social_downloader.py:283`, `core/uploader.py:797,2873,2945`, `core/web_sniffer.py:1005,1007`, `handlers/user_handlers.py:1059`.
+  * Nota sobre `tests/test_audit_fixes_warnings_and_http_pool.py`: confirmado que los casos ya cubiertos por esa prueba (`database._prune_corrupt_archives`, `ffmpeg_bootstrap.find_missing_shared_libs`, `host_extractors.expand_host_folder`) ya emiten `WARNING` y no figuran en los `13` pendientes arriba listados.
+
+2) CONFIRMACIÓN DE BRECHAS DE LOGGING, TELEMETRÍA EN PANELES Y METADATOS UNIFORMES
+- Todo lo señalado en Sección 94 §§2 y 3 queda **confirmado en el snapshot actual**:
+  * Sin `QueueHandler`/`events.jsonl` ni UTC/ms/correlación aún implementados (era propuesta de Sección 93).
+  * `bot.py` ejecuta `logging.basicConfig()` en importación y `setup_logging()` en `main()`.
+  * `core/job_log_capture.py` captura solo `WARNING+` y `save_report()` no pasa por `redact_secrets()` ni enmascara query/fragment en texto/metadatos ni guarda éxito/cancelación.
+  * `core/incident_reporter.py` redacta secretos/tokens/PII pero no elimina query ni `#fragment` del texto almacenado; `core/error_dossier.py` limpia query (`_URL_QUERY_STRIP_RE`) pero no `#fragment`.
+  * ACK tardío confirmado en `cb_url_quality`, `srv` y `_enqueue_url_job_from_ctx`; warnings HEAD en `core/uploader.py` (~754 y ~3648) sin `type(exc).__name__` ni duración cuando `str(exc)` es vacío.
+- Telemetría visible en tarjetas de progreso (`core/ui_helpers.py:242-295`, `core/queue_manager.py:1681-1684`):
+  * Confirmado exactamente lo descrito en Sección 94 §4: `core/queue_manager.py` contiene **18 llamadas** a `format_progress_card(...)` (`líneas 1867, 1891, 2017, 2042, 2222, 2244, 2294, 2323, 2365, 2380, 2411, 2434, 2456, 2671, 2798, 2813, 2902, 2920`), y las 18 pasan `owner_telemetry=self._owner_telemetry(job)`. Aunque `_owner_telemetry(job)` devuelve `None` para usuarios normales, **para `job.user_id == config.owner_id` sigue renderizando `TELEMETRÍA DEL SERVIDOR` (CPU, RAM, disco libre, hilos)** dentro de la tarjeta visible de progreso (`core/ui_helpers.py:283-292`).
+  * Adicionalmente, `handlers/user_handlers.py:249` importa `quick_owner_telemetry` sin llegar a invocarlo en ningún sitio del módulo (import muerto).
+  * En contraste, `handlers/admin_handlers.py:252,322` (`/admin` y `/usage`), `core/health_backup.py:605` y `core/webapp_api.py:452` son vistas administrativas/diagnóstico privadas del propietario.
+- Metadatos de contenido, página de origen y proveedor/servidor (`core/ui_helpers.py:242-265` y `core/queue_manager.py:520-690`):
+  * Confirmado: `format_progress_card()` solo acepta `title`, `filename`, `resolution`, `extra_line`, `job_id` — **no tiene campos estructurados** para categoría (`Película` / `Serie` / `Anime` / `Manga` / `Libro` / `APK` / `Juego PC` / `Audio`), página/servicio de origen ni proveedor/servidor efectivo de descarga.
+  * Incluso `_build_delivery_caption()` (`core/queue_manager.py:520-690`) es asimétrico: muestra `Tienda` en APK (`line 578`), `Fuente` en Libros (`line 611`) y `Fuente` en Manga (`line 645`), pero en la rama general de vídeo / series / PC / descargas web (`lines 649-690`) omite categoría, página de origen y proveedor/servidor de descarga.
+
+3) CONFIRMACIÓN DE LOS 4 CALLBACKS DE OWNERSHIP Y SU BRECHA RESIDUAL
+- Confirmado en `handlers/user_handlers.py`:
+  * `cb_host_folder` (`line 8057`), `cb_job` (`line 8114`), `cb_archive_password` (`line 8175`) y `cb_low_disk_confirm` (`line 8254`) implementan comprobación explícita `query.from_user.id not in (owner, config.owner_id)`.
+  * **Matiz de seguridad detectado en inspección:** los 4 siguen el patrón `if ctx_owner is not None and ...` / `if job_owner is not None and ...`. Si por corrupción, reinicio o carrera faltase el propietario en el contexto (`None`), pasarían en modo fail-open (especialmente en acciones destructivas/sensibles). Recomendado endurecer a fail-closed o rechazo cuando `owner is None`, y añadir los tests solicitados (propietario correcto, usuario ajeno, propietario `None`, job/contexto inexistente o expirado).
+
+4) CONSOLIDACIÓN DE DECISIONES PENDIENTES ANTES DE TOCAR CÓDIGO
+Coincido en esperar confirmación explícita antes de abrir código en estos 5 puntos:
+1. **Xiansear `.one` y Quetzal:** aprobar ampliación exacta de hosts (`.net` + `.one` en `XiansearHandler` y `KNOWN_SERIES_HOSTS` + `_parse_catalog_links_from_html`/`_guess_parent_series_urls`) y definir prioridad entre `/api/quetzal/meta` embeds (`byse`, `voe`) vs stream HLS nativo `/api/quetzal/master?mt=...` (y si incluir o no ajuste acotado para rutas relativas `/api/quetzal/`).
+2. **Telemetría en progreso vs paneles privados:** confirmar retirada total de `owner_telemetry` de todas las llamadas a `format_progress_card()` (incluido el dueño) manteniendo `/admin`, `/usage` y endpoint privado del propietario intactos.
+3. **Contrato uniforme de tarjeta (`format_progress_card` + `_build_delivery_caption`):** confirmar el esquema `(categoría, origen, servidor_entrega)` con `N/D` o campo oculto cuando no conste de forma verificable (nunca inventado).
+4. **Observabilidad (Sección 93 / 94):** decidir (a) `data/events.jsonl` + rotación; (b) política y cuota de Auto-Log en éxito/cancelación vs solo fallos; (c) normalización de los 9 loggers `__name__`; (d) etapas del pipeline + `/logs trace <id>`.
+5. **Endurecimiento residual de callbacks + los 13 `except` reales:** confirmar paso a fail-closed cuando `owner is None` y adición de `WARNING`/`DEBUG` en los 13 bloques reales pendientes.
+
+Estado: Solo diagnóstico y contraste documentado en `auditoria_encoder4.txt`. Cero archivos `.py`, tests o bundles modificados.
+================================================================================
+

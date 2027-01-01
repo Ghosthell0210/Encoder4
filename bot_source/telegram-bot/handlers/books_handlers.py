@@ -26,6 +26,7 @@ from core.books_search import (
 from core.database import make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import CompressionJob
+from handlers.callback_auth import authorize_callback_owner
 
 logger = logging.getLogger("hydrocompress.books_handlers")
 
@@ -567,9 +568,27 @@ def register_books_handlers(
             return
 
         if action == "close":
-            if len(parts) >= 3:
-                pending_books_searches.pop(parts[2], None)
-                pending_books_details.pop(parts[2], None)
+            if len(parts) < 3:
+                await _safe_answer_cb(query, "Panel expirado.", show_alert=True)
+                return
+            token = parts[2]
+            s_ctx = pending_books_searches.get(token)
+            d_ctx = pending_books_details.get(token)
+            bot_owner = getattr(config, "owner_id", None)
+            if s_ctx is None and d_ctx is None:
+                await _safe_answer_cb(query, "Panel expirado.", show_alert=True)
+                return
+            for ctx_obj in (s_ctx, d_ctx):
+                if ctx_obj is not None and not await authorize_callback_owner(
+                    query,
+                    resource_owner_id=ctx_obj.get("user_id"),
+                    bot_owner_id=bot_owner,
+                    resource_exists=True,
+                    unauthorized_message="No tienes permiso para cerrar este panel.",
+                ):
+                    return
+            pending_books_searches.pop(token, None)
+            pending_books_details.pop(token, None)
             try:
                 await query.message.delete()
             except Exception as exc:
@@ -586,8 +605,14 @@ def register_books_handlers(
                 await _safe_answer_cb(query, "Modo no soportado", show_alert=True)
                 return
             s_ctx = pending_books_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /libros de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /libros de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             if s_ctx.get("mode") == new_mode:
                 await _safe_answer_cb(query)
@@ -623,8 +648,14 @@ def register_books_handlers(
             search_id = parts[2]
             flt_val = parts[3] if parts[3] in {"all", "free_dl"} else "all"
             s_ctx = pending_books_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /libros de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /libros de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             s_ctx["filter"] = flt_val
             s_ctx["page"] = 0
@@ -647,8 +678,14 @@ def register_books_handlers(
                 await _safe_answer_cb(query, "Página inválida", show_alert=True)
                 return
             s_ctx = pending_books_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /libros de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /libros de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             s_ctx["page"] = target_page
             cur_mode = s_ctx.get("mode") or "all"
@@ -666,8 +703,14 @@ def register_books_handlers(
                 return
             search_id = parts[2]
             s_ctx = pending_books_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Resultados expirados. Usa /libros de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Resultados expirados. Usa /libros de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             cur_mode = s_ctx.get("mode") or "all"
             cur_page = int(s_ctx.get("page") or 0)
@@ -690,7 +733,16 @@ def register_books_handlers(
                 await _safe_answer_cb(query, "Índice inválido", show_alert=True)
                 return
             s_ctx = pending_books_searches.get(search_id)
-            if not s_ctx or idx < 0 or idx >= len(s_ctx["results"]):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Libro no encontrado o expirado. Usa /libros de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
+                return
+            if idx < 0 or idx >= len(s_ctx["results"]):
                 await _safe_answer_cb(query, "Libro no encontrado o expirado. Usa /libros de nuevo.", show_alert=True)
                 return
 
@@ -724,8 +776,14 @@ def register_books_handlers(
                 return
             details_id = parts[2]
             d_ctx = pending_books_details.get(details_id)
-            if not d_ctx:
-                await _safe_answer_cb(query, "Ficha expirada.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Ficha expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta ficha.",
+            ):
                 return
             book = d_ctx["book"]
             caption = format_book_ficha_caption(book)
@@ -745,7 +803,16 @@ def register_books_handlers(
                 await _safe_answer_cb(query, "Opción inválida", show_alert=True)
                 return
             d_ctx = pending_books_details.get(details_id)
-            if not d_ctx or link_idx < 0 or link_idx >= len(d_ctx["book"].links):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Opción de descarga expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta ficha.",
+            ):
+                return
+            if link_idx < 0 or link_idx >= len(d_ctx["book"].links):
                 await _safe_answer_cb(query, "Opción de descarga expirada.", show_alert=True)
                 return
             book = d_ctx["book"]
@@ -776,7 +843,16 @@ def register_books_handlers(
                 return
             dest = parts[4]
             d_ctx = pending_books_details.get(details_id)
-            if not d_ctx or link_idx < 0 or link_idx >= len(d_ctx["book"].links):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Sesión de descarga expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta descarga.",
+            ):
+                return
+            if link_idx < 0 or link_idx >= len(d_ctx["book"].links):
                 await _safe_answer_cb(query, "Sesión de descarga expirada.", show_alert=True)
                 return
             if queue_mgr is None:

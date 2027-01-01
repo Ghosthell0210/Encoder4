@@ -4807,8 +4807,14 @@ def register_user_handlers(
             return
         action, search_id = parts[1], parts[2]
         ctx = pending_unified_searches.get(search_id)
-        if not ctx:
-            await query.answer("Búsqueda expirada. Usa /buscar de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Búsqueda expirada. Usa /buscar de nuevo.",
+            unauthorized_message="No tienes permiso para usar esta búsqueda.",
+        ):
             return
         if action == "noop":
             await query.answer()
@@ -4880,8 +4886,14 @@ def register_user_handlers(
             return
         action, search_id = parts[1], parts[2]
         ctx = pending_anime_searches.get(search_id)
-        if not ctx:
-            await query.answer("Búsqueda expirada. Usa /anime de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Búsqueda expirada. Usa /anime de nuevo.",
+            unauthorized_message="No tienes permiso para usar esta búsqueda.",
+        ):
             return
         if action == "noop":
             await query.answer()
@@ -5047,8 +5059,14 @@ def register_user_handlers(
         # Acciones sobre la lista de búsqueda
         if action in {"flt", "pg", "pick", "cancel"}:
             s_ctx = pending_apk_searches.get(key_id)
-            if not s_ctx:
-                await query.answer("Búsqueda APK expirada. Usa /apk de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=config.owner_id,
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda APK expirada. Usa /apk de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda APK.",
+            ):
                 return
             if action == "cancel":
                 pending_apk_searches.pop(key_id, None)
@@ -5105,8 +5123,14 @@ def register_user_handlers(
 
         # Acciones sobre ficha APK y selector de versiones
         d_ctx = pending_apk_details.get(key_id)
-        if not d_ctx:
-            await query.answer("Ficha APK expirada. Usa /apk de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(d_ctx),
+            expired_message="Ficha APK expirada. Usa /apk de nuevo.",
+            unauthorized_message="No tienes permiso para gestionar esta ficha APK.",
+        ):
             return
         details: ApkAppDetails = d_ctx["details"]
         search_id = str(d_ctx.get("search_id") or "")
@@ -5118,8 +5142,14 @@ def register_user_handlers(
             return
         if action == "backsrc":
             s_ctx = pending_apk_searches.get(search_id)
-            if not s_ctx:
-                await query.answer("Lista de resultados expirada.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=config.owner_id,
+                resource_exists=bool(s_ctx),
+                expired_message="Lista de resultados expirada.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda APK.",
+            ):
                 return
             pending_apk_details.pop(key_id, None)
             sum_txt = _format_apk_search_summary(
@@ -5524,8 +5554,14 @@ def register_user_handlers(
             return
         _, action, job_id = parts
         ctx = pending_compress.get(job_id)
-        if not ctx:
-            await query.answer("Esta sesión de opciones expiró.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Esta sesión de opciones expiró.",
+            unauthorized_message="No tienes permiso para gestionar esta sesión.",
+        ):
             return
 
         opts: CompressionOptions = ctx["options"]
@@ -5695,8 +5731,14 @@ def register_user_handlers(
         action = parts[1]
         job_id = parts[2]
         ctx = pending_remux.get(job_id)
-        if not ctx:
-            await query.answer("Esta sesión de remux expiró.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Esta sesión de remux expiró.",
+            unauthorized_message="No tienes permiso para gestionar este remux.",
+        ):
             return
 
         info = ctx["info"]
@@ -5823,8 +5865,14 @@ def register_user_handlers(
         action = parts[1]
         job_id = parts[2]
         ctx = pending_urls.get(job_id)
-        if not ctx:
-            await query.answer("Enlace expirado.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Enlace expirado.",
+            unauthorized_message="No tienes permiso para gestionar este enlace.",
+        ):
             return
         if action == "cancel":
             pending_urls.pop(job_id, None)
@@ -6120,8 +6168,14 @@ def register_user_handlers(
         action = parts[1]
         job_id = parts[2]
         ctx = pending_urls.get(job_id)
-        if not ctx:
-            await query.answer("Enlace expirado.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Enlace expirado.",
+            unauthorized_message="No tienes permiso para gestionar este enlace.",
+        ):
             return
         if action == "cancel":
             pending_urls.pop(job_id, None)
@@ -6379,10 +6433,19 @@ def register_user_handlers(
         if not await _authorized(query):
             return
         parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            await query.answer("Datos inválidos.", show_alert=True)
+            return
         action, job_id = parts[1], parts[2]
         ctx = pending_urls.get(job_id)
-        if not ctx:
-            await query.answer("Lista de capítulos expirada.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Lista de capítulos expirada.",
+            unauthorized_message="No tienes permiso para gestionar estos capítulos.",
+        ):
             return
         chapters: list[DetectedChapter] = ctx.get("chapters") or []
         if action == "list":
@@ -6448,8 +6511,14 @@ def register_user_handlers(
         action = parts[1]
         job_id = parts[2]
         ctx = pending_series.get(job_id)
-        if not ctx:
-            await query.answer("Catálogo de serie expirado. Envía el enlace nuevamente.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Catálogo de serie expirado. Envía el enlace nuevamente.",
+            unauthorized_message="No tienes permiso para gestionar esta serie.",
+        ):
             return
         ctx["panel_message"] = query.message
         catalog: SeriesCatalog = ctx["catalog"]

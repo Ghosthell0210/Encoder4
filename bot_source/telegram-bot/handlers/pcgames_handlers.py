@@ -46,6 +46,7 @@ from core.juegosdepcfull import (
 )
 from core.link_checker import filter_available_download_options
 from core.queue_manager import CompressionJob
+from handlers.callback_auth import authorize_callback_owner
 
 logger = logging.getLogger("hydrocompress.pcgames_handlers")
 
@@ -675,6 +676,27 @@ def register_pcgames_handlers(
             return
 
         if action == "close":
+            if len(parts) < 3:
+                await _safe_answer_cb(query, "Panel expirado.", show_alert=True)
+                return
+            token = parts[2]
+            s_ctx = pending_pcgames_searches.get(token)
+            d_ctx = pending_pcgames_details.get(token)
+            bot_owner = getattr(config, "owner_id", None)
+            if s_ctx is None and d_ctx is None:
+                await _safe_answer_cb(query, "Panel expirado.", show_alert=True)
+                return
+            for ctx_obj in (s_ctx, d_ctx):
+                if ctx_obj is not None and not await authorize_callback_owner(
+                    query,
+                    resource_owner_id=ctx_obj.get("user_id"),
+                    bot_owner_id=bot_owner,
+                    resource_exists=True,
+                    unauthorized_message="No tienes permiso para cerrar este panel.",
+                ):
+                    return
+            pending_pcgames_searches.pop(token, None)
+            pending_pcgames_details.pop(token, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
             await _safe_answer_cb(query)
@@ -687,8 +709,14 @@ def register_pcgames_handlers(
             search_id = parts[2]
             flt_val = parts[3] if parts[3] in {"all", "gamezfull", "dodi", "juegosdepcfull"} else "all"
             s_ctx = pending_pcgames_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /pcgames de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /pcgames de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             s_ctx["filter"] = flt_val
             s_ctx["page"] = 0
@@ -710,8 +738,14 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Página inválida", show_alert=True)
                 return
             s_ctx = pending_pcgames_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /pcgames de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /pcgames de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             s_ctx["page"] = target_page
             cur_flt = str(s_ctx.get("filter") or "all")
@@ -728,8 +762,14 @@ def register_pcgames_handlers(
                 return
             search_id = parts[2]
             s_ctx = pending_pcgames_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Resultados expirados. Usa /pcgames de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Resultados expirados. Usa /pcgames de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             results = s_ctx["results"]
             cur_page = int(s_ctx.get("page") or 0)
@@ -751,7 +791,16 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Índice inválido", show_alert=True)
                 return
             s_ctx = pending_pcgames_searches.get(search_id)
-            if not s_ctx or idx < 0 or idx >= len(s_ctx["results"]):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Juego no encontrado o expirado. Usa /pcgames de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
+                return
+            if idx < 0 or idx >= len(s_ctx["results"]):
                 await _safe_answer_cb(query, "Juego no encontrado o expirado. Usa /pcgames de nuevo.", show_alert=True)
                 return
 
@@ -789,8 +838,14 @@ def register_pcgames_handlers(
                 return
             details_id = parts[2]
             d_ctx = pending_pcgames_details.get(details_id)
-            if not d_ctx:
-                await _safe_answer_cb(query, "Ficha expirada.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Ficha expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta ficha.",
+            ):
                 return
             details = d_ctx["details"]
             caption = format_pcgames_ficha_caption(details)
@@ -815,7 +870,16 @@ def register_pcgames_handlers(
                 await _safe_answer_cb(query, "Opción inválida", show_alert=True)
                 return
             d_ctx = pending_pcgames_details.get(details_id)
-            if not d_ctx or opt_idx < 0 or opt_idx >= len(d_ctx["details"].downloads):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Opción de descarga expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta ficha.",
+            ):
+                return
+            if opt_idx < 0 or opt_idx >= len(d_ctx["details"].downloads):
                 await _safe_answer_cb(query, "Opción de descarga expirada.", show_alert=True)
                 return
 
@@ -845,7 +909,16 @@ def register_pcgames_handlers(
                 return
             dest = parts[4]
             d_ctx = pending_pcgames_details.get(details_id)
-            if not d_ctx or opt_idx < 0 or opt_idx >= len(d_ctx["details"].downloads):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(d_ctx),
+                expired_message="Sesión de descarga expirada.",
+                unauthorized_message="No tienes permiso para gestionar esta descarga.",
+            ):
+                return
+            if opt_idx < 0 or opt_idx >= len(d_ctx["details"].downloads):
                 await _safe_answer_cb(query, "Sesión de descarga expirada.", show_alert=True)
                 return
 

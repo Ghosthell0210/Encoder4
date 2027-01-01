@@ -19,6 +19,7 @@ from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardM
 from core.database import make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import CompressionJob
+from handlers.callback_auth import authorize_callback_owner
 from core.olympus_manga import (
     fetch_olympus_chapter_images,
     fetch_olympus_manga,
@@ -993,8 +994,21 @@ def register_manga_handlers(
             return
 
         if action == "close_s":
-            if len(parts) >= 3:
-                pending_manga_searches.pop(parts[2], None)
+            if len(parts) < 3:
+                await _safe_answer_cb(query, "Búsqueda expirada. Usa /manga de nuevo.", show_alert=True)
+                return
+            search_id = parts[2]
+            s_ctx = pending_manga_searches.get(search_id)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /manga de nuevo.",
+                unauthorized_message="No tienes permiso para cerrar esta búsqueda.",
+            ):
+                return
+            pending_manga_searches.pop(search_id, None)
             await _safe_edit_panel(query.message, "❌ Búsqueda de manga cerrada.")
             await _safe_answer_cb(query)
             return
@@ -1006,8 +1020,14 @@ def register_manga_handlers(
             search_id = parts[2]
             pg = int(parts[3])
             s_ctx = pending_manga_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Búsqueda expirada. Usa /manga de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Búsqueda expirada. Usa /manga de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             s_ctx["page"] = pg
             txt = _format_manga_search_summary(s_ctx["query"], s_ctx["results"], page=pg)
@@ -1023,7 +1043,16 @@ def register_manga_handlers(
             search_id = parts[2]
             idx = int(parts[3])
             s_ctx = pending_manga_searches.get(search_id)
-            if not s_ctx or idx < 0 or idx >= len(s_ctx["results"]):
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Obra expirada. Usa /manga de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
+                return
+            if idx < 0 or idx >= len(s_ctx["results"]):
                 await _safe_answer_cb(query, "Obra expirada. Usa /manga de nuevo.", show_alert=True)
                 return
             chosen: SubmanhwaSearchResult = s_ctx["results"][idx]
@@ -1045,8 +1074,14 @@ def register_manga_handlers(
 
         details_id = parts[2]
         d_ctx = pending_manga_details.get(details_id)
-        if not d_ctx:
-            await _safe_answer_cb(query, "Ficha expirada. Busca o pega el enlace de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=d_ctx.get("user_id") if d_ctx else None,
+            bot_owner_id=getattr(config, "owner_id", None),
+            resource_exists=bool(d_ctx),
+            expired_message="Ficha expirada. Busca o pega el enlace de nuevo.",
+            unauthorized_message="No tienes permiso para gestionar esta ficha.",
+        ):
             return
 
         manga: SubmanhwaManga = d_ctx["manga"]
@@ -1065,8 +1100,14 @@ def register_manga_handlers(
         if action == "back_s":
             search_id = str(d_ctx.get("search_id") or "")
             s_ctx = pending_manga_searches.get(search_id)
-            if not s_ctx:
-                await _safe_answer_cb(query, "Resultados expirados. Usa /manga de nuevo.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=s_ctx.get("user_id") if s_ctx else None,
+                bot_owner_id=getattr(config, "owner_id", None),
+                resource_exists=bool(s_ctx),
+                expired_message="Resultados expirados. Usa /manga de nuevo.",
+                unauthorized_message="No tienes permiso para usar esta búsqueda.",
+            ):
                 return
             pg = int(s_ctx.get("page") or 0)
             txt = _format_manga_search_summary(s_ctx["query"], s_ctx["results"], page=pg)

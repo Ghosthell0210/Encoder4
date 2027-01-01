@@ -490,7 +490,9 @@ class TestBooksSearchAndHandlers(unittest.TestCase):
     def test_pagination_5_per_page_ficha_and_queue_enqueue(self) -> None:
         fake_app = _FakeApp()
         fake_q = _FakeQueueMgr()
-        books_handlers.register_books_handlers(fake_app, queue_mgr=fake_q)
+        books_handlers.register_books_handlers(
+            fake_app, config=types.SimpleNamespace(owner_id=999), queue_mgr=fake_q
+        )
 
         cmd_libros_fn = next(fn for (_flt, fn) in fake_app.message_handlers if getattr(_flt[0], "val", None) == ["libros", "libro"])
         text_input_fn = next(fn for ((flt, grp), fn) in fake_app.message_handlers if grp == -1)

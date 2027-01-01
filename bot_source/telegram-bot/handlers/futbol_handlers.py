@@ -54,6 +54,7 @@ from core.rtmp_streamer import (
     mask_url_credentials,
     sanitize_rtmp_credentials,
 )
+from handlers.callback_auth import authorize_callback_owner
 
 logger = logging.getLogger("hydrocompress.futbol_handlers")
 
@@ -2696,6 +2697,16 @@ def register_futbol_handlers(
             return
 
         if action == "close":
+            ctx = pending_futbol_agendas.get(agenda_id)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=ctx.get("user_id") if ctx else None,
+                bot_owner_id=config.owner_id,
+                resource_exists=bool(ctx),
+                expired_message="Agenda expirada. Ejecuta /futbol de nuevo.",
+                unauthorized_message="No tienes permiso para cerrar esta agenda.",
+            ):
+                return
             pending_futbol_agendas.pop(agenda_id, None)
             await _safe_edit_html(query.message, "✅ Panel de Fútbol Libre cerrado.")
             await _safe_answer_cb(query)
@@ -2705,8 +2716,14 @@ def register_futbol_handlers(
             sched_id = parts[2]
             run_mode = parts[3]
             sched = await db.get_futbol_schedule(sched_id)
-            if sched is None:
-                await _safe_answer_cb(query, "Programación no encontrada o ya eliminada.", show_alert=True)
+            if not await authorize_callback_owner(
+                query,
+                resource_owner_id=getattr(sched, "user_id", None) if sched is not None else None,
+                bot_owner_id=config.owner_id,
+                resource_exists=sched is not None,
+                expired_message="Programación no encontrada o ya eliminada.",
+                unauthorized_message="Solo el dueño o quien programó este aviso puede gestionarlo.",
+            ):
                 return
             assert query.from_user is not None
             is_owner = query.from_user.id == config.owner_id
@@ -2801,8 +2818,14 @@ def register_futbol_handlers(
             return
 
         ctx = pending_futbol_agendas.get(agenda_id)
-        if not ctx:
-            await _safe_answer_cb(query, "Agenda expirada. Ejecuta /futbol de nuevo.", show_alert=True)
+        if not await authorize_callback_owner(
+            query,
+            resource_owner_id=ctx.get("user_id") if ctx else None,
+            bot_owner_id=config.owner_id,
+            resource_exists=bool(ctx),
+            expired_message="Agenda expirada. Ejecuta /futbol de nuevo.",
+            unauthorized_message="No tienes permiso para usar esta agenda.",
+        ):
             return
 
         rtmp_ready = await _is_rtmp_ready(query.from_user.id)

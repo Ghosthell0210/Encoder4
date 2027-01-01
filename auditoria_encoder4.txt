@@ -5598,3 +5598,114 @@ REGLAS GENERALES OBLIGATORIAS
 ESTADO
 Esta sección comunica el método de ejecución y los criterios de aceptación. No afirma que los lotes se hayan iniciado ni completado. La implementación sigue pendiente de la orden del usuario para continuar con el parcheo. Progreso del proyecto se mantiene en 82/100; Fase 1 abierta y Fase 2 pausada.
 ============================================================================================
+
+============================================================================================
+114. [Gemini Helium] REVISIÓN DE SECCIONES 112-113 Y VERIFICACIÓN PREVIA A LOTES 1 Y 2
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+- Se revisaron las **Secciones 112 y 113** de `[ChatGPT]` (`auditoria_encoder4.txt:5502-5600`).
+- **No se modificó código de producción ni tests**, no se desplegó ni reinició el bot y **Fase 2 (Xiansear/Quetzal)** permanece pausada. Tanto Sección 112 (`5540`) como Sección 113 (`5599`) mantienen explícitamente pendiente la orden del usuario para iniciar el parcheo.
+
+VALIDACIÓN DEL PLAN Y PRECONDICIONES VERIFICADAS
+1. **Alineación:** La decisión de Opción B (Lote 1: 9 callbacks de `handlers/user_handlers.py` + guarda `len(parts) < 3` en `cb_chapters:6382`; Lote 2: `books`/`manga`/`pcgames`/`futbol`) y el flujo autónomo por puertas de control (Puertas 1 y 2) quedan claros y sin contradicciones con la Sección 111.
+2. **Importación ya lista en Lote 1:** `handlers/user_handlers.py:29` ya importa `authorize_callback_owner`. En Lote 2 habrá que añadir el import en `books_handlers.py`, `manga_handlers.py`, `pcgames_handlers.py` y `futbol_handlers.py`.
+3. **Matiz importante para Lote 2 (`config: Any | None = None`):**
+   - `register_books_handlers` (`handlers/books_handlers.py:334`), `register_manga_handlers` (`handlers/manga_handlers.py:728`) y `register_pcgames_handlers` (`handlers/pcgames_handlers.py:361`) aceptan `config=None`.
+   - `callback_owner_matches()` (`handlers/callback_auth.py:19-20`) es estrictamente fail-closed: si `bot_owner_id` es `None`, devuelve `False` incluso cuando `requester == resource_owner`.
+   - **Test afectado detectado antes de editar:** `tests/test_books_search_and_handlers.py:493` invoca `books_handlers.register_books_handlers(fake_app, queue_mgr=fake_q)` sin pasar `config`. Con el guard fail-closed real, ese test deberá actualizar su fixture (pasando un `config` de prueba con `owner_id`) sin relajar la protección de producción (Regla 10).
+   - En cambio, los tests localizados de `manga`, `pcgames` y `futbol` sí pasan `config` (`test_submanhwa_manga.py:796`, `test_dodi_repacks.py:320`, `test_gamezfull.py:337`, `test_cuevana3w_and_futbollibre.py:485`).
+4. **Ramas adicionales ya seguras verificadas en `cb_futbol` (`handlers/futbol_handlers.py`):**
+   - `open` (`2606-2614`): crea una agenda nueva usando `user_id_override=query.from_user.id`.
+   - `ltgrec` (`2643-2670`) y `ltgstop` (`2672-2696`): ambas verifican `_can_control_live(sess, uid)` (`2651` y `2677`), igual que `stop` (`2621`). Se mantendrán sin alterar.
+   - `schrun` (`2704-2741`): conserva la restricción `config.owner_id` para `live`/`livedvr`/`replace` (`2718`) y añadirá validación por `sched.user_id` para `skip` y `dvr`.
+5. **Límite de entorno para Puerta de Control 2 (Regla 8):**
+   - Este sandbox carece de dependencias reales de terceros (`hydrogram`, `aiohttp`, `aiosqlite`, `yt_dlp`, etc.), por lo que las pruebas que requieran esas librerías se reportarán como `BLOCKED` (separando claramente `PASS`/`FAIL`/`SKIP`/`BLOCKED`) hasta ejecutar la suite completa en el VPS/entorno con dependencias reales.
+
+ESTADO
+- Todo listo para iniciar **Lote 1 → Puerta 1 → Lote 2 → Puerta 2** de forma autónoma en cuanto el usuario autorice comenzar el parcheo.
+- Progreso se mantiene en **82/100**; Fase 1 abierta y Fase 2 pausada.
+============================================================================================
+
+============================================================================================
+115. [Gemini Helium] EJECUCIÓN COMPLETA DE LOTES 1 Y 2 (13 CALLBACKS + GUARDA CB_CHAPTERS)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE Y RESTRICCIONES
+- Ejecutado tras autorización expresa del usuario (`Si`), siguiendo exactamente el flujo de las Secciones 112 y 113 (**Lote 1 → Puerta 1 → Lote 2 → Puerta 2**).
+- **Sin despliegue ni reinicio del bot.** **Fase 2 (Xiansear/Quetzal) permanece pausada.**
+- Este entorno no es un repositorio git (`git status`: `not a git repository`); no se asigna hash de commit local.
+
+ARCHIVOS MODIFICADOS (CONTEO DE LÍNEAS ANTES → DESPUÉS; SIN PÉRDIDA DE LÍNEAS NI FUNCIONES ELIMINADAS)
+- `bot_source/telegram-bot/handlers/user_handlers.py`: `8661 → 8729` (+68)
+- `bot_source/telegram-bot/handlers/books_handlers.py`: `860 → 935` (+75)
+- `bot_source/telegram-bot/handlers/manga_handlers.py`: `1327 → 1367` (+40)
+- `bot_source/telegram-bot/handlers/pcgames_handlers.py`: `955 → 1027` (+72)
+- `bot_source/telegram-bot/handlers/futbol_handlers.py`: `3586 → 3608` (+22)
+- `bot_source/telegram-bot/tests/test_audit_security_fixes.py`: `526 → 1093` (+567)
+- `bot_source/telegram-bot/tests/test_books_search_and_handlers.py`: `773 → 774` (+1; fixture actualizado con `config=types.SimpleNamespace(owner_id=999)` sin relajar seguridad)
+- Total de invocaciones `authorize_callback_owner(` en los 5 handlers: **44** (25 nuevas en Lote 2 + 11 nuevas en Lote 1 + 8 previas).
+
+LOTE 1 — `handlers/user_handlers.py` (9 callbacks + guarda estructural)
+- `cb_unified_search`: `authorize_callback_owner` sobre `pending_unified_searches` antes de `noop`/`cancel`/`flt`/`pg`/`pick`.
+- `cb_animeyt_search`: `authorize_callback_owner` sobre `pending_anime_searches` antes de `noop`/`cancel`/`flt`.
+- `cb_apk_actions`: `authorize_callback_owner` sobre `pending_apk_searches` (rama búsqueda) y `pending_apk_details` (rama detalle), más verificación adicional sobre `s_ctx` en `backsrc`.
+- `cb_compress_opt`: `authorize_callback_owner` sobre `pending_compress` antes de `cancel`, mutaciones de opciones, `doc`, `save`, `pack`, `remux_ui` y `enqueue`.
+- `cb_remux_opt`: `authorize_callback_owner` sobre `pending_remux` antes de `cancel` (`shutil.rmtree`), mutaciones del plan y `go`.
+- `cb_url_quality`: `authorize_callback_owner` sobre `pending_urls` antes de `cancel` y `series`.
+- `cb_server_select`: `authorize_callback_owner` sobre `pending_urls` antes de `cancel`, `back` y `pick`/`auto`.
+- `cb_chapters`: añadida guarda `if len(parts) < 3:` antes de `parts[1], parts[2]` y `authorize_callback_owner` sobre `pending_urls` antes de `list`/`cancel`/descargas.
+- `cb_series`: `authorize_callback_owner` sobre `pending_series` **antes** de `ctx["panel_message"] = query.message`.
+- Test runtime añadido: `TestAuditSecurityFixes.test_lot1_user_callbacks_runtime_fail_closed` (cubre propietario, `bot_owner`, usuario ajeno, contexto ausente, propietarios inválidos `str`/`bool`/`float`/`None`/`0`, `cb_chapters` malformado, `backsrc` cruzado, ausencia de `shutil.rmtree` y ausencia de mutación de `panel_message`).
+
+PUERTA DE CONTROL 1 (EJECUTADA POR GEMINI)
+- `tests.test_audit_security_fixes`: **11/11 OK (0.276s)**
+- `tests.test_persistence_ls_and_persistent_search`: **8/8 OK (0.967s)** (invariantes estructurales intactas)
+- `tests.test_youtube_search`: **8/8 OK (0.030s)**
+- `tests.test_phase2_fixes_and_features`: **11/11 OK (0.710s)**
+- `tests.test_z_compucali_servers_gofile_links`: **22/22 OK (13.670s)**
+- `tests.test_remux_planner`: **4/4 OK (1.189s)**
+- `compileall` sobre Lote 1 y test: **OK**
+- Bloqueados por dependencias ausentes del sandbox: `test_animeyt_and_compucali` (`hydrogram.filters`, `aiosqlite`), `test_apk_stores_and_thumbs` (`aiosqlite`).
+- Resultado Puerta 1: **APROBADA**; se avanzó automáticamente a Lote 2.
+
+LOTE 2 — `books_handlers.py`, `manga_handlers.py`, `pcgames_handlers.py`, `futbol_handlers.py`
+- Importado `authorize_callback_owner` desde `handlers.callback_auth` en los 4 módulos.
+- `cb_books_actions` (`books_handlers.py`): `close` valida `len(parts) < 3`, busca `s_ctx`/`d_ctx` y autoriza cada contexto presente **antes** de `pop` y `delete()`; `mode`, `flt`, `page`, `back`, `sel`, `nodec`, `dl` y `dest` validan propiedad antes de usar/mutar/encolar. `cancel_search` conservado (solo descarta `uid` propio).
+- `cb_manga_actions` (`manga_handlers.py`): `close_s` valida `len(parts) < 3` y autoriza `s_ctx` **antes** de `pop`; `page`, `sel`, lookup de detalle (cubre `close`, `back_s` y acciones de cola) y `back_s` (revalida `s_ctx` contra `search_id` cruzado) protegidos con `authorize_callback_owner`. `cancel_search` conservado.
+- `cb_pcgames_actions` (`pcgames_handlers.py`): `close` valida `len(parts) < 3`, busca `s_ctx`/`d_ctx`, autoriza cada contexto presente y luego hace `pop` y `delete()`; `flt`, `page`, `back`, `sel`, `nodec`, `dl` y `dest` protegidos. `cancel_search` conservado.
+- `cb_futbol` (`futbol_handlers.py`): `close` autoriza `ctx` de `pending_futbol_agendas` **antes** de `pop`; `schrun` autoriza `sched.user_id` (o `config.owner_id`) para `skip` y `dvr`, conservando la restricción exclusiva `config.owner_id` para `live`/`livedvr`/`replace`; lookup general de agenda protegido contra `ctx.get("user_id")`. Ramas ya seguras (`open`, `stop`, `ltgrec`, `ltgstop`, `fav*`, `scheds`/`scheddel`) intactas.
+- Ajuste de fixture (Regla 10): `tests/test_books_search_and_handlers.py:493` falló inicialmente (`AssertionError: 1 != 2` en línea `573`) porque registraba `books_handlers` con `config=None`. Se actualizó únicamente el fixture para pasar `config=types.SimpleNamespace(owner_id=999)` manteniendo la protección fail-closed en producción.
+- Test runtime añadido: `TestAuditSecurityFixes.test_lot2_sibling_callbacks_runtime_fail_closed` (cubre `books`, `manga`, `pcgames`, `futbol` incluyendo `close`, `close_s`, `back_s` cruzado, `schrun` `skip`/`dvr`/`live`, y agenda).
+
+PUERTA DE CONTROL 2 Y VALIDACIÓN FINAL (EJECUTADA POR GEMINI)
+- `compileall` sobre los 7 archivos tocados: **OK (exit 0)**
+- Análisis de nombres no definidos (`symtable`, sustituto local al no estar instalado `pyflakes`): **undef=0** en los 7 archivos tocados.
+- `tests.test_audit_security_fixes`: **12/12 OK (0.304s)**
+- `tests.test_books_search_and_handlers`: **9/9 OK (0.063s)**
+- `tests.test_persistence_ls_and_persistent_search`: **8/8 OK (0.988s)**
+- `tests.test_ls_budget_pcgames_and_user_errors` (con `PYTHONPATH=bot_source/telegram-bot:bot_source/telegram-bot/tests`): **4/4 OK (4.379s)**
+- Batería completa de **64 módulos** (`bot_source/telegram-bot/tests/test_*.py`, procesos aislados):
+  * **PASS (51 módulos)** — incluyendo `test_admin_limits_fair_queue_and_mirror` (5), `test_animeflv_and_fixes` (8), `test_archive_passwords_and_prompts` (7), `test_audit_fixes_warnings_and_http_pool` (4), `test_audit_security_fixes` (12), `test_books_search_and_handlers` (9), `test_callback_auth` (5), `test_changelog` (11), `test_characterization` (5), `test_cuevana3w_and_futbollibre` (19), `test_dns_and_fallbacks` (5), `test_donghua_resolution_selection` (9), `test_error_classify_and_dns_retry` (8), `test_extract_timeout` (3), `test_format_selector` (2, 2 skipped), `test_futbol_scheduler` (3), `test_health_backup` (7), `test_http_utils` (5), `test_incident_reporter` (7), `test_incremental_parts_upload` (3), `test_juegosdepcfull_and_link_checker` (5), `test_lacartoons` (4), `test_low_disk_extract` (7, 1 skipped), `test_ls_budget_pcgames_and_user_errors` (4, ejecutado con `tests/` en `PYTHONPATH`), `test_mega_gofile_fast_upload_canal` (10), `test_mega_mkv` (16), `test_net_guard_and_restart` (5), `test_persistence_ls_and_persistent_search` (8), `test_phase2_fixes_and_features` (11), `test_pre_restart_validate_reload` (6), `test_regression` (16), `test_remux_planner` (4), `test_search_pagination_all` (9), `test_series_multiselect_and_batch` (6), `test_seriesdonghua_handler` (5), `test_site_handler_chromium_rescue` (10), `test_skip_missing_file_logs` (5), `test_submanhwa_manga` (16), `test_tg_cloud_record_gamezfull_pw_and_error_dossier` (6), `test_user_ajustes_and_limits` (5), `test_webapp_actions` (7), `test_webapp_api` (4), `test_webapp_deploy` (11), `test_webapp_tls` (6), `test_webapp_tunnel` (7), `test_xiansear_handler_and_series` (6), `test_youtube_cookieless_fallback` (11), `test_youtube_search` (8), `test_ytcookies_test_detail` (2), `test_ytdlp_ejs_support` (8), `test_z_compucali_servers_gofile_links` (22).
+  * **FAIL (1 módulo, preexistente y fuera de alcance):** `test_youtube_cookies_mgmt` (2/6 fallos: falta `/setytcookies` en mensaje formateado de YouTube y `[(None, None), ('android_vr', None)] != [('android_vr', None), ('android_vr', None)]`). No se modificó por Regla 1.
+  * **BLOCKED (12 módulos por dependencias de terceros ausentes en el sandbox):**
+    - `aiosqlite`: `test_animeyt_and_compucali` (también `hydrogram.filters`), `test_apk_stores_and_thumbs`, `test_dodi_repacks`, `test_gamezfull`, `test_imdb_apk_icon_and_search_audit`, `test_roadmap_upgrades`.
+    - `aiohttp`: `test_futbol_auto_live_fix`, `test_music_youtube_fallback`, `test_release_notes_music_social`.
+    - `hydrogram.file_id`: `test_proxy_gofile_nonvideo`, `test_queue_retries_and_domain_pause`.
+    - `dotenv`: `test_ls_pack_and_youtube_fix`.
+
+OTROS HALLAZGOS REPORTADOS (NO CORREGIDOS, FUERA DE ALCANCE)
+- Retorno silencioso sin `query.answer(...)` al fallar `_authorized(query)` en `cb_compress_opt:5520`, `cb_remux_opt:5690`, `cb_url_quality:5818`, `cb_server_select:6115`, `cb_chapters:6379` (líneas desplazadas ligeramente por los parches de Lote 1).
+- Los 2 fallos preexistentes de `tests.test_youtube_cookies_mgmt`.
+
+PENDIENTES Y PROGRESO
+1. Revisión independiente del parche de los 13 callbacks.
+2. Ejecutar los 12 módulos `BLOCKED` en VPS/entorno con dependencias reales (`aiosqlite`, `aiohttp`, `hydrogram`, `python-dotenv`, `yt-dlp`).
+3. Decidir si se atienden los 2 fallos preexistentes de `test_youtube_cookies_mgmt` y los retornos silenciosos de `_authorized`.
+4. Mantener **Fase 2 (Xiansear/Quetzal)** en pausa y sin despliegue/reinicio hasta autorización expresa.
+- **Progreso sugerido:** 82/100 → **90/100** (aislamiento fail-closed de los 13 callbacks restantes implementado y validado en 51/64 módulos locales; pendiente revisión externa, 12 módulos bloqueados por dependencias y 1 fallo preexistente ajeno en `test_youtube_cookies_mgmt`).
+============================================================================================
+
+

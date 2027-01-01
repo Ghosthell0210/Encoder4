@@ -163,7 +163,9 @@ class TestAuditSecurityFixes(unittest.TestCase):
         self.assertIn("callback_owner_matches", mus_src)
         self.assertIn("if not _owns_ctx(ctx_c):", mus_src)
         self.assertIn("if not _owns_ctx(tctx_c):", mus_src)
-        self.assertNotIn("if not entry:\\n                return True", mus_src)
+        owns_start = mus_src.index("def _owns_ctx(")
+        owns_end = mus_src.index('if action == "close":', owns_start)
+        self.assertNotIn("return True", mus_src[owns_start:owns_end])
         lyr_start = mus_src.index("async def cb_lyrics(")
         lyr_chunk = mus_src[lyr_start:]
         self.assertGreaterEqual(lyr_chunk.count("config.owner_id"), 2)

@@ -855,6 +855,342 @@ class MegaMkvIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("raw=1->ranked=1->excl=0", fexcl_logs)
             self.assertIn("fuentes descartadas por filtros", str(ctx_fexcl.exception))
 
+    async def test_legacy_land_shark_fixture_and_ui_options(self) -> None:
+        """Fixture legacy Land Shark (<p> + mkv-pastes.com #tab1) y exposición en probe_url_info + UI."""
+        mega_mkv.clear_mega_mkv_cache()
+        land_html = (
+            '<p style="text-align: center;"><strong>Land Shark (2020)</strong><br />'
+            "Título original: Land Shark<br />"
+            "Año: 2020<br />"
+            "Duración: 1:14 hs<br />"
+            "Género: Acción, Terror<br />"
+            "Tamaño: 2.26 Gb<br />"
+            "Formato: MKV<br />"
+            "Audio Principal: Español Latino AC3 2.0<br />"
+            "Audio Secundario: Ingles AC3 2.0<br />"
+            "Resolución: 1920 x 1080<br />"
+            "Contraseña: Www.Mega-Mkv.com</p>"
+            '<p style="text-align: center;"><a href="https://mkv-pastes.com/?v=4470">Mega - Mediafire</a></p>'
+        )
+        wp_land = [
+            {
+                "id": 41527,
+                "slug": "land-shark-2020-hd-1080p-latino",
+                "link": "https://mega-mkv.com/land-shark-2020-hd-1080p-latino/",
+                "date": "2023-04-24T10:00:00",
+                "title": {"rendered": "Descargar Land Shark (2020) HD 1080p Latino por Mega y Mediafire"},
+                "content": {"rendered": land_html},
+                "categories": [30],
+            }
+        ]
+        paste_tab1_html = (
+            "<html><head><title>Land Shark 1080p</title></head><body>"
+            '<div id="tab1" class="tab_content">'
+            '<a href="https://1fichier.com/?demo1fichier">1fichier</a>'
+            '<a href="https://uptobox.com/demouptobox">Uptobox</a>'
+            '<a href="https://turbobit.net/demoturbobit.html">Turbobit</a>'
+            '<a href="https://megaup.net/demomegaup/Land1080p.rar">MegaUp</a>'
+            '<a href="https://filefactory.com/file/demoff">FileFactory</a>'
+            '<a href="https://filerice.com/demofr">FileRice</a>'
+            '<a href="https://mega.nz/file/demoMegaId">Mega</a>'
+            '<a href="https://www.mediafire.com/file/demoMf/Land1080p.Mega-Mkv.com.rar/file">MediaFire</a>'
+            '<a href="https://peliculas-dvdrip.com/">Web Amiga</a>'
+            '<a href="https://t.me/canal_ejemplo">Telegram</a>'
+            '<a href="https://mkv-pastes.com/report.php?id=4470">Reportar</a>'
+            "</div>"
+            '<div class="footer"><a href="https://mega1link.com/">FooterPromo</a></div>'
+            "</body></html>"
+        )
+        post_u = "https://mega-mkv.com/land-shark-2020-hd-1080p-latino/"
+        paste_u = "https://mkv-pastes.com/?v=4470"
+
+        async def _fake_fetch(u: str, referer: str = "", allow_redirects: bool = True):
+            if u.rstrip("/") == paste_u.rstrip("/"):
+                return 200, paste_u, paste_tab1_html, {}
+            return 404, u, "", {}
+
+        self.assertEqual(mega_mkv.parse_mega_mkv_height("Resolución: 1920 x 1080"), 1080)
+        self.assertTrue(mega_mkv.is_pastesmkv_url(paste_u))
+        self.assertTrue(mega_mkv.is_mega_mkv_url(paste_u))
+        self.assertFalse(mega_mkv.is_mega_mkv_url("https://not-mega-mkv.com/land-shark/"))
+
+        with (
+            patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=wp_land)),
+            patch.object(mega_mkv, "_fetch_text_with_meta", side_effect=_fake_fetch),
+        ):
+            post = await mega_mkv.fetch_mega_mkv_post(post_u)
+            self.assertIsNotNone(post)
+            assert post is not None
+            self.assertEqual(post.year, "2020")
+            self.assertEqual(post.original_title, "Land Shark")
+            self.assertEqual(post.runtime_min, 74)
+            self.assertEqual(post.genres, ["Acción", "Terror"])
+            self.assertEqual(len(post.blocks), 1)
+            self.assertEqual(post.blocks[0].height, 1080)
+            self.assertGreater(post.blocks[0].size_bytes, 2_000_000_000)
+            self.assertEqual(post.blocks[0].format_name, "MKV")
+            self.assertEqual(post.blocks[0].paste_urls, [paste_u])
+
+            dl_providers = {d.provider for d in post.downloads}
+            self.assertEqual(dl_providers, {"1fichier", "megaup", "mega", "mediafire"})
+            self.assertTrue(all(d.height == 1080 and d.size_bytes > 2_000_000_000 for d in post.downloads))
+
+            # UI / integración real mediante probe_url_info + build_url_quality_keyboard
+            with tempfile.TemporaryDirectory() as tmp:
+                probe_res = await uploader.probe_url_info(post_u, Path(tmp))
+            self.assertEqual(probe_res.extractor_key, "mega_mkv")
+            self.assertEqual(len(probe_res.qualities), 1)
+            self.assertEqual(probe_res.qualities[0].label, "1080p")
+            self.assertGreater(probe_res.qualities[0].estimated_bytes, 2_000_000_000)
+
+            kb = ui_helpers.build_url_quality_keyboard("job_ls", probe_res.qualities)
+            btn_texts = [btn.text for row in kb.inline_keyboard for btn in row]
+            self.assertTrue(
+                any("1080p" in t and "GB" in t and "Comprimir" in t for t in btn_texts),
+                f"Botones inesperados: {btn_texts}",
+            )
+
+    async def test_modern_doctor_doom_tmdb_fixture_no_regression(self) -> None:
+        """Fixture moderna Doctor Doom (tmdb-download-block + pastesmkv.xyz /fs/) sin regresión."""
+        mega_mkv.clear_mega_mkv_cache()
+        doom_html = (
+            '<div class="tmdb-meta-item">Título Latino: Doctor Doom vs. Avengers</div>'
+            '<div class="tmdb-meta-item">Año: 2026</div>'
+            '<div class="tmdb-meta-item">Género: Animación, Acción, Ciencia ficción</div>'
+            '<section class="tmdb-download-block">'
+            '<h3 class="tmdb-block-title">MKV 1080p Latino-Castellano-Inglés</h3>'
+            '<div class="tmdb-audio-list">Audio: Español Latino | Castellano | Inglés</div>'
+            '<div class="tmdb-specs-line">Tamaño: 500 MB • H.264</div>'
+            '<div class="tmdb-servers-tag">Servidores: GoFile • MediaFire</div>'
+            '<a href="https://pastesmkv.xyz/?v=doom99">DESCARGAR</a>'
+            '<a href="https://vip-mkv.com/?v=doom99">VIP</a>'
+            "</section>"
+        )
+        wp_doom = [
+            {
+                "id": 86354,
+                "slug": "doctor-doom-vs-avengers-2026-mkv-1080p-latino-castellano-ingles",
+                "link": "https://mega-mkv.com/doctor-doom-vs-avengers-2026-mkv-1080p-latino-castellano-ingles/",
+                "title": {"rendered": "Doctor Doom vs. Avengers (2026) MKV 1080p Latino-Castellano-Ingles"},
+                "content": {"rendered": doom_html},
+                "categories": [30],
+            }
+        ]
+        paste_doom_html = (
+            '<html><body><div id="tab_content_1">'
+            '<a href="https://pastesmkv.xyz/fs/hex_mf">MediaFire</a>'
+            '</div><div id="tab_content_2"></div></body></html>'
+        )
+
+        async def _fake_fetch(u: str, referer: str = "", allow_redirects: bool = True):
+            if "pastesmkv.xyz/?v=doom99" in u:
+                return 200, u, paste_doom_html, {}
+            if "pastesmkv.xyz/fs/hex_mf" in u:
+                return 200, u, '<script>var cachedUrl="https://www.mediafire.com/file/doom_ok/Doom.mkv/file";</script>', {}
+            return 404, u, "", {}
+
+        with (
+            patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=wp_doom)),
+            patch.object(mega_mkv, "_fetch_text_with_meta", side_effect=_fake_fetch),
+        ):
+            post = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/doctor-doom-vs-avengers-2026-mkv-1080p-latino-castellano-ingles/")
+        self.assertIsNotNone(post)
+        assert post is not None
+        self.assertEqual(len(post.blocks), 1)
+        self.assertEqual(post.blocks[0].height, 1080)
+        self.assertEqual(post.blocks[0].size_bytes, 500 * 1024 * 1024)
+        self.assertEqual(post.genres, ["Animación", "Acción", "Ciencia ficción"])
+        self.assertEqual(len(post.downloads), 1)
+        self.assertEqual(post.downloads[0].provider, "mediafire")
+        self.assertEqual(post.downloads[0].size_bytes, 500 * 1024 * 1024)
+
+    def test_tarot_legacy_multi_quality_fixture_no_cross_mixing(self) -> None:
+        """Fixture multi-calidad legacy Tarot: 3 bloques independientes (720p y 2x 1080p) sin mezclar enlaces."""
+        tarot_html = (
+            "<p>Un grupo de amigos rompe una regla sagrada de la lectura del Tarot sin imaginar "
+            "las consecuencias que desatarán sobre cada uno de ellos.</p>"
+            "<p>Título original: Tarot<br />Año: 2024<br />Duración: 92 minutos<br />Género: Terror / Suspenso</p>"
+            "<p>Calidad: HD 720p<br />Formato: MKV<br />Tamaño: 1.0 GB<br />Audio: Español Latino</p>"
+            '<p><a href="https://mkv-pastes.com/?v=7001">Mega - Mediafire</a></p>'
+            '<p><a href="https://vip-mkv.com/?v=7001">VIP</a></p>'
+            "<p>Calidad: Full HD 1080p<br />Formato: MKV<br />Tamaño: 4.58 GB<br />Audio: Español Latino / Inglés</p>"
+            '<p><a href="https://mkv-pastes.com/?v=7002">Mega - Mediafire</a></p>'
+            "<p>Calidad: Full HD 1080p<br />Formato: MKV<br />Tamaño: 2.0 GB<br />Audio: Español Latino</p>"
+            '<p><a href="https://mkv-pastes.com/?v=7003">Mega - Mediafire</a></p>'
+        )
+        blocks, genres, _, _, _, orig_title, year, overview, runtime_min = mega_mkv._parse_blocks_from_html(tarot_html)
+        self.assertEqual(orig_title, "Tarot")
+        self.assertEqual(year, "2024")
+        self.assertEqual(runtime_min, 92)
+        self.assertEqual(genres, ["Terror", "Suspenso"])
+        self.assertIn("Tarot", overview)
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual([(b.height, b.size_label) for b in blocks], [(720, "1.0 GB"), (1080, "4.58 GB"), (1080, "2.0 GB")])
+        self.assertEqual(blocks[0].paste_urls, ["https://mkv-pastes.com/?v=7001"])
+        self.assertEqual(blocks[0].vip_urls, ["https://vip-mkv.com/?v=7001"])
+        self.assertEqual(blocks[1].paste_urls, ["https://mkv-pastes.com/?v=7002"])
+        self.assertEqual(blocks[1].vip_urls, [])
+        self.assertEqual(blocks[2].paste_urls, ["https://mkv-pastes.com/?v=7003"])
+
+    async def test_legacy_tab1_dedup_and_tii_la_shortener_option_a(self) -> None:
+        """Verifica dedup en #tab1, rechazo de footer/promo/no-host y Opción A para acortador tii.la."""
+        paste_mix = (
+            '<div class="header"><a href="https://example-ad.com/pop">Promo Header</a></div>'
+            '<div id="tab1" class="tab_content">'
+            '<a href="http://www.mediafire.com/file/dup1/Demo.mkv/file">MF 1</a>'
+            '<a href="https://mediafire.com/file/dup1/Demo.mkv/file/">MF dup</a>'
+            '<a href="https://peliculas-dvdrip.com/promo">Web Amiga</a>'
+            '<a href="https://desconocido-host.invalid/file/123">NoHost</a>'
+            '<a href="https://tii.la/tarot_demo">Tii.la</a>'
+            "</div>"
+            '<footer><a href="https://mega1link.com/">Footer</a></footer>'
+        )
+        parsed = mega_mkv.parse_pastesmkv_html(paste_mix, paste_url="https://mkv-pastes.com/?v=4470")
+        self.assertEqual(len(parsed.movie_links), 1)
+        self.assertEqual(parsed.movie_links[0][0], "mediafire")
+        self.assertEqual(parsed.shortener_links, ["https://tii.la/tarot_demo"])
+
+        # Ficha donde el paste solo contiene acortador externo tii.la sin redirección HTTP ordinaria
+        mega_mkv.clear_mega_mkv_cache()
+        tarot_short_wp = [
+            {
+                "id": 51206,
+                "slug": "tarot-short-2024",
+                "link": "https://mega-mkv.com/tarot-short-2024/",
+                "title": {"rendered": "Tarot (2024) 1080p"},
+                "content": {
+                    "rendered": (
+                        "<p>Tamaño: 2.0 GB<br />Resolución: 1920 x 1080</p>"
+                        '<p><a href="https://mkv-pastes.com/?v=7224">Enlace</a></p>'
+                    )
+                },
+                "categories": [30],
+            }
+        ]
+        paste_only_tii = '<div id="tab1" class="tab_content"><a href="https://tii.la/tarot_7224">Descargar</a></div>'
+
+        async def _fake_short_fail(u: str, referer: str = "", allow_redirects: bool = True):
+            if "mkv-pastes.com/?v=7224" in u:
+                return 200, u, paste_only_tii, {}
+            if "tii.la" in u:
+                return 200, u, "<html><body>Please verify captcha before continuing</body></html>", {}
+            return 404, u, "", {}
+
+        with (
+            patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=tarot_short_wp)),
+            patch.object(mega_mkv, "_fetch_text_with_meta", side_effect=_fake_short_fail),
+            self.assertLogs("hydrocompress.mega_mkv", level="WARNING") as cm_short,
+        ):
+            post_short = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/tarot-short-2024/")
+        self.assertIsNotNone(post_short)
+        assert post_short is not None
+        self.assertTrue(post_short.shortener_only)
+        self.assertEqual(post_short.diagnostics.get("category"), "acortador_externo_protegido")
+        self.assertIn("acortador externo", post_short.protected_notice.lower())
+        self.assertIn("acortador_externo_protegido", "\n".join(cm_short.output))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_short)):
+                with self.assertRaises(ValueError) as ctx_p:
+                    await uploader.probe_url_info(post_short.url, Path(tmp))
+                self.assertIn("acortador externo", str(ctx_p.exception).lower())
+
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=post_short)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_d:
+                    await uploader.download_from_url(post_short.url, Path(tmp), Path(tmp), asyncio.Event())
+                self.assertIn("acortador externo", str(ctx_d.exception).lower())
+
+        # Si el mismo paste se resuelve mediante redirección HTTP ordinaria (302 sin antibot), sí entrega el host
+        mega_mkv.clear_mega_mkv_cache()
+
+        async def _fake_short_302(u: str, referer: str = "", allow_redirects: bool = True):
+            if "mkv-pastes.com/?v=7224" in u:
+                return 200, u, paste_only_tii, {}
+            if "tii.la" in u:
+                return 200, "https://mega.nz/file/resolved_from_302", "<html>ok</html>", {}
+            return 404, u, "", {}
+
+        with (
+            patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=tarot_short_wp)),
+            patch.object(mega_mkv, "_fetch_text_with_meta", side_effect=_fake_short_302),
+        ):
+            post_302 = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/tarot-short-2024/")
+        self.assertIsNotNone(post_302)
+        assert post_302 is not None
+        self.assertFalse(post_302.shortener_only)
+        self.assertEqual([d.url for d in post_302.downloads], ["https://mega.nz/file/resolved_from_302"])
+
+    async def test_legacy_negative_no_links_fixture(self) -> None:
+        """Ficha legacy sin enlaces reales no inventa candidatos ni metadatos de descarga."""
+        mega_mkv.clear_mega_mkv_cache()
+        wp_empty_legacy = [
+            {
+                "id": 99999,
+                "slug": "sin-fuentes-legacy-2023",
+                "link": "https://mega-mkv.com/sin-fuentes-legacy-2023/",
+                "title": {"rendered": "Película Próximamente (2023)"},
+                "content": {
+                    "rendered": (
+                        "<p>Título original: Coming Soon<br />Año: 2023<br />"
+                        "Tamaño: 2.0 GB<br />Resolución: 1920 x 1080</p>"
+                        "<p>Enlaces disponibles próximamente.</p>"
+                    )
+                },
+                "categories": [30],
+            }
+        ]
+        with (
+            patch.object(mega_mkv, "_fetch_wp_json", AsyncMock(return_value=wp_empty_legacy)),
+            self.assertLogs("hydrocompress.mega_mkv", level="WARNING"),
+        ):
+            post = await mega_mkv.fetch_mega_mkv_post("https://mega-mkv.com/sin-fuentes-legacy-2023/")
+        self.assertIsNotNone(post)
+        assert post is not None
+        self.assertEqual(post.blocks, [])
+        self.assertEqual(post.downloads, [])
+        self.assertEqual(post.diagnostics.get("category"), "ficha sin fuentes publicadas")
+
+    async def test_fragment_redaction_and_magnet_only_classification(self) -> None:
+        """Verifica redacción de fragmentos #secret y etiqueta explícita cuando solo hay magnets."""
+        san = mega_mkv._sanitize_exc_text(
+            "fallo en https://mega.nz/file/AbCdEf#ClaveSuperSecreta123 y https://user:pw@site.test/x?token=TOK99#FragSec"
+        )
+        self.assertNotIn("ClaveSuperSecreta123", san)
+        self.assertNotIn("TOK99", san)
+        self.assertNotIn("FragSec", san)
+        self.assertNotIn("user:pw@", san)
+
+        magnet_only_post = mega_mkv.MegaMkvPost(
+            post_id=9105,
+            title="Película Solo Magnet (2025)",
+            original_title="",
+            slug="solo-magnet-2025",
+            post_type="movies",
+            url="https://mega-mkv.com/solo-magnet-2025/",
+            downloads=[
+                CompucaliDownloadSource(
+                    url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                    quality="1080p",
+                    height=1080,
+                    provider="magnet",
+                )
+            ],
+            diagnostics={"method": "wp_rest", "wp_status": 200, "blocks_parsed": 1},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(uploader, "fetch_mega_mkv_post", AsyncMock(return_value=magnet_only_post)),
+                patch.object(uploader, "ensure_ytdlp", return_value=""),
+                self.assertLogs("hydrocompress.uploader", level="WARNING") as cm_mag,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_mag:
+                    await uploader.download_from_url(magnet_only_post.url, Path(tmp), Path(tmp), asyncio.Event())
+        self.assertIn("solo enlaces Torrent/Magnet (desactivados)", str(ctx_mag.exception))
+        self.assertIn("solo enlaces Torrent/Magnet (desactivados)", "\n".join(cm_mag.output))
+
 
 if __name__ == "__main__":
     unittest.main()

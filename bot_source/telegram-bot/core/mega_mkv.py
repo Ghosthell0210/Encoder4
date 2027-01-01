@@ -41,7 +41,25 @@ MEGA_MKV_BASE = "https://mega-mkv.com"
 MEGA_MKV_WP_API = f"{MEGA_MKV_BASE}/wp-json/wp/v2"
 
 MEGA_MKV_HOSTS: frozenset[str] = frozenset({"mega-mkv.com", "www.mega-mkv.com"})
-PASTES_MKV_HOSTS: frozenset[str] = frozenset({"pastesmkv.xyz", "www.pastesmkv.xyz"})
+PASTES_MKV_HOSTS: frozenset[str] = frozenset(
+    {"pastesmkv.xyz", "www.pastesmkv.xyz", "mkv-pastes.com", "www.mkv-pastes.com"}
+)
+_EXTERNAL_SHORTENER_HOSTS: frozenset[str] = frozenset(
+    {
+        "xl.gl",
+        "uii.io",
+        "ouo.io",
+        "ouo.press",
+        "tii.la",
+        "shrinkearn.com",
+        "shrinkme.io",
+        "fc.lc",
+        "exe.io",
+        "cuty.io",
+        "oke.io",
+        "bc.vc",
+    }
+)
 
 MEGA_MKV_DEFAULT_ARCHIVE_PASSWORDS: tuple[str, ...] = (
     "Www.Mega-Mkv.com",
@@ -120,11 +138,12 @@ def _safe_log_url(url: str) -> str:
 
 
 def _sanitize_exc_text(exc: BaseException) -> str:
-    """Formatea un resumen acotado de excepción sin query strings ni credenciales."""
+    """Formatea un resumen acotado de excepción sin query strings, fragmentos ni credenciales."""
     txt = str(exc or "").strip()
     if txt:
-        txt = re.sub(r"\?[^\s\"']+", "?...", txt)
         txt = re.sub(r"://[^/\s@]+@", "://***@", txt)
+        txt = re.sub(r"\?[^\s\"'#]+", "?...", txt)
+        txt = re.sub(r"(https?://[^\s\"'#]+)#[^\s\"']+", r"\1#...", txt)
     return f"{type(exc).__name__}: {txt[:120]}" if txt else type(exc).__name__
 
 
@@ -194,6 +213,7 @@ class MegaMkvPost:
     blocks: list[MegaMkvBlock] = field(default_factory=list)
     turnstile_only: bool = False
     vip_only: bool = False
+    shortener_only: bool = False
     protected_notice: str = ""
     language_score: int = 0
     diagnostics: dict[str, Any] = field(default_factory=dict)
@@ -215,6 +235,7 @@ class ParsedPasteResult:
     passwords: list[str] = field(default_factory=list)
     movie_links: list[tuple[str, str]] = field(default_factory=list)  # (provider_hint, fs_or_direct_url)
     episodes: list[PasteEpisodeEntry] = field(default_factory=list)
+    shortener_links: list[str] = field(default_factory=list)
 
 
 def clear_mega_mkv_cache() -> None:
@@ -235,18 +256,14 @@ def _prune_cache(cache: dict[str, tuple[float, Any]], ttl: float) -> None:
 
 
 def is_mega_mkv_url(url: str) -> bool:
-    """Devuelve True si la URL pertenece a mega-mkv.com o pastesmkv.xyz."""
+    """Devuelve True si la URL pertenece a mega-mkv.com o a sus dominios de paste soportados."""
     host = (urlparse((url or "").strip()).hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return host in {"mega-mkv.com", "pastesmkv.xyz"}
+    return host in MEGA_MKV_HOSTS or host in PASTES_MKV_HOSTS
 
 
 def is_pastesmkv_url(url: str) -> bool:
     host = (urlparse((url or "").strip()).hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return host == "pastesmkv.xyz"
+    return host in PASTES_MKV_HOSTS
 
 
 def parse_mega_mkv_episode_param(url: str) -> tuple[int, int] | None:
@@ -286,7 +303,7 @@ def build_mega_mkv_episode_url(post_url: str, season: int, episode: int) -> str:
 
 def is_mega_mkv_series_url(url: str) -> bool:
     """Heurística de URL para detectar series de Mega-MKV (sin parámetro de episodio único)."""
-    if not is_mega_mkv_url(url) or has_mega_mkv_episode_param(url):
+    if not is_mega_mkv_url(url) or is_pastesmkv_url(url) or has_mega_mkv_episode_param(url):
         return False
     low = (url or "").lower()
     return bool(
@@ -355,11 +372,18 @@ def score_mega_mkv_language_and_format(raw_text: str, categories: list[int] | No
 
 def parse_mega_mkv_height(raw_text: str) -> int:
     low = _norm_text(raw_text)
-    if any(tok in low for tok in ("2160p", "3840x2160", "3840×2160", "4k", "uhd")):
+    if (
+        any(tok in low for tok in ("2160p", "3840x2160", "3840×2160", "4k", "uhd"))
+        or re.search(r"\b(?:3840|4096)\s*[x×]\s*\d{3,4}\b", low)
+    ):
         return 2160
-    if "1080p" in low or "1920x1080" in low or "1920×1080" in low:
+    if (
+        "1080p" in low
+        or re.search(r"\b1920\s*[x×]\s*\d{3,4}\b", low)
+        or re.search(r"\b\d{3,4}\s*[x×]\s*1080\b", low)
+    ):
         return 1080
-    if "720p" in low or "1280x720" in low or "1280×720" in low:
+    if "720p" in low or re.search(r"\b1280\s*[x×]\s*\d{3,4}\b", low):
         return 720
     if "480p" in low:
         return 480
@@ -982,8 +1006,47 @@ def _extract_provider_from_label_or_url(label: str, url: str) -> str:
     return (urlparse(url).hostname or "").lower().removeprefix("www.")
 
 
+def _normalize_paste_link_key(url: str) -> str:
+    p = urlparse((url or "").strip())
+    netloc = p.netloc.lower().removeprefix("www.")
+    path = (p.path or "/").rstrip("/") or "/"
+    return f"{netloc}{path}?{p.query}#{p.fragment}"
+
+
+def _extract_legacy_tab_zone(body_html: str) -> tuple[str, bool]:
+    """Extrae el bloque #tab1 / .tab_content / .tab_container en plantillas legacy (ej. mkv-pastes.com)."""
+    trimmed = re.split(
+        r'<div[^>]*class=["\'][^"\']*footer[^"\']*["\']|<strong>\s*<table[^>]*>.*?report\.php',
+        body_html or "",
+        maxsplit=1,
+        flags=re.S | re.I,
+    )[0]
+    tab_contents = re.findall(
+        r'<div[^>]*class=["\'][^"\']*tab_content[^"\']*["\'][^>]*>(.*?)</div>',
+        trimmed,
+        flags=re.S | re.I,
+    )
+    if tab_contents:
+        return "\n".join(tab_contents), True
+    m_tab_id = re.search(
+        r'<div[^>]*id=["\']tab\d+["\'][^>]*>(.*?)</div>',
+        trimmed,
+        flags=re.S | re.I,
+    )
+    if m_tab_id:
+        return m_tab_id.group(1), True
+    m_cont = re.search(
+        r'<div[^>]*class=["\'][^"\']*tab_container[^"\']*["\'][^>]*>(.*)',
+        trimmed,
+        flags=re.S | re.I,
+    )
+    if m_cont:
+        return m_cont.group(1), True
+    return body_html, False
+
+
 def parse_pastesmkv_html(paste_html: str, paste_url: str = "") -> ParsedPasteResult:
-    """Extrae contraseña, links planos de película y episodios (<ol class='count'>) desde pastesmkv.xyz."""
+    """Extrae contraseña, links planos de película y episodios (<ol class='count'> o #tab1 legacy)."""
     res = ParsedPasteResult(paste_url=paste_url)
     if not paste_html:
         return res
@@ -991,20 +1054,45 @@ def parse_pastesmkv_html(paste_html: str, paste_url: str = "") -> ParsedPasteRes
     m_t = re.search(r"<title[^>]*>(.*?)</title>", paste_html, re.S | re.I)
     if m_t:
         t_clean = _strip_tags(m_t.group(1))
-        t_clean = re.sub(r"\s*-\s*Paste\s+mega-mkv\.com.*$", "", t_clean, flags=re.I).strip()
+        t_clean = re.sub(r"\s*[-|]\s*(?:Paste\s+)?mega-mkv\.com.*$", "", t_clean, flags=re.I).strip()
         res.title = t_clean
 
     res.passwords = _extract_card_passwords(paste_html)
     body = re.sub(r"<style[^>]*>.*?</style>", "", paste_html, flags=re.S | re.I)
     body = re.sub(r"<script[^>]*>.*?</script>", "", body, flags=re.S | re.I)
 
-    # Buscar solo pestaña principal (tab_content_1) si existen pestañas para evitar t.me de "VER ONLINE"
-    m_tab1 = re.search(r'<div[^>]*id=["\']tab_content_1["\'][^>]*>(.*?)</div>\s*<div[^>]*id=["\']tab_content_2["\']', body, re.S | re.I)
-    link_zone = m_tab1.group(1) if m_tab1 else body
+    # Buscar pestaña principal: primero tab_content_1 (pastesmkv.xyz), luego #tab1/.tab_content (mkv-pastes.com)
+    m_tab1 = re.search(
+        r'<div[^>]*id=["\']tab_content_1["\'][^>]*>(.*?)</div>\s*<div[^>]*id=["\']tab_content_2["\']',
+        body,
+        re.S | re.I,
+    )
+    is_legacy_tab = False
+    if m_tab1:
+        link_zone = m_tab1.group(1)
+    else:
+        link_zone, is_legacy_tab = _extract_legacy_tab_zone(body)
+        if not is_legacy_tab and (urlparse((paste_url or "").strip()).hostname or "").lower().removeprefix("www.") == "mkv-pastes.com":
+            is_legacy_tab = True
+
+    def _is_skip_paste_href(raw_u: str) -> bool:
+        p_u = urlparse(raw_u)
+        l_host = (p_u.hostname or "").lower().removeprefix("www.")
+        l_path = (p_u.path or "").lower()
+        if identify_file_host(raw_u):
+            return False
+        if l_host in {"t.me", "outcontrol.net", "mega-mkv.com", "peliculas-dvdrip.com", "mega1link.com"}:
+            return True
+        if l_host in PASTES_MKV_HOSTS:
+            return "/fs/" not in l_path
+        if l_path.endswith(("/report", "/report.php", "/login", "/login.php", "/register", "/register.php", "/index.php")):
+            return True
+        return False
 
     # 1) Detectar listas de episodios <ol class="count">
     ols = re.findall(r'<ol[^>]*class=["\'][^"\']*count[^"\']*["\'][^>]*>(.*?)</ol>', link_zone, re.S | re.I)
     if ols:
+        seen_ep_keys: set[tuple[int, int, str]] = set()
         for ol_html in ols:
             for li_m in re.finditer(r"<li([^>]*)>(.*?)</li>", ol_html, re.S | re.I):
                 li_attrs, li_inner = li_m.group(1), li_m.group(2)
@@ -1023,15 +1111,23 @@ def parse_pastesmkv_html(paste_html: str, paste_url: str = "") -> ParsedPasteRes
                 for a_m in re.finditer(r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', li_inner, re.S | re.I):
                     href = html_lib.unescape(a_m.group(1)).strip()
                     lbl = _strip_tags(a_m.group(2))
-                    low_h = href.lower()
-                    if any(skip in low_h for skip in ("t.me/", "/report", "outcontrol.net", "/login", "/register")):
+                    if _is_skip_paste_href(href):
                         continue
+                    link_host = (urlparse(href).hostname or "").lower().removeprefix("www.")
+                    if link_host in _EXTERNAL_SHORTENER_HOSTS:
+                        if href not in res.shortener_links:
+                            res.shortener_links.append(href)
+                        continue
+                    ep_k = (max(1, sea_n), max(1, ep_n), _normalize_paste_link_key(href))
+                    if ep_k in seen_ep_keys:
+                        continue
+                    seen_ep_keys.add(ep_k)
                     prov = _extract_provider_from_label_or_url(lbl, href)
                     res.episodes.append(
                         PasteEpisodeEntry(
-                            season=max(1, sea_n),
-                            episode=max(1, ep_n),
-                            episode_label=f"E{ep_n:02d}",
+                            season=ep_k[0],
+                            episode=ep_k[1],
+                            episode_label=f"E{ep_k[1]:02d}",
                             provider=prov,
                             fs_url=href,
                         )
@@ -1039,35 +1135,32 @@ def parse_pastesmkv_html(paste_html: str, paste_url: str = "") -> ParsedPasteRes
         if res.episodes:
             return res
 
-    # 2) Enlaces planos de película (dentro de content-wrapper / center-box)
+    # 2) Enlaces planos de película (dentro de content-wrapper, #tab1/.tab_content o link_zone)
     m_wrap = re.search(r'<div[^>]*class=["\'][^"\']*content-wrapper[^"\']*["\'][^>]*>(.*)', link_zone, re.S | re.I)
-    scan_zone = m_wrap.group(1) if m_wrap and not m_tab1 else link_zone
-    seen_hrefs: set[str] = set()
+    scan_zone = m_wrap.group(1) if (m_wrap and not m_tab1 and not is_legacy_tab) else link_zone
+    seen_norm_keys: set[str] = set()
     for a_m in re.finditer(r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', scan_zone, re.S | re.I):
         href = html_lib.unescape(a_m.group(1)).strip()
         lbl = _strip_tags(a_m.group(2))
-        low_h = href.lower()
-        if any(
-            skip in low_h
-            for skip in (
-                "t.me/",
-                "/report",
-                "outcontrol.net",
-                "/login",
-                "/register",
-                "pastesmkv.xyz/?",
-                "pastesmkv.xyz/paste/",
-                "pastesmkv.xyz/static/",
-                "mega-mkv.com",
-            )
-        ):
+        if _is_skip_paste_href(href):
             continue
-        if href.rstrip("/") == "https://pastesmkv.xyz":
+        parsed_href = urlparse(href)
+        link_host = (parsed_href.hostname or "").lower().removeprefix("www.")
+        if href.rstrip("/") in {"https://pastesmkv.xyz", "https://mkv-pastes.com"}:
             continue
-        if href in seen_hrefs:
+        if link_host in _EXTERNAL_SHORTENER_HOSTS:
+            if href not in res.shortener_links:
+                res.shortener_links.append(href)
             continue
-        seen_hrefs.add(href)
-        prov = _extract_provider_from_label_or_url(lbl, href)
+        is_fs_unwrap = is_pastesmkv_url(href) and "/fs/" in parsed_href.path.lower()
+        recognized_host = identify_file_host(href)
+        if is_legacy_tab and not recognized_host and not is_fs_unwrap:
+            continue
+        norm_k = _normalize_paste_link_key(href)
+        if norm_k in seen_norm_keys:
+            continue
+        seen_norm_keys.add(norm_k)
+        prov = recognized_host or _extract_provider_from_label_or_url(lbl, href)
         res.movie_links.append((prov, href))
     return res
 
@@ -1168,7 +1261,8 @@ async def _try_resolve_shortlink(short_url: str, referer: str = "") -> tuple[str
     if host == "vip-mkv.com":
         return "", "vip"
     st, final_u, body, hdrs = await _fetch_text_with_meta(clean, referer=referer, allow_redirects=True)
-    if _looks_like_turnstile_or_gate(body) or "xl.gl" in (urlparse(final_u).hostname or "").lower():
+    final_host = (urlparse(final_u).hostname or "").lower().removeprefix("www.")
+    if _looks_like_turnstile_or_gate(body) or final_host == "xl.gl":
         return "", "turnstile"
     if is_pastesmkv_url(final_u) or identify_file_host(final_u):
         return final_u, ""
@@ -1179,8 +1273,48 @@ async def _try_resolve_shortlink(short_url: str, referer: str = "") -> tuple[str
     return "", "unknown"
 
 
+def _html_lines(raw: str) -> list[str]:
+    """Convierte HTML en líneas preservando saltos de <br>, <p>, <div>, <li>."""
+    txt = re.sub(r"<(?:br|/?p|/?div|/?li|/?tr|/?h[1-6])[^>]*>", "\n", raw or "", flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    lines: list[str] = []
+    for ln in html_lib.unescape(txt).splitlines():
+        clean_ln = " ".join(ln.split()).strip()
+        if clean_ln:
+            lines.append(clean_ln)
+    return lines
+
+
+def _classify_post_anchor(
+    href: str,
+    lbl: str,
+    paste_urls: list[str],
+    short_urls: list[str],
+    vip_urls: list[str],
+) -> None:
+    clean_href = (href or "").strip()
+    if not clean_href:
+        return
+    host = (urlparse(clean_href).hostname or "").lower().removeprefix("www.")
+    if is_pastesmkv_url(clean_href):
+        if clean_href not in paste_urls:
+            paste_urls.append(clean_href)
+    elif host == "vip-mkv.com":
+        if clean_href not in vip_urls:
+            vip_urls.append(clean_href)
+    elif host in {"xl.gl", "uii.io", "ouo.io", "ouo.press", "tii.la"}:
+        low_lbl = (lbl or "").lower()
+        if "dvdrip" in low_lbl or "web amiga" in low_lbl:
+            return
+        if clean_href not in short_urls:
+            short_urls.append(clean_href)
+    elif identify_file_host(clean_href):
+        if clean_href not in paste_urls:
+            paste_urls.append(clean_href)
+
+
 def _parse_blocks_from_html(content_html: str) -> tuple[list[MegaMkvBlock], list[str], list[str], list[str], str, str, str, str, int]:
-    """Extrae metadatos TMDB, contraseñas y bloques de descarga desde el HTML de una entrada."""
+    """Extrae metadatos TMDB o legacy <p> y bloques de descarga desde el HTML de una entrada."""
     full_title = ""
     orig_title = ""
     year = ""
@@ -1217,72 +1351,233 @@ def _parse_blocks_from_html(content_html: str) -> tuple[list[MegaMkvBlock], list
     section_matches = list(
         re.finditer(r'<section[^>]*class=["\'][^"\']*tmdb-download-block[^"\']*["\'][^>]*>(.*?)</section>', content_html, re.S | re.I)
     )
-    zones = [m.group(1) for m in section_matches] if section_matches else [content_html]
+    if section_matches:
+        for m_sec in section_matches:
+            zone = m_sec.group(1)
+            m_h3 = re.search(r'<h3[^>]*class=["\'][^"\']*tmdb-block-title[^"\']*["\'][^>]*>(.*?)</h3>', zone, re.S | re.I)
+            q_title = _strip_tags(m_h3.group(1)) if m_h3 else ""
+            m_aud = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-audio-list[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
+            aud_txt = _strip_tags(m_aud.group(1)) if m_aud else ""
+            aud_clean = re.sub(r"^Audio:\s*", "", aud_txt, flags=re.I).strip()
+            m_spec = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-specs-line[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
+            spec_txt = _strip_tags(m_spec.group(1)) if m_spec else ""
+            m_srv = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-servers-tag[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
+            srv_txt = re.sub(r"^Servidores:\s*", "", _strip_tags(m_srv.group(1)), flags=re.I) if m_srv else ""
+            for s_item in re.split(r"[•·,|/]", srv_txt):
+                s_clean = s_item.strip()
+                if s_clean and s_clean not in servers:
+                    servers.append(s_clean)
 
-    for zone in zones:
-        m_h3 = re.search(r'<h3[^>]*class=["\'][^"\']*tmdb-block-title[^"\']*["\'][^>]*>(.*?)</h3>', zone, re.S | re.I)
-        q_title = _strip_tags(m_h3.group(1)) if m_h3 else ""
-        m_aud = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-audio-list[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
-        aud_txt = _strip_tags(m_aud.group(1)) if m_aud else ""
-        aud_clean = re.sub(r"^Audio:\s*", "", aud_txt, flags=re.I).strip()
-        m_spec = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-specs-line[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
-        spec_txt = _strip_tags(m_spec.group(1)) if m_spec else ""
-        m_srv = re.search(r'<div[^>]*class=["\'][^"\']*tmdb-servers-tag[^"\']*["\'][^>]*>(.*?)</div>', zone, re.S | re.I)
-        srv_txt = re.sub(r"^Servidores:\s*", "", _strip_tags(m_srv.group(1)), flags=re.I) if m_srv else ""
-        for s_item in re.split(r"[•·,|/]", srv_txt):
-            s_clean = s_item.strip()
-            if s_clean and s_clean not in servers:
-                servers.append(s_clean)
+            block_langs = [l.strip() for l in re.split(r"[|/,]", aud_clean) if l.strip()] if aud_clean else []
+            for ln in block_langs:
+                if ln not in languages:
+                    languages.append(ln)
 
-        block_langs = [l.strip() for l in re.split(r"[|/,]", aud_clean) if l.strip()] if aud_clean else []
-        for ln in block_langs:
-            if ln not in languages:
-                languages.append(ln)
+            size_label, size_bytes = parse_mega_mkv_size_bytes(spec_txt)
+            height = parse_mega_mkv_height(f"{q_title} {spec_txt}")
+            paste_urls: list[str] = []
+            short_urls: list[str] = []
+            vip_urls: list[str] = []
 
-        size_label, size_bytes = parse_mega_mkv_size_bytes(spec_txt)
-        height = parse_mega_mkv_height(f"{q_title} {spec_txt}")
-        paste_urls: list[str] = []
-        short_urls: list[str] = []
-        vip_urls: list[str] = []
+            for a_m in re.finditer(r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', zone, re.S | re.I):
+                href = html_lib.unescape(a_m.group(1)).strip()
+                lbl = _strip_tags(a_m.group(2))
+                _classify_post_anchor(href, lbl, paste_urls, short_urls, vip_urls)
+                if height <= 0:
+                    height = parse_mega_mkv_height(lbl)
 
-        for a_m in re.finditer(r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', zone, re.S | re.I):
-            href = html_lib.unescape(a_m.group(1)).strip()
-            lbl = _strip_tags(a_m.group(2))
-            host = (urlparse(href).hostname or "").lower().removeprefix("www.")
-            if host == "pastesmkv.xyz":
-                if href not in paste_urls:
-                    paste_urls.append(href)
-            elif host == "vip-mkv.com":
-                if href not in vip_urls:
-                    vip_urls.append(href)
-            elif host in {"xl.gl", "uii.io", "ouo.io", "ouo.press"}:
-                if "dvdrip" in lbl.lower() or "web amiga" in lbl.lower():
-                    continue
-                if href not in short_urls:
-                    short_urls.append(href)
-            elif identify_file_host(href):
-                if href not in paste_urls:
-                    paste_urls.append(href)
+            if paste_urls or short_urls or vip_urls:
+                blocks.append(
+                    MegaMkvBlock(
+                        quality=q_title or (f"{height}p" if height > 0 else "MKV"),
+                        height=height,
+                        size_label=size_label,
+                        size_bytes=size_bytes,
+                        format_name="MKV",
+                        languages=block_langs,
+                        language_score=score_mega_mkv_language_and_format(f"{q_title} {aud_clean}"),
+                        paste_urls=paste_urls,
+                        short_urls=short_urls,
+                        vip_urls=vip_urls,
+                    )
+                )
+        return blocks, genres, languages, servers, full_title, orig_title, year, overview, runtime_min
 
-            if height <= 0:
-                height = parse_mega_mkv_height(lbl)
+    # Plantillas legacy (<p> con <br />, sin <section class="tmdb-download-block">)
+    p_matches = [m.group(1) for m in re.finditer(r"<p\b[^>]*>(.*?)</p>", content_html, re.S | re.I)]
+    chunks = p_matches if p_matches else [content_html]
+    cur_blk: dict[str, Any] | None = None
 
-        if paste_urls or short_urls or vip_urls:
+    def _flush_legacy_blk() -> None:
+        nonlocal cur_blk
+        if not cur_blk:
+            return
+        if cur_blk["paste_urls"] or cur_blk["short_urls"] or cur_blk["vip_urls"]:
+            h_blk = int(cur_blk["height"] or 0)
+            q_lbl = str(cur_blk["quality"] or "").strip() or (f"{cur_blk['format_name']} {h_blk}p" if h_blk > 0 else str(cur_blk["format_name"] or "MKV"))
+            aud_join = " ".join(cur_blk["languages"])
+            for ln in cur_blk["languages"]:
+                if ln not in languages:
+                    languages.append(ln)
             blocks.append(
                 MegaMkvBlock(
-                    quality=q_title or (f"{height}p" if height > 0 else "MKV"),
-                    height=height,
-                    size_label=size_label,
-                    size_bytes=size_bytes,
-                    format_name="MKV",
-                    languages=block_langs,
-                    language_score=score_mega_mkv_language_and_format(f"{q_title} {aud_clean}"),
-                    paste_urls=paste_urls,
-                    short_urls=short_urls,
-                    vip_urls=vip_urls,
+                    quality=q_lbl,
+                    height=h_blk,
+                    size_label=str(cur_blk["size_label"] or ""),
+                    size_bytes=int(cur_blk["size_bytes"] or 0),
+                    format_name=str(cur_blk["format_name"] or "MKV"),
+                    languages=list(cur_blk["languages"]),
+                    language_score=score_mega_mkv_language_and_format(f"{q_lbl} {aud_join}"),
+                    paste_urls=list(cur_blk["paste_urls"]),
+                    short_urls=list(cur_blk["short_urls"]),
+                    vip_urls=list(cur_blk["vip_urls"]),
                 )
             )
+        cur_blk = None
 
+    for chunk in chunks:
+        chunk_no_a = re.sub(r"<a\b[^>]*>.*?</a>", " ", chunk, flags=re.S | re.I)
+        lines = _html_lines(chunk_no_a)
+        anchors = [
+            (html_lib.unescape(am.group(1)).strip(), _strip_tags(am.group(2)))
+            for am in re.finditer(r'<a[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', chunk, re.S | re.I)
+        ]
+
+        spec_size_lbl = ""
+        spec_size_bytes = 0
+        spec_ep_size_lbl = ""
+        spec_ep_size_bytes = 0
+        spec_quality = ""
+        spec_res = ""
+        spec_fmt = ""
+        spec_langs: list[str] = []
+        has_spec_header = False
+        colon_lines = 0
+
+        for line in lines:
+            if ":" not in line:
+                continue
+            k, v = [part.strip() for part in line.split(":", 1)]
+            kl = _norm_text(k)
+            colon_lines += 1
+            if not v:
+                continue
+            if kl in {"titulo latino", "titulo"} and not full_title:
+                full_title = v
+            elif kl == "titulo original" and not orig_title:
+                orig_title = v
+            elif kl == "ano" and not year:
+                year = _extract_year_from_text(v)
+            elif kl in {"duracion", "duracion aprox"}:
+                m_hm = re.search(r"\b(\d{1,2})\s*:\s*(\d{1,2})\s*hs?\b", v, re.I)
+                if m_hm and runtime_min <= 0:
+                    runtime_min = int(m_hm.group(1)) * 60 + int(m_hm.group(2))
+                else:
+                    m_dur = re.search(r"(\d{1,4})\s*(?:min|minutos)?", v, re.I)
+                    if m_dur and runtime_min <= 0:
+                        runtime_min = int(m_dur.group(1))
+            elif kl in {"genero", "generos"} and not genres:
+                genres = [g.strip() for g in re.split(r"[,·•/|]", v) if g.strip()]
+            elif kl in {"tamano", "peso"}:
+                has_spec_header = True
+                spec_size_lbl, spec_size_bytes = parse_mega_mkv_size_bytes(v)
+            elif "tamano por episodio" in kl:
+                has_spec_header = True
+                spec_ep_size_lbl, spec_ep_size_bytes = parse_mega_mkv_size_bytes(v)
+            elif kl == "calidad":
+                has_spec_header = True
+                spec_quality = v
+            elif kl in {"resolucion", "resolución"}:
+                has_spec_header = True
+                spec_res = v
+            elif kl == "formato":
+                has_spec_header = True
+                spec_fmt = v.upper()[:16]
+            elif kl.startswith("audio"):
+                has_spec_header = True
+                for ln in re.split(r"[|/,]", v):
+                    ln_c = ln.strip()
+                    if ln_c and ln_c not in spec_langs:
+                        spec_langs.append(ln_c)
+            elif kl == "subtitulos":
+                has_spec_header = True
+
+        if not has_spec_header and not anchors and colon_lines == 0:
+            plain_chunk = _strip_tags(chunk)
+            hdr_h = parse_mega_mkv_height(plain_chunk)
+            hdr_sz_lbl, hdr_sz_bytes = parse_mega_mkv_size_bytes(plain_chunk)
+            if len(plain_chunk) <= 160 and (hdr_h > 0 or hdr_sz_bytes > 0):
+                has_spec_header = True
+                spec_res = f"{hdr_h}p" if hdr_h > 0 else ""
+                spec_size_lbl, spec_size_bytes = hdr_sz_lbl, hdr_sz_bytes
+                if "mkv" in plain_chunk.lower():
+                    spec_fmt = "MKV"
+                elif "mp4" in plain_chunk.lower():
+                    spec_fmt = "MP4"
+            elif not overview and len(plain_chunk) >= 60:
+                overview = plain_chunk
+
+        # Si el bloque no explicitó clave "Tamaño:" pero trae texto suelto con GB/MB dentro de un spec block
+        if has_spec_header and not spec_size_bytes:
+            if spec_ep_size_bytes:
+                spec_size_lbl, spec_size_bytes = spec_ep_size_lbl, spec_ep_size_bytes
+            else:
+                for line in lines:
+                    if "tamano" in _norm_text(line) or "peso" in _norm_text(line):
+                        spec_size_lbl, spec_size_bytes = parse_mega_mkv_size_bytes(line)
+                        if spec_size_bytes:
+                            break
+
+        if has_spec_header:
+            _flush_legacy_blk()
+            h_val = parse_mega_mkv_height(f"{spec_quality} {spec_res}")
+            cur_blk = {
+                "quality": spec_quality,
+                "height": h_val,
+                "size_label": spec_size_lbl,
+                "size_bytes": spec_size_bytes,
+                "format_name": spec_fmt or "MKV",
+                "languages": spec_langs,
+                "paste_urls": [],
+                "short_urls": [],
+                "vip_urls": [],
+            }
+
+        c_pastes: list[str] = []
+        c_shorts: list[str] = []
+        c_vips: list[str] = []
+        anchor_h = 0
+        for href, lbl in anchors:
+            _classify_post_anchor(href, lbl, c_pastes, c_shorts, c_vips)
+            if anchor_h <= 0:
+                anchor_h = parse_mega_mkv_height(lbl)
+
+        if c_pastes or c_shorts or c_vips:
+            if cur_blk is None:
+                cur_blk = {
+                    "quality": "",
+                    "height": anchor_h,
+                    "size_label": "",
+                    "size_bytes": 0,
+                    "format_name": "MKV",
+                    "languages": [],
+                    "paste_urls": [],
+                    "short_urls": [],
+                    "vip_urls": [],
+                }
+            elif cur_blk["height"] <= 0 and anchor_h > 0:
+                cur_blk["height"] = anchor_h
+            for u_p in c_pastes:
+                if u_p not in cur_blk["paste_urls"]:
+                    cur_blk["paste_urls"].append(u_p)
+            for u_s in c_shorts:
+                if u_s not in cur_blk["short_urls"]:
+                    cur_blk["short_urls"].append(u_s)
+            for u_v in c_vips:
+                if u_v not in cur_blk["vip_urls"]:
+                    cur_blk["vip_urls"].append(u_v)
+
+    _flush_legacy_blk()
     return blocks, genres, languages, servers, full_title, orig_title, year, overview, runtime_min
 
 
@@ -1321,6 +1616,7 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         "unwrap_ok": 0,
         "unwrap_unresolved": 0,
         "unwrap_exceptions": {},
+        "paste_shorteners_count": 0,
         "downloads_count": 0,
         "episodes_count": 0,
         "category": "",
@@ -1343,16 +1639,18 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             diag["category"] = ""
         elif post_obj.turnstile_only or post_obj.vip_only:
             diag["category"] = "protegida_turnstile_o_vip"
+        elif getattr(post_obj, "shortener_only", False):
+            diag["category"] = "acortador_externo_protegido"
         elif had_resolution_targets:
             diag["category"] = "resolución de enlaces fallida"
         else:
             diag["category"] = "ficha sin fuentes publicadas"
         post_obj.diagnostics = dict(diag)
         _LAST_POST_DIAGNOSTICS.set(dict(diag))
-        if diag["category"] in {"ficha sin fuentes publicadas", "resolución de enlaces fallida"}:
+        if diag["category"] in {"ficha sin fuentes publicadas", "resolución de enlaces fallida", "acortador_externo_protegido"}:
             logger.warning(
                 "Mega-MKV diag: categoria='%s' target=%s method=%s wp_status=%s html_status=%s paste_status=%s "
-                "blocks=%d pastes=%d direct=%d short=%d pastes_ok=%d pastes_none=%d pastes_empty=%d pastes_exc=%s "
+                "blocks=%d pastes=%d direct=%d short=%d paste_short=%d pastes_ok=%d pastes_none=%d pastes_empty=%d pastes_exc=%s "
                 "unwrap=%d/%d unresolved=%d unwrap_exc=%s",
                 diag["category"],
                 diag["target"],
@@ -1364,6 +1662,7 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                 diag["paste_urls_count"],
                 diag["direct_hosts_count"],
                 diag["short_urls_count"],
+                diag["paste_shorteners_count"],
                 diag["pastes_ok"],
                 diag["pastes_none"],
                 diag["pastes_empty_links"],
@@ -1502,8 +1801,35 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                 )
             else:
                 diag["unwrap_unresolved"] += 1
-        if not parsed_paste.movie_links:
+        if not parsed_paste.movie_links and not parsed_paste.shortener_links:
             diag["pastes_empty_links"] = 1
+        if parsed_paste.shortener_links and not dls:
+            diag["paste_shorteners_count"] = len(parsed_paste.shortener_links)
+            sh_batch = parsed_paste.shortener_links[:2]
+            sh_res = await asyncio.gather(
+                *(_try_resolve_shortlink(su, referer=base_paste) for su in sh_batch),
+                return_exceptions=True,
+            )
+            for su, sh_item in zip(sh_batch, sh_res):
+                if isinstance(sh_item, asyncio.CancelledError):
+                    raise sh_item
+                if isinstance(sh_item, BaseException):
+                    _bump_exc(diag["shortlink_results"]["exceptions"], sh_item, "paste_shortlink", su)
+                    continue
+                if isinstance(sh_item, tuple):
+                    dest_u, _ = sh_item
+                    if dest_u and identify_file_host(dest_u):
+                        diag["shortlink_results"]["ok"] += 1
+                        dls.append(
+                            CompucaliDownloadSource(
+                                url=dest_u,
+                                quality=f"{h}p",
+                                provider=identify_file_host(dest_u) or "",
+                                height=h,
+                                format_name="MKV",
+                            )
+                        )
+        direct_short_only = bool(parsed_paste.shortener_links and not dls and not parsed_paste.movie_links)
         post = MegaMkvPost(
             post_id=abs(hash(base_paste)) % 10_000_000,
             title=title,
@@ -1514,9 +1840,15 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             downloads=dls,
             passwords=passwords,
             servers=sorted({d.provider for d in dls if d.provider}),
+            shortener_only=direct_short_only,
+            protected_notice=(
+                "Los enlaces de este paste usan un acortador externo protegido o sin redirección directa (no soportado automáticamente)."
+                if direct_short_only
+                else ""
+            ),
             language_score=score_mega_mkv_language_and_format(title),
         )
-        _finalize_post_diag(post, had_resolution_targets=bool(parsed_paste.movie_links))
+        _finalize_post_diag(post, had_resolution_targets=bool(parsed_paste.movie_links or parsed_paste.shortener_links))
         _POST_CACHE[cache_key] = (time.monotonic(), post)
         return post
 
@@ -1669,7 +2001,9 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
             diag["pastes_none"] += 1
         elif isinstance(pr, ParsedPasteResult):
             diag["pastes_ok"] += 1
-            if not pr.movie_links and not pr.episodes:
+            if pr.shortener_links:
+                diag["paste_shorteners_count"] += len(pr.shortener_links)
+            if not pr.movie_links and not pr.episodes and not pr.shortener_links:
                 diag["pastes_empty_links"] += 1
 
     # Inspeccionar si alguno de los pastes es una lista de episodios de serie
@@ -1825,13 +2159,64 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
                 )
             )
 
+    if not downloads and not episodes and diag["paste_shorteners_count"] > 0:
+        paste_short_targets: list[tuple[MegaMkvBlock, str, str]] = []
+        for (blk, pu), pr in zip(all_paste_urls, paste_results):
+            if not isinstance(pr, ParsedPasteResult):
+                continue
+            for su in pr.shortener_links[:2]:
+                paste_short_targets.append((blk, pu, su))
+        if paste_short_targets:
+            sh_batch = paste_short_targets[:3]
+            sh_res = await asyncio.gather(
+                *(_try_resolve_shortlink(su, referer=pu) for _, pu, su in sh_batch),
+                return_exceptions=True,
+            )
+            for (blk, _, su), sh_item in zip(sh_batch, sh_res):
+                if isinstance(sh_item, asyncio.CancelledError):
+                    raise sh_item
+                if isinstance(sh_item, BaseException):
+                    _bump_exc(diag["shortlink_results"]["exceptions"], sh_item, "paste_shortlink", su)
+                    continue
+                if isinstance(sh_item, tuple):
+                    dest_u, _ = sh_item
+                    if dest_u and identify_file_host(dest_u):
+                        diag["shortlink_results"]["ok"] += 1
+                        downloads.append(
+                            CompucaliDownloadSource(
+                                url=dest_u,
+                                quality=blk.quality,
+                                resolution=f"{blk.height}p" if blk.height else "",
+                                size_label=blk.size_label,
+                                size_bytes=blk.size_bytes,
+                                format_name=blk.format_name,
+                                provider=identify_file_host(dest_u) or "",
+                                lang=", ".join(blk.languages[:2]) if blk.languages else "",
+                                height=blk.height or parse_mega_mkv_height(title_final) or 1080,
+                            )
+                        )
+
     protected_notice = ""
     turnstile_only = bool(turnstile_blocked and not downloads and not episodes)
     vip_only = bool(vip_blocked and not downloads and not episodes and not turnstile_only)
+    shortener_only = bool(
+        diag["paste_shorteners_count"] > 0
+        and not downloads
+        and not episodes
+        and not turnstile_only
+        and not vip_only
+        and not diag["pastes_exceptions"]
+        and not diag["unwrap_exceptions"]
+    )
     if turnstile_only:
         protected_notice = (
             "El enlace público de esta ficha está protegido por Cloudflare Turnstile (xl.gl) "
             "y su opción VIP requiere sesión en vip-mkv.com; no se puede resolver automáticamente sin verificación humana."
+        )
+    elif shortener_only:
+        protected_notice = (
+            "Los enlaces de este paste usan un acortador externo protegido o sin redirección directa "
+            "(no soportado automáticamente)."
         )
     elif vip_only:
         protected_notice = "Esta ficha solo expone enlaces de acceso VIP (vip-mkv.com)."
@@ -1856,13 +2241,18 @@ async def fetch_mega_mkv_post(url: str) -> MegaMkvPost | None:
         blocks=blocks,
         turnstile_only=turnstile_only,
         vip_only=vip_only,
+        shortener_only=shortener_only,
         protected_notice=protected_notice,
         language_score=score_mega_mkv_language_and_format(title_final, cats),
     )
     _finalize_post_diag(
         post,
         had_resolution_targets=bool(
-            all_paste_urls or direct_host_urls or diag["short_urls_count"] or diag["unwrap_attempts"]
+            all_paste_urls
+            or direct_host_urls
+            or diag["short_urls_count"]
+            or diag["paste_shorteners_count"]
+            or diag["unwrap_attempts"]
         ),
     )
     _POST_CACHE[cache_key] = (time.monotonic(), post)
@@ -1897,6 +2287,11 @@ def rank_mega_mkv_sources(
 ) -> tuple[list[str], list[str], list[str]]:
     """Ordena (embeds, host_urls, magnet_urls) respetando calidad elegida, Latino/Dual MKV y host rápido."""
     host_rows: list[tuple[int, int, int, int, int, str]] = []
+    seen_magnets: list[str] = []
+    for dl in post.downloads:
+        u_raw = (dl.url or "").strip()
+        if u_raw.lower().startswith("magnet:?") and u_raw not in seen_magnets:
+            seen_magnets.append(u_raw)
     for dl, _purls, _nparts in group_compucalitv_host_sources(post.downloads):
         u = dl.url.strip()
         if not u or u.lower().startswith("magnet:?"):
@@ -1915,7 +2310,7 @@ def rank_mega_mkv_sources(
     for _, _, _, _, _, u in host_rows:
         if u not in seen_hosts:
             seen_hosts.append(u)
-    return [], seen_hosts, []
+    return [], seen_hosts, seen_magnets
 
 
 def sort_mega_mkv_hosts_by_health(

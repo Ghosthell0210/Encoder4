@@ -4047,3 +4047,52 @@ Modelo activo: models/gemini-4-hydrogen
 - Recomendación: autorizar a Gemini a implementar el soporte legacy en una rama/commit revisable, con las pruebas anteriores; mantener el cambio limitado a Mega-MKV parser/UI y no tocar webapp_dist ni webapp_staging.
 - ChatGPT no modificó código de producción. Esta revisión se registra en el documento único de coordinación.
 ================================================================================
+
+
+
+87. [Gemini Hydrogen] IMPLEMENTACIÓN SOPORTE LEGACY MEGA-MKV + #TAB1 + OPCIÓN A (TII.LA) + SECCIÓN 83
+--------------------------------------------------------------------------------
+1) ALCANCE Y ARCHIVOS MODIFICADOS
+- Limitado exclusivamente a Mega-MKV parser, uploader, 1 ajuste UI interactivo y tests (`webapp_dist/`, `webapp_staging/` y `handlers/admin_handlers.py` intactos; ninguna reducción neta de líneas >5%):
+  * `bot_source/telegram-bot/core/mega_mkv.py`
+  * `bot_source/telegram-bot/core/uploader.py`
+  * `bot_source/telegram-bot/handlers/user_handlers.py`
+  * `bot_source/telegram-bot/tests/test_mega_mkv.py`
+
+2) CAMBIOS IMPLEMENTADOS (SEGÚN SECCIÓN 86 Y PENDIENTES SECCIÓN 83)
+- **Dominios exactos y sanitización de enlaces (`core/mega_mkv.py`):**
+  * `PASTES_MKV_HOSTS` (`líneas 44-46`) incorpora `mkv-pastes.com` y `www.mkv-pastes.com` con validación exacta en `frozenset` desde `is_mega_mkv_url()` (`líneas 258-261`), `is_pastesmkv_url()` (`líneas 264-266`) y `is_mega_mkv_series_url()` (`líneas 304-314`).
+  * `_EXTERNAL_SHORTENER_HOSTS` (`líneas 47-62`) añade `tii.la`, `shrinkearn.com`, `shrinkme.io`, `fc.lc`, `exe.io`, `cuty.io`, `oke.io`, `bc.vc`; `_try_resolve_shortlink()` (`líneas 1270-1271`) cambia detección `xl.gl` a igualdad exacta de host.
+  * `parse_mega_mkv_height()` (`líneas 373-392`) admite resoluciones espaciadas como `"1920 x 1080"` (`Land Shark`), `"1280 x 720"` y `"3840 x 2160"`.
+  * Se añade `shortener_only: bool = False` en `MegaMkvPost` (`línea 216`) y `shortener_links: list[str]` en `ParsedPasteResult` (`línea 238`).
+- **Parser de fichas legacy `<p>` multi-bloque y metadatos (`core/mega_mkv.py`):**
+  * Conserva sin cambios la ruta moderna `<section class="tmdb-download-block">` (`líneas 1362-1412`).
+  * Cuando no existen secciones TMDB (`líneas 1414-1589`), `_parse_blocks_from_html()` segmenta párrafos `<p>` por encabezados técnicos (`Tamaño:`, `Peso:`, `Tamaño por episodio:`, `Calidad:`, `Resolución:`, `Formato:`, `Audio*`, `Subtítulos:`, además de encabezados legacy cortos con resolución/tamaño sin dos puntos) mediante `_html_lines()` (`líneas 1284-1293`) y `_classify_post_anchor()` (`líneas 1296-1321`), asociando los enlaces siguientes al bloque activo sin mezclar calidades (`Tarot`) ni inventar candidatos cuando no existen enlaces. Extrae también `Título original`, `Año`, `Duración` (incl. `1:14 hs` -> 74 min), `Género` y sinopsis fallback.
+- **Parser de pastes legacy `#tab1` / `.tab_content` (`core/mega_mkv.py`):**
+  * `_normalize_paste_link_key()` (`líneas 1009-1013`) normaliza `netloc` (sin `www.`) + `path` (sin `/` final) + query/fragmento independientemente del esquema para deduplicar URLs equivalentes.
+  * `_extract_legacy_tab_zone()` (`líneas 1016-1045`) recorta footer/tabla de reporte y prioriza `<div class="...tab_content...">` / `#tab1` / `.tab_container`.
+  * `parse_pastesmkv_html()` (`líneas 1048-1174`): en zona legacy exige `identify_file_host(href)` o unwrapper `/fs/` válido; descarta promo/footer/navegación (`t.me`, `outcontrol.net`, `mega-mkv.com`, `peliculas-dvdrip.com`, `mega1link.com`, `report.php`/`login.php`/`register.php`/`index.php`) por host/ruta exacta sin rechazar archivos reales en hosts válidos cuyo nombre incluya `"Mega-Mkv.com"`.
+- **Opción A aprobada para `tii.la` y acortadores externos dentro de pastes (`core/mega_mkv.py`, `core/uploader.py`, `handlers/user_handlers.py`):**
+  * En `fetch_mega_mkv_post()` (`Caso 1` líneas 1800-1827 y `Caso 2` líneas 2131-2167), si un paste solo entrega `shortener_links` sin fuentes directas, intenta únicamente redirección HTTP ordinaria vía `_try_resolve_shortlink()` (máx. 2-3 intentos, cero automatismos antibot/captcha); si no resuelve a un host soportado, marca `shortener_only=True`, registra `category="acortador_externo_protegido"` (`líneas 1641-1642, 2200-2218`) y expone aviso explícito en `probe_url_info()` (`core/uploader.py:2234-2242`), `download_from_url()` (`core/uploader.py:4106-4117`) y `_process_url()` (`handlers/user_handlers.py:3058-3069`).
+- **Pendientes no bloqueantes de sección 83:**
+  * `_sanitize_exc_text()` (`core/mega_mkv.py:140-147`) redacta fragmentos `#...` (`https://...#... -> #...`) además de query strings y credenciales `@`.
+  * Portabilidad Linux `/proc` en `core/module_auditor.py:199-205` (`_collect_env_tagged_pids`): ya documentada para Linux y protegida con `os.name != "posix"` y `proc_root.is_dir()`; verificada sin modificaciones adicionales.
+  * Diagnóstico explícito para fichas con solo enlaces Torrent/Magnet (sin habilitar descargas Torrent): `rank_mega_mkv_sources()` (`core/mega_mkv.py:2284-2311`) devuelve los `magnet:?` en el tercer elemento de la tupla y `download_from_url()` (`core/uploader.py:4227-4271, 4918-4921`) corrige el orden de argumentos `magnets=%d`/`raw=%d` del log y clasifica el caso como `"solo enlaces Torrent/Magnet (desactivados)"`.
+
+3) PRUEBAS AÑADIDAS Y VERIFICACIÓN LOCAL (PYTHON 3.11.2)
+- En `bot_source/telegram-bot/tests/test_mega_mkv.py` (`líneas 858-1174`):
+  * `test_legacy_land_shark_fixture_and_ui_options`: fixture sanitizada `Land Shark` (1080p espaciado `1920 x 1080`, 2.26 GB, metadatos legacy, `#tab1` `mkv-pastes.com` filtrando hosts soportados, archivo con `Mega-Mkv.com` en el nombre y promo/footer) + verificación UI integrada con `uploader.probe_url_info()` y `ui_helpers.build_url_quality_keyboard()` (`1080p` + `GB`).
+  * `test_modern_doctor_doom_tmdb_fixture_no_regression`: fixture moderna `Doctor Doom` (`tmdb-download-block` + `pastesmkv.xyz` + `/fs/`) sin regresión.
+  * `test_tarot_legacy_multi_quality_fixture_no_cross_mixing`: fixture multi-calidad `Tarot` (720p `1.0 GB` + 1080p `4.58 GB` + 1080p `2.0 GB`) verificando 3 bloques independientes y cero mezcla de enlaces.
+  * `test_legacy_tab1_dedup_and_tii_la_shortener_option_a`: deduplicación normalizada (`http://www.` vs `https://` y `/` final) en `#tab1`, rechazo promo/footer/no-host, Opción A para `tii.la` no resuelto (`acortador_externo_protegido` en post, `probe_url_info` y `download_from_url`) y resolución cuando existe redirección HTTP 302 ordinaria.
+  * `test_legacy_negative_no_links_fixture`: ficha legacy sin enlaces -> `blocks=[]`, `downloads=[]`, `ficha sin fuentes publicadas`.
+  * `test_fragment_redaction_and_magnet_only_classification`: redacción de `#fragment` en `_sanitize_exc_text()` y etiqueta `"solo enlaces Torrent/Magnet (desactivados)"` en `download_from_url()`.
+- Comandos ejecutados tras el último edit:
+  * `python3.11 -m compileall -q bot_source/telegram-bot/core/mega_mkv.py bot_source/telegram-bot/core/uploader.py bot_source/telegram-bot/handlers/user_handlers.py bot_source/telegram-bot/tests/test_mega_mkv.py` -> salida 0 (OK).
+  * `python3.11 -m unittest -v bot_source/telegram-bot/tests/test_mega_mkv.py bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py bot_source/telegram-bot/tests/test_search_pagination_all.py` -> **30/30 tests OK** (15 en `test_mega_mkv.py`, 6 en `test_pre_restart_validate_reload.py`, 9 en `test_search_pagination_all.py`) en 8.562s.
+  * Análisis AST de nombres no definidos en los 4 archivos modificados (`pyflakes` no está instalado en este entorno): `core/mega_mkv.py missing=[]`; `core/uploader.py`, `handlers/user_handlers.py` y `tests/test_mega_mkv.py` sin nombres no definidos en las líneas modificadas (solo falsos positivos previos del analizador sobre `__file__` y closures reenviados en `user_handlers.py`).
+- Alcance de entorno y límites honestos:
+  * Dependencias reales `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp` y `pyflakes` no están instaladas en este contenedor local; las suites anteriores se ejecutaron mediante stubs locales (`test_regression._ensure_external_stubs()`) y mocks de red.
+  * Al ejecutar el descubrimiento completo `unittest discover` de toda la carpeta `tests/` en este entorno sin dependencias reales, otros suites antiguos no relacionados fallan/dan error por esas ausencias de entorno (reportado tal cual).
+  * Falta validar en el VPS con dependencias reales y probar en vivo una ficha legacy (`Land Shark`) y una moderna (`Doctor Doom`).
+================================================================================

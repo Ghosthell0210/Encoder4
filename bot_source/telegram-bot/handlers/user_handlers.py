@@ -3055,7 +3055,11 @@ def register_user_handlers(
                             )
                             return
 
-                    if (getattr(mmkv_post, "turnstile_only", False) or getattr(mmkv_post, "vip_only", False)) and not mmkv_post.downloads:
+                    if (
+                        getattr(mmkv_post, "turnstile_only", False)
+                        or getattr(mmkv_post, "vip_only", False)
+                        or getattr(mmkv_post, "shortener_only", False)
+                    ) and not mmkv_post.downloads:
                         await safe_edit_panel(
                             wait,
                             f"🛡️ **Enlace protegido en Mega-MKV**\n"

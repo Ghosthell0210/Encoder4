@@ -2234,10 +2234,11 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                 if (
                     getattr(mmkv_post, "turnstile_only", False)
                     or getattr(mmkv_post, "vip_only", False)
+                    or getattr(mmkv_post, "shortener_only", False)
                 ) and not mmkv_post.downloads and not mmkv_post.episodes:
                     raise ValueError(
                         getattr(mmkv_post, "protected_notice", "")
-                        or "Mega-MKV protegido por Cloudflare Turnstile o VIP."
+                        or "Mega-MKV protegido por Cloudflare Turnstile, acortador externo o VIP."
                     )
                 by_height: dict[int, UrlQualityOption] = {}
                 untagged_size = 0
@@ -4106,13 +4107,17 @@ async def download_from_url(
         if ccv_post is not None:
             if (
                 is_mmkv_source
-                and (getattr(ccv_post, "turnstile_only", False) or getattr(ccv_post, "vip_only", False))
+                and (
+                    getattr(ccv_post, "turnstile_only", False)
+                    or getattr(ccv_post, "vip_only", False)
+                    or getattr(ccv_post, "shortener_only", False)
+                )
                 and not ccv_post.downloads
                 and not ccv_post.episodes
             ):
                 raise RuntimeError(
                     getattr(ccv_post, "protected_notice", "")
-                    or f"'{ccv_post.title}' requiere verificación Cloudflare Turnstile o cuenta VIP."
+                    or f"'{ccv_post.title}' requiere verificación Cloudflare Turnstile, acortador externo o cuenta VIP."
                 )
             if (
                 ccv_post.post_type in {"tvshows", "animes"}
@@ -4227,11 +4232,14 @@ async def download_from_url(
                         mmkv_filter_reason = f"strict_resolution:{max_height or 0}"
                 elif after_res_total == 0:
                     mmkv_empty_category = str(post_diag.get("category") or "")
-                    if not mmkv_empty_category:
+                    if magnet_urls and mmkv_empty_category in {"", "ficha sin fuentes publicadas"}:
+                        mmkv_empty_category = "solo enlaces Torrent/Magnet (desactivados)"
+                    elif not mmkv_empty_category:
                         has_res_targets = bool(
                             post_diag.get("paste_urls_count")
                             or post_diag.get("short_urls_count")
                             or post_diag.get("unwrap_attempts")
+                            or post_diag.get("paste_shorteners_count")
                         )
                         mmkv_empty_category = (
                             "resolución de enlaces fallida"
@@ -4241,7 +4249,7 @@ async def download_from_url(
                 log_fn = logger.warning if after_res_total == 0 else logger.info
                 log_fn(
                     "Mega-MKV diag: titulo=%r categoria='%s' method=%s wp_status=%s html_status=%s "
-                    "blocks=%s pastes=%s direct=%s unwrap=%s/%s filters=(raw=%d->ranked=%d->excl=%d->grp=%d->prov=%d->res=%d, motivo=%s)",
+                    "blocks=%s pastes=%s direct=%s unwrap=%s/%s magnets=%d filters=(raw=%d->ranked=%d->excl=%d->grp=%d->prov=%d->res=%d, motivo=%s)",
                     ccv_post.title,
                     mmkv_empty_category or "candidatos_disponibles",
                     post_diag.get("method") or "direct_post",
@@ -4252,6 +4260,7 @@ async def download_from_url(
                     post_diag.get("direct_hosts_count", 0),
                     post_diag.get("unwrap_ok", 0),
                     post_diag.get("unwrap_attempts", 0),
+                    len(magnet_urls),
                     len(ccv_post.downloads) + len(ccv_post.player_sources),
                     ranked_total,
                     after_excl_total,
@@ -4914,6 +4923,10 @@ async def download_from_url(
                 tail_ccv = ccv_errs[-1][:240]
             elif is_mmkv_source and mmkv_empty_category == "resolución de enlaces fallida":
                 tail_ccv = "resolución de enlaces fallida"
+            elif is_mmkv_source and mmkv_empty_category == "solo enlaces Torrent/Magnet (desactivados)":
+                tail_ccv = "solo enlaces Torrent/Magnet (desactivados)"
+            elif magnet_urls:
+                tail_ccv = "solo enlaces Torrent/Magnet (desactivados)"
             elif is_mmkv_source and mmkv_empty_category == "ficha sin fuentes publicadas":
                 tail_ccv = "ficha sin fuentes publicadas"
             elif pref_prov and pref_prov != "auto":

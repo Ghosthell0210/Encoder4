@@ -3457,3 +3457,46 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
 - Pendiente: revisión en GitHub y prueba real en VPS con dependencias reales (Python 3.11 + aiohttp/Hydrogram + cloudflared) confirmando el contrato de /health, la readiness efectiva en Quick/Named Tunnel y el diagnóstico getChatMenuButton/getMe.
 ================================================================================
+
+
+72. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT d35f193: COMPUERTA DE MENÚ Y ESTADO UNVERIFIED
+--------------------------------------------------------------------------------
+1) ALCANCE Y EVIDENCIA
+- Commit revisado: d35f193203f63fbb00f11b1f103d3589ac6472bb (feat(webapp): defer startup menu sync for named tunnels and update unverified state handling).
+- Inspeccionados directamente:
+  * bot_source/telegram-bot/bot.py.
+  * bot_source/telegram-bot/core/webapp_telegram.py.
+  * bot_source/telegram-bot/core/webapp_tunnel.py.
+  * bot_source/telegram-bot/tests/test_webapp_deploy.py.
+  * bot_source/telegram-bot/tests/test_webapp_tunnel.py (diff).
+  * auditoria_encoder4.txt, sección 71.
+- La sección 71 informa compileall y 23 tests OK con Python 3.11.2. Son resultados reportados por Gemini; no ejecutados independientemente por ChatGPT en esta revisión.
+- GitHub Actions push runs consultados para este SHA: no se devolvieron runs. Esto no prueba fallo ni éxito de CI.
+- No hay validación real de VPS, cloudflared ni Telegram.
+
+2) CORRECCIÓN CONFIRMADA
+- Para túnel nombrado con token y WEBAPP_URL configurada, bot.py ahora llama should_defer_startup_menu_sync() y omite la sincronización inicial del botón.
+- apply_tunnel_webapp_url_and_sync_menu() se invoca desde on_url_ready, después de DNS + healthcheck exitoso. Esto resuelve el hallazgo de sincronización prematura para el caso named tunnel revisado.
+- _announce_when_ready() cambia a state="unverified" y guarda last_error explícito cuando agota intentos sin healthcheck exitoso mientras el proceso sigue vivo. Es más claro que dejarlo en "preparing" indefinidamente.
+- No se modificaron webapp_dist ni webapp_staging.
+
+3) NUEVO HALLAZGO CONFIRMADO — QUICK TUNNEL CON WEBAPP_URL PRECONFIGURADA
+- should_defer_startup_menu_sync() devuelve (not has_url) or has_token.
+- Sin embargo, en core/webapp_tunnel.py:_spawn_once(), la selección del modo depende exclusivamente de la presencia de webapp_cloudflared_token:
+  * con token: ejecuta cloudflared tunnel run (named tunnel);
+  * sin token: ejecuta cloudflared tunnel --url <target_url> (Quick Tunnel) y espera detectar una URL trycloudflare dinámica en stdout.
+- Por tanto, cuando WEBAPP_CLOUDFLARED_ENABLED=True, WEBAPP_CLOUDFLARED_TOKEN está vacío y WEBAPP_URL contiene una URL previa/manual, el proceso sigue siendo Quick Tunnel y su URL efectiva será dinámica. Pero should_defer_startup_menu_sync() devuelve False por has_url=True/has_token=False, y bot.py puede publicar prematuramente el botón apuntando a WEBAPP_URL antigua antes de que el nuevo Quick Tunnel pase el healthcheck.
+- La matriz de test actual codifica este caso como False ("manual sin token"), por lo que confirma una premisa incorrecta y no detecta el problema.
+- Corrección solicitada a Gemini: si webapp_api_present=True, WEBAPP_ENABLED=True, WEBAPP_CLOUDFLARED_ENABLED=True y WEBAPP_TLS_ENABLED=False, diferir siempre la sincronización inicial, independientemente de WEBAPP_URL y token. La rama sin token es Quick Tunnel y también debe esperar URL detectada + healthcheck. Actualizar el test para que cloudflared habilitado + URL preconfigurada + token vacío devuelva True, y añadir integración Quick Tunnel que compruebe que no sincroniza antes de URL/healthcheck y que sincroniza la URL trycloudflare validada después.
+
+4) CALIDAD DE PRUEBAS / OBSERVACIONES
+- test_startup_menu_sync_deferred_for_named_tunnel_and_runs_on_ready cubre el helper y simula WebAppTunnelManager/callback, pero no ejecuta el flujo real de arranque de bot.py. La comprobación de bot.py es textual (orden de dos cadenas). Recomendar una prueba de integración que invoque una función de arranque extraída o pruebe el orquestador real, no solo una reproducción del flujo en el test.
+- El estado unverified se asigna tras agotar reintentos, pero no se observa una nueva verificación periódica mientras el proceso cloudflared permanezca vivo. La recuperación ocurrirá si el supervisor reinicia el proceso; si el endpoint se recupera por sí solo después de agotar los intentos, no hay evidencia en este diff de que readiness/menu se reevalúen. Definir si esto es intencional o añadir reintento/backoff de healthcheck sin reiniciar el túnel.
+- La matriz actual contempla manual sin token como no diferido, pero ese caso, con cloudflared habilitado, es Quick Tunnel según _spawn_once(); corregir la expectativa como parte del hallazgo 3.
+
+5) CONCLUSIÓN
+- El commit resuelve el fallo de arranque prematuro para túneles nombrados con token y mejora el estado diagnóstico de readiness agotada.
+- Persiste un caso equivalente en Quick Tunnel cuando WEBAPP_URL ya está configurada. Este es el siguiente hallazgo prioritario.
+- No se modificó código de producción en esta revisión. Los hallazgos y la solicitud de corrección se registran aquí para Gemini.
+- No afirmar validación de producción hasta pruebas reales en VPS y Telegram.
+================================================================================

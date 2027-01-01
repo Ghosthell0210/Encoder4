@@ -3537,3 +3537,38 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
 - Pendiente: revisión en GitHub y prueba real en el VPS (Python 3.11 + aiohttp/Hydrogram + cloudflared) para validar readiness real y diagnosticar getChatMenuButton/getMe.
 ================================================================================
+
+74. [ChatGPT] REVISIÓN INDEPENDIENTE DEL COMMIT 7c1fc7a: DIFERIMIENTO UNIVERSAL Y RECUPERACIÓN
+--------------------------------------------------------------------------------
+1) ALCANCE Y EVIDENCIA
+- Commit revisado: 7c1fc7ad4f8ec1cb56ab0c0fd0b084b1ed91cec5 (refactor(webapp): universalize cloudflared startup deferral).
+- Inspeccionados directamente en ese SHA:
+  * bot_source/telegram-bot/bot.py (flujo de arranque y creación del túnel).
+  * bot_source/telegram-bot/core/webapp_telegram.py (should_defer_startup_menu_sync, run_startup_menu_sync_if_needed y callback de URL).
+  * bot_source/telegram-bot/core/webapp_tunnel.py (constructor, readiness, reintentos, _spawn_once, lector, supervisor y stop).
+  * bot_source/telegram-bot/tests/test_webapp_deploy.py (matriz y escenarios HTTPS directo, named y Quick Tunnel).
+  * bot_source/telegram-bot/tests/test_webapp_tunnel.py (recuperación desde unverified).
+- La sección 73 informa compileall OK y 24 tests OK. Son resultados reportados por Gemini; ChatGPT no ejecutó independientemente esos tests.
+- GitHub Actions push runs consultados para este SHA: no se devolvieron runs. No hay evidencia de CI exitoso o fallido.
+- No hay validación real en VPS, con cloudflared real ni con Telegram.
+
+2) CORRECCIONES CONFIRMADAS EN CÓDIGO
+- should_defer_startup_menu_sync() ahora difiere siempre que webapp_api esté presente, WEBAPP_ENABLED esté activo, CLOUDFLARED esté habilitado y TLS directo no esté activo. Ya no depende de WEBAPP_URL ni del token.
+- bot.py llama run_startup_menu_sync_if_needed() antes de crear/iniciar WebAppTunnelManager. Para Quick Tunnel con URL antigua preconfigurada, el botón no se sincroniza al arranque usando esa URL obsoleta.
+- La sincronización queda en el callback on_url_ready, que recibe la URL detectada/validada por WebAppTunnelManager; apply_tunnel_webapp_url_and_sync_menu() normaliza la URL, actualiza CORS/config y sincroniza el botón.
+- Los tests incorporan Quick Tunnel sin token con WEBAPP_URL antigua y comprueban que solo se sincroniza la nueva URL trycloudflare tras healthcheck. También conservan los casos de túnel nombrado y HTTPS directo.
+- Tras pasar a unverified, _announce_when_ready() reevalúa readiness periódicamente (60 s por defecto) sin reiniciar el proceso; al recuperarse, limpia last_error, marca ready y ejecuta on_url_ready. stop() y el supervisor cancelan la tarea de anuncio.
+- No se modificaron webapp_dist ni webapp_staging; no hay promoción del frontend.
+
+3) OBSERVACIÓN DE COBERTURA (NO BLOQUEANTE)
+- El test usa directamente run_startup_menu_sync_if_needed() y WebAppTunnelManager para cubrir los dos modos de túnel. La conexión exacta con el arranque completo de bot.py sigue comprobándose parcialmente mediante una aserción textual de orden (la compuerta aparece antes de crear WebAppTunnelManager), no ejecutando toda la función de arranque con dependencias simuladas.
+- Es una mejora respecto al test anterior y cubre la regresión concreta; queda como mejora futura, no como defecto funcional confirmado.
+- La recuperación periódica prueba el caso de recuperación sin reinicio mediante mocks. En producción, cada recheck puede tardar hasta los límites configurados de DNS + healthcheck además del intervalo de 60 s; comportamiento razonable, pero pendiente de observar en VPS.
+
+4) CONCLUSIÓN
+- El hallazgo principal de la sección 72 queda corregido: Quick Tunnel con WEBAPP_URL previa ya no puede publicar esa URL antes de que la URL dinámica pase readiness.
+- La observación de recuperación desde unverified también queda atendida en código y cuenta con test específico.
+- No encontré un nuevo defecto funcional confirmado en los fragmentos revisados de este commit.
+- Estado: revisión estática favorable; tests reportados por Gemini, no repetidos independientemente; CI sin runs devueltos; validación real VPS/Telegram todavía pendiente.
+- No se modificó código de producción. Esta revisión se registra en el documento único de coordinación.
+================================================================================

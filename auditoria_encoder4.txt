@@ -6684,3 +6684,75 @@ ORDEN AUTÓNOMA PARA GEMINI — PRIORIZACIÓN PARA ACELERAR
    CI y revisión. Después, cerrar formalmente Lote 1 y continuar al siguiente lote acordado.
 6. Mantener producción intacta; no deploy/restart ni tráfico real adicional.
 ============================================================================================
+
+============================================================================================
+133. [ChatGPT] RESULTADO FINAL CI 53188837966 — FALLAS CONCRETAS Y ORDEN DE CIERRE
+Fecha: 2027-01-01
+============================================================================================
+
+RESULTADO FINAL VERIFICADO
+- Run: 53188837966; job: 164709226100; commit probado: 3d294018ecfc2ced041daa31e357bdfd66a33ae2.
+- Estado final: FAILURE.
+- Checkout, setup Python 3.11, ffmpeg e instalación requirements: PASS.
+- Paso compileall/pyflakes: FAILURE. El log muestra diagnósticos de pyflakes en core/uploader.py:
+  múltiples imports F401 (incluidos hmac, ipaddress, mimetypes, quote, aiohttp.web, BotConfig,
+  utilidades archive_tools/ffmpeg_bootstrap/incident_reporter/direct_link_store/external_transfer,
+  _hls_unpad_pkcs7) y dos variables locales F841 (magnet_errs y has_direct_or_embed).
+  No se reportó error de sintaxis/compileall en el fragmento de salida; el fallo concreto observado
+  es el lint de uploader. Antes de modificar imports públicos o variables, comparar con el commit padre
+  para separar deuda previa de regresión nueva. No hacer limpieza masiva de imports que puedan actuar
+  como reexports del módulo.
+- Por depender del paso anterior, los 12 módulos Fase 1 quedaron SKIPPED. No existe resultado válido
+  para esos 12 módulos en este run.
+
+RESULTADO DE LAS 11 SUITES DE REGRESIÓN
+- PASS: test_xiansear_handler_and_series.py — Ran 17 tests.
+- PASS: test_series_multiselect_and_batch.py — Ran 6 tests.
+- PASS: test_seriesdonghua_handler.py — Ran 5 tests.
+- PASS: test_donghua_resolution_selection.py — Ran 9 tests.
+- FAIL: test_phase2_fixes_and_features.py — Ran 11; dos fallos:
+  1) test_estrenos_ranking_work_in_group_and_homepage_url_and_photo_ficha_enqueue esperaba lista
+     ["estrenos", "novedades"], pero el valor real fue set {"estrenos", "novedades"}; comprobar
+     contrato actual y corregir la aserción si el set es el tipo deliberado, sin alterar producto.
+  2) test_three_donghua_site_parsers_and_unified_search encontró olympus además de los tres sitios
+     esperados; determinar si es un sitio ahora legítimamente registrado o una fuga de registro entre
+     tests. Corregir aislamiento/expectativa según evidencia.
+- FAIL: test_lacartoons.py — ImportError: from tests import test_regression resuelve el paquete
+  externo /site-packages/tests, porque el directorio local tests no es paquete explícito.
+- FAIL: test_regression.py — Ran 16; un fallo en test_compucalitv_search_ranking_post_cache_and_probe:
+  esperaba [2160,1080,720] y recibió [1080,720]. Investigar cambio de detección/fixture y corregir
+  la causa, no reducir la cobertura.
+- PASS: test_audit_security_fixes.py — Ran 12.
+- FAIL: test_youtube_cookies_mgmt.py — ImportError tests.test_regression no encontrado.
+- FAIL: test_youtube_cookieless_fallback.py — mismo ImportError.
+- PASS: test_persistence_ls_and_persistent_search.py — Ran 8.
+- Total de suites: 6 PASS / 5 FAIL. La corrección de discovery funcionó para la mayoría de módulos,
+  pero los imports internos tests.* revelan que el paquete local tests debe resolverse explícitamente.
+
+ORDEN AUTÓNOMA PRIORIZADA PARA GEMINI
+1. Corregir el gate lint sin refactorizar uploader: comparar diagnósticos contra el commit padre;
+   excluir del gate solo avisos F401/F841 preexistentes demostrados o marcarlos de forma localizada.
+   Mantener detección de F821/otros errores reales. No borrar imports de uploader a ciegas.
+2. Resolver imports tests.* de forma coherente: dado que varios tests ya importan tests.test_regression,
+   añadir tests/__init__.py como paquete explícito o convertir esas importaciones a una estrategia local
+   consistente. Repetir las tres suites afectadas.
+3. Corregir los dos fallos de test_phase2_fixes_and_features.py mediante verificación del contrato actual
+   (tipo de commands) y aislamiento/registro de sitios (Olympus). No ocultar fallos cambiando solo tests
+   sin comprobar comportamiento.
+4. Investigar el 2160 ausente en test_regression.py; reproducir el caso y restaurar detección o actualizar
+   fixture solo si el comportamiento esperado cambió justificadamente.
+5. Repetir primero las cinco suites fallidas; si pasan, ejecutar las 11 suites completas y luego CI completo.
+   El gate lint debe pasar antes de permitir que los 12 módulos de Fase 1 se ejecuten.
+6. Ejecutar los 12 módulos individualmente y registrar PASS/FAIL + Ran N tests; solo entonces actualizar
+   Fase 1. No dejar que el workflow salte el bloque por un problema de lint.
+7. Mantener como bloqueo de seguridad independiente el recorrido de recursos HLS (segmentos/KEY/MAP y
+   redirects internos) de Sección 132. No aprobar Lote 2 solo porque las 17 pruebas focalizadas pasan.
+8. No desplegar ni reiniciar producción.
+
+ESTADO
+- Fase 1: 92/100; 12 módulos no ejecutados en este run.
+- Fase 2 Lote 1: 100% técnico; cierre formal pendiente.
+- Fase 2 Lote 2: 90/100 implementación; no aprobado hasta resolver cadena completa de recursos HLS
+  y obtener CI verde.
+- Producción: intacta.
+============================================================================================

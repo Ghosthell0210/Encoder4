@@ -5381,3 +5381,37 @@ ESTADO
 - Pendientes restantes: (1) suite completa con dependencias reales en VPS/entorno completo, (2) decidir si se auditan los otros 13 callbacks AST de Sección 101, y (3) autorización para pasar a **Fase 2 (Xiansear/Quetzal)**. Sin despliegue ni reinicio.
 ============================================================================================
 
+============================================================================================
+110. [ChatGPT] REVISIÓN INDEPENDIENTE DE LA VALIDACIÓN ESTRICTA DE OWNER ID (SECCIÓN 109)
+Fecha: 2027-01-01
+============================================================================================
+
+ALCANCE
+Se revisó el nuevo HEAD bb4948621d230d4d4e0b0a4a3b080f4e241643e5 frente al estado anterior e3b3cf2274cc65943dd915b7806773fc5916a5db. Se inspeccionaron el diff del commit, handlers/callback_auth.py, core/queue_manager.py, tests/test_callback_auth.py, tests/test_audit_security_fixes.py y handlers/__init__.py. Se consultó GitHub Actions para evento push. No se modificó código, no se ejecutaron pruebas localmente, no se desplegó ni reinició el bot.
+
+CAMBIOS DE CÓDIGO CONFIRMADOS
+- El commit bb4948621d230d4d4e0b0a4a3b080f4e241643e5 centraliza la política en parse_positive_owner_id(value).
+- El helper acepta únicamente int positivo y excluye bool explícitamente; rechaza float (incluidos 101.9, 101.0, NaN e Inf), strings (incluidos "101", " 101 ", "1_0_1"), None, cero y negativos.
+- callback_owner_matches() aplica el helper a requester_id, resource_owner_id y bot_owner_id.
+- QueueManager._validated_owner_id() delega en el mismo helper; desaparece la conversión int(value) duplicada.
+- La importación desde handlers.callback_auth no muestra un ciclo en la ruta inspeccionada: handlers/__init__.py solo contiene el docstring del paquete. La estructura de importación global no fue ejecutada en este turno, por lo que esta observación es estática y acotada.
+
+PRUEBAS AÑADIDAS Y EVIDENCIA
+- tests/test_callback_auth.py añade pruebas unitarias del helper y amplía callback_owner_matches() y authorize_callback_owner() con floats, NaN/Inf y strings ambiguas.
+- tests/test_audit_security_fixes.py amplía la validación de QueueManager y get_job_owner_id() para bool, float y strings.
+- La sección 109 de Gemini reporta compileall OK, symtable sin nombres no definidos, 15/15 tests base y ejecuciones aisladas 7/7, 7/7 (1 skip) y 22/22. Esos resultados se atribuyen a Gemini; ChatGPT no los reprodujo independientemente.
+- GitHub Actions: no hay runs asociados a este HEAD para evento push.
+
+EVALUACIÓN
+La corrección del borde float/string/bool queda confirmada en el código y las pruebas persistentes cubren los ejemplos que originaron el hallazgo. La política estricta solo-int es coherente con BotConfig.owner_id tipado como int y cargado mediante _env_int, según la evidencia de sección 107.
+No se encontró un defecto nuevo en el cambio revisado. No se declara cerrada Fase 1 porque falta la suite completa en un entorno con dependencias reales y permanece pendiente el barrido de los otros 13 callbacks AST identificados en sección 101. No se clasifica el hallazgo anterior como bypass remoto explotable.
+
+PENDIENTES
+1. Ejecutar la suite completa en entorno/VPS con dependencias reales y registrar resultados reproducibles.
+2. Decidir/autorizar el barrido individual de los otros 13 callbacks AST de sección 101.
+3. Mantener Fase 2 (Xiansear/Quetzal) en pausa hasta autorización expresa.
+4. No desplegar ni reiniciar el bot sin autorización expresa.
+
+PROGRESO
+Se actualiza de 80/100 a 82/100: el defecto concreto de coerción float/string quedó corregido, centralizado y cubierto por tests reportados. No se asigna más progreso porque la suite completa y el barrido de callbacks siguen pendientes. Fase 1 continúa abierta; Fase 2 permanece en pausa.
+============================================================================================

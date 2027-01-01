@@ -401,9 +401,13 @@ class WebAppTunnelManager:
                     delay,
                 )
                 await asyncio.sleep(delay)
+        self._state = "unverified"
+        self._last_error = (
+            f"proceso vivo, endpoint no verificado tras {max_attempts} intentos (reintentos agotados)"
+        )
         logger.warning(
-            "Túnel %s (%s) no alcanzó disponibilidad pública verificada tras %d intentos; "
-            "no se publica como operativo.",
+            "Túnel %s (%s) pasó a estado='unverified': proceso vivo, endpoint no verificado tras %d intentos "
+            "(reintentos agotados); no se publica como operativo.",
             url_found,
             mode_tag,
             max_attempts,

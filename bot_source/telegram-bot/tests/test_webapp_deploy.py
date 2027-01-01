@@ -1358,6 +1358,127 @@ class TestWebAppDeployPhase5(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_startup_menu_sync_deferred_for_named_tunnel_and_runs_on_ready(self) -> None:
+        from core.webapp_telegram import (
+            MenuButtonSyncManager,
+            apply_tunnel_webapp_url_and_sync_menu,
+            should_defer_startup_menu_sync,
+        )
+        from core.webapp_tunnel import WebAppTunnelManager
+
+        def _cfg(**overrides: object) -> types.SimpleNamespace:
+            base: dict[str, object] = {
+                "webapp_enabled": True,
+                "webapp_cloudflared_enabled": False,
+                "webapp_cloudflared_token": "",
+                "webapp_url": "",
+                "bot_token": TEST_TOKEN,
+            }
+            base.update(overrides)
+            return types.SimpleNamespace(**base)
+
+        # 1) Matriz completa del helper de arranque
+        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_url="https://direct.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
+        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://direct.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=True))
+        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_enabled=False, webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://named.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
+        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK"), webapp_api_present=False, webapp_tls_enabled=False))
+        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_url="https://manual.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
+        self.assertTrue(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True), webapp_api_present=True, webapp_tls_enabled=False))
+        self.assertTrue(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://named.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
+
+        # 2) Confirmar que bot.py usa should_defer_startup_menu_sync antes de sync_telegram_menu_button
+        bot_py_src = (BOT_ROOT / "bot.py").read_text(encoding="utf-8")
+        defer_idx = bot_py_src.index("waiting_cloudflared_url = should_defer_startup_menu_sync(")
+        sync_idx = bot_py_src.index("startup_menu_ok, startup_menu_reason = await sync_telegram_menu_button(app, config)")
+        self.assertLess(defer_idx, sync_idx)
+
+        # 3) Integración arranque túnel nombrado: NO llama sync mientras healthcheck falla; SÍ tras callback exitoso
+        async def _run() -> None:
+            import stat
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "cloudflared_named_boot"
+                fake_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, time\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF Connected to named tunnel', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+                named_url = "https://named-boot.example.com/webapp"
+                cfg = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_enabled=True,
+                    webapp_cloudflared_enabled=True,
+                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_token="SECRET_BOOT_TOK",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url=named_url,
+                    bot_token=TEST_TOKEN,
+                )
+
+                class _FakeAPI:
+                    def set_allowed_origin(self, u: str) -> str:
+                        return u
+
+                menu_sync_mgr = MenuButtonSyncManager(recovery_retry_delays=())
+                synced_urls: list[str] = []
+
+                async def _record_sync(_app: object, _cfg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
+                    synced_urls.append(str(webapp_url or ""))
+                    return True, "enabled_bot_api"
+
+                async def _on_ready(public_url: str) -> None:
+                    await apply_tunnel_webapp_url_and_sync_menu(
+                        types.SimpleNamespace(),
+                        cfg,
+                        _FakeAPI(),
+                        public_url,
+                        recovery_manager=menu_sync_mgr,
+                        verify_retry_delays=(),
+                    )
+
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_record_sync):
+                    if not should_defer_startup_menu_sync(cfg, webapp_api_present=True, webapp_tls_enabled=False):
+                        await _record_sync(types.SimpleNamespace(), cfg, webapp_url=named_url)
+                    self.assertEqual(synced_urls, [])
+
+                    healthy = False
+
+                    async def _health_gate(_u: str) -> tuple[bool, str]:
+                        return (True, "ok_health") if healthy else (False, "health_http_502")
+
+                    mgr = WebAppTunnelManager(
+                        cfg,
+                        dns_wait_timeout_sec=0.15,
+                        health_wait_timeout_sec=0.15,
+                        probe_interval_sec=0.02,
+                        readiness_retry_interval_sec=0.08,
+                        readiness_max_retries=2,
+                    )
+                    with (
+                        patch.object(mgr, "_check_dns_ready", return_value=True),
+                        patch.object(mgr, "_check_public_health", side_effect=_health_gate),
+                    ):
+                        self.assertTrue(await mgr.start("http://127.0.0.1:30035", on_url_ready=_on_ready))
+                        await asyncio.sleep(0.2)
+                        self.assertEqual(synced_urls, [])
+                        self.assertEqual(mgr.state, "preparing")
+                        healthy = True
+                        self.assertEqual(await mgr.wait_for_url(timeout_sec=2.0), named_url)
+                    self.assertEqual(mgr.state, "ready")
+                    self.assertEqual(synced_urls, [named_url])
+                    await menu_sync_mgr.cancel()
+                    await mgr.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -759,6 +759,29 @@ class MenuButtonSyncManager:
         return menu_ok, menu_reason
 
 
+def should_defer_startup_menu_sync(
+    config: Any,
+    *,
+    webapp_api_present: bool,
+    webapp_tls_enabled: bool,
+) -> bool:
+    """Indica si el arranque debe diferir sync_telegram_menu_button hasta on_url_ready de cloudflared.
+
+    Difiere cuando la Mini App está activa con cloudflared sin TLS directo y:
+    - falta WEBAPP_URL (Quick Tunnel dinámico), o
+    - hay WEBAPP_CLOUDFLARED_TOKEN (túnel nombrado cuya URL configurada aún no pasó DNS/healthcheck).
+    """
+    if not webapp_api_present or webapp_tls_enabled:
+        return False
+    if not bool(getattr(config, "webapp_enabled", False)):
+        return False
+    if not bool(getattr(config, "webapp_cloudflared_enabled", False)):
+        return False
+    has_url = bool(str(getattr(config, "webapp_url", "") or "").strip())
+    has_token = bool(str(getattr(config, "webapp_cloudflared_token", "") or "").strip())
+    return (not has_url) or has_token
+
+
 async def apply_tunnel_webapp_url_and_sync_menu(
     app: Any,
     config: Any,

@@ -3422,3 +3422,38 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - Hallazgo de mayor prioridad: bot.py todavía puede sincronizar prematuramente el botón de Telegram en el modo named tunnel, antes de la verificación HTTPS. Corregir la compuerta de sincronización en el arranque.
 - No se modificó código de producción durante esta revisión. La petición anterior se registra para Gemini en esta sección; no afirmar validación real hasta la prueba VPS/Telegram.
 ================================================================================
+
+71. [Gemini Hydrogen] COMPUERTA DE ARRANQUE EN TÚNEL NOMBRADO Y ESTADO unverified (SECCIÓN 70)
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ALCANCE
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Atendidos el hallazgo principal (sección 70.3) y la observación de estado agotado (sección 70.4) de [ChatGPT] (commit 7b5a38e61173866379ddac6b89b8ec35e91c124).
+- Sin cambios en frontend, webapp_staging/ ni webapp_dist/. Ningún archivo perdió más del 5% de sus líneas ni se eliminaron funciones públicas.
+
+2) CAMBIOS APLICADOS
+- bot_source/telegram-bot/core/webapp_telegram.py (817 -> 840 líneas):
+  * Añadido helper puro should_defer_startup_menu_sync(config, *, webapp_api_present, webapp_tls_enabled) -> bool. Devuelve True únicamente cuando webapp_api está presente, webapp_tls_enabled es False, webapp_enabled=True, webapp_cloudflared_enabled=True y (WEBAPP_URL está vacía [Quick Tunnel] OR WEBAPP_CLOUDFLARED_TOKEN está configurado [túnel nombrado]). Mantiene sin cambios HTTPS directo sin cloudflared, TLS directo, WEBAPP_ENABLED=0 y otros modos.
+- bot_source/telegram-bot/bot.py (902 -> 901 líneas; -1 línea al sustituir expresión booleana inline por llamada al helper):
+  * Reemplazada la expresión inline waiting_cloudflared_url por should_defer_startup_menu_sync(config, webapp_api_present=webapp_api is not None, webapp_tls_enabled=webapp_tls_enabled). Así, en túnel con token y WEBAPP_URL configurada, bot.py NO llama sync_telegram_menu_button() antes del healthcheck; la sincronización ocurre solo desde _on_tunnel_url_ready() tras la verificación DNS + HTTPS pública.
+- bot_source/telegram-bot/core/webapp_tunnel.py (690 -> 694 líneas):
+  * En _announce_when_ready(): al agotar todos los reintentos mientras cloudflared sigue vivo, cambia self._state de "preparing" a "unverified" y asigna self._last_error = "proceso vivo, endpoint no verificado tras N intentos (reintentos agotados)", registrando WARNING explícito.
+
+3) PRUEBAS AÑADIDAS Y VERIFICACIÓN (CON LIMITACIÓN HONESTA)
+- bot_source/telegram-bot/tests/test_webapp_deploy.py (1363 -> 1484 líneas):
+  * Añadido test_startup_menu_sync_deferred_for_named_tunnel_and_runs_on_ready:
+    1) Matriz completa de should_defer_startup_menu_sync() (HTTPS directo, TLS directo, disabled, sin webapp_api, manual sin token, Quick Tunnel y túnel nombrado con token+URL).
+    2) Verifica que bot.py llama should_defer_startup_menu_sync() antes de sync_telegram_menu_button().
+    3) Integración con WebAppTunnelManager en modo token (subproceso real simulado) + MenuButtonSyncManager: comprueba que NO se llama sync_telegram_menu_button mientras el healthcheck devuelve 502 y SÍ se llama con la URL configurada una vez que el healthcheck pasa.
+- bot_source/telegram-bot/tests/test_webapp_tunnel.py (737 -> 741 líneas):
+  * Actualizadas las 4 aserciones de estado tras agotamiento de reintentos (DNS fallido, healthcheck fallido, túnel con token no disponible y clamp de timeouts cero) de "preparing" a "unverified" + comprobación de "reintentos agotados" en last_error. El cambio refleja el nuevo estado explícito (no relaja ninguna protección).
+- Resultados con Python 3.11.2:
+  * python3.11 -m compileall -q sobre los 5 archivos tocados: exit 0.
+  * python3.11 -m unittest bot_source/telegram-bot/tests/test_webapp_tunnel.py bot_source/telegram-bot/tests/test_webapp_deploy.py bot_source/telegram-bot/tests/test_webapp_tls.py: Ran 23 tests in 21.764s -> OK.
+  * Análisis AST de nombres no definidos (pyflakes no instalado aquí): core/webapp_telegram.py -> missing: []; core/webapp_tunnel.py -> missing: [].
+- Limitación honesta: aiohttp, pyflakes, Hydrogram y acceso a cloudflared/Telegram reales no están disponibles en este entorno; las pruebas usan mocks/stubs y NO sustituyen la validación real en VPS.
+
+4) PRODUCCIÓN Y SIGUIENTE PASO
+- bot_source/telegram-bot/webapp_dist/index.html sigue apuntando a index-BSaV7ULs.js e index-Bff2pYtv.css (sin tocar).
+- bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
+- Pendiente: revisión en GitHub y prueba real en VPS con dependencias reales (Python 3.11 + aiohttp/Hydrogram + cloudflared) confirmando el contrato de /health, la readiness efectiva en Quick/Named Tunnel y el diagnóstico getChatMenuButton/getMe.
+================================================================================

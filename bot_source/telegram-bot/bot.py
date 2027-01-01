@@ -648,12 +648,12 @@ async def main() -> None:
     await _sync_bot_commands(app, config.owner_id)
     startup_menu_ok = False
     startup_menu_reason = ""
-    waiting_cloudflared_url = (
-        webapp_api is not None
-        and bool(getattr(config, "webapp_enabled", False))
-        and bool(getattr(config, "webapp_cloudflared_enabled", False))
-        and not webapp_tls_enabled
-        and not str(getattr(config, "webapp_url", "") or "").strip()
+    from core.webapp_telegram import should_defer_startup_menu_sync
+
+    waiting_cloudflared_url = should_defer_startup_menu_sync(
+        config,
+        webapp_api_present=webapp_api is not None,
+        webapp_tls_enabled=webapp_tls_enabled,
     )
     if not waiting_cloudflared_url:
         try:

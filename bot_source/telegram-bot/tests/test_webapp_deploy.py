@@ -1362,6 +1362,7 @@ class TestWebAppDeployPhase5(unittest.TestCase):
         from core.webapp_telegram import (
             MenuButtonSyncManager,
             apply_tunnel_webapp_url_and_sync_menu,
+            run_startup_menu_sync_if_needed,
             should_defer_startup_menu_sync,
         )
         from core.webapp_tunnel import WebAppTunnelManager
@@ -1382,24 +1383,51 @@ class TestWebAppDeployPhase5(unittest.TestCase):
         self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://direct.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=True))
         self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_enabled=False, webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://named.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
         self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK"), webapp_api_present=False, webapp_tls_enabled=False))
-        self.assertFalse(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_url="https://manual.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
+        # Quick Tunnel sin token pero con WEBAPP_URL previa -> TAMBIÉN debe diferir
+        self.assertTrue(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_url="https://old-leftover.trycloudflare.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
         self.assertTrue(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True), webapp_api_present=True, webapp_tls_enabled=False))
         self.assertTrue(should_defer_startup_menu_sync(_cfg(webapp_cloudflared_enabled=True, webapp_cloudflared_token="TOK", webapp_url="https://named.example.com/webapp"), webapp_api_present=True, webapp_tls_enabled=False))
 
-        # 2) Confirmar que bot.py usa should_defer_startup_menu_sync antes de sync_telegram_menu_button
+        # 2) Confirmar que bot.py invoca run_startup_menu_sync_if_needed antes de iniciar cloudflared
         bot_py_src = (BOT_ROOT / "bot.py").read_text(encoding="utf-8")
-        defer_idx = bot_py_src.index("waiting_cloudflared_url = should_defer_startup_menu_sync(")
-        sync_idx = bot_py_src.index("startup_menu_ok, startup_menu_reason = await sync_telegram_menu_button(app, config)")
-        self.assertLess(defer_idx, sync_idx)
+        gate_idx = bot_py_src.index("await run_startup_menu_sync_if_needed(")
+        tunnel_idx = bot_py_src.index("webapp_tunnel = WebAppTunnelManager(config)")
+        self.assertLess(gate_idx, tunnel_idx)
 
-        # 3) Integración arranque túnel nombrado: NO llama sync mientras healthcheck falla; SÍ tras callback exitoso
+        # 3) Integración real con run_startup_menu_sync_if_needed + WebAppTunnelManager (named y Quick con URL previa)
         async def _run() -> None:
             import stat
 
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
-                fake_bin = tmp_path / "cloudflared_named_boot"
-                fake_bin.write_text(
+
+                class _FakeAPI:
+                    def set_allowed_origin(self, u: str) -> str:
+                        return u
+
+                # 3a) HTTPS directo sin cloudflared SÍ sincroniza inmediatamente
+                direct_cfg = _cfg(webapp_url="https://direct.example.com/webapp")
+                direct_calls: list[str] = []
+
+                async def _record_direct(_app: object, cfg_arg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
+                    direct_calls.append(str(webapp_url or getattr(cfg_arg, "webapp_url", "")))
+                    return True, "enabled_bot_api"
+
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_record_direct):
+                    deferred, d_ok, d_reason = await run_startup_menu_sync_if_needed(
+                        types.SimpleNamespace(),
+                        direct_cfg,
+                        webapp_api_present=True,
+                        webapp_tls_enabled=False,
+                    )
+                self.assertFalse(deferred)
+                self.assertTrue(d_ok)
+                self.assertEqual(d_reason, "enabled_bot_api")
+                self.assertEqual(direct_calls, ["https://direct.example.com/webapp"])
+
+                # 3b) Túnel nombrado con token + WEBAPP_URL: difiere hasta healthcheck positivo
+                fake_named_bin = tmp_path / "cloudflared_named_boot"
+                fake_named_bin.write_text(
                     "#!/usr/bin/env python3\n"
                     "import signal, time\n"
                     "stop = False\n"
@@ -1409,53 +1437,55 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                     "    time.sleep(0.05)\n",
                     encoding="utf-8",
                 )
-                fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+                fake_named_bin.chmod(fake_named_bin.stat().st_mode | stat.S_IXUSR)
 
                 named_url = "https://named-boot.example.com/webapp"
-                cfg = types.SimpleNamespace(
+                cfg_named = types.SimpleNamespace(
                     bin_dir=tmp_path,
                     webapp_enabled=True,
                     webapp_cloudflared_enabled=True,
-                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_bin=str(fake_named_bin),
                     webapp_cloudflared_token="SECRET_BOOT_TOK",
                     webapp_cloudflared_protocol="http2",
                     webapp_url=named_url,
                     bot_token=TEST_TOKEN,
                 )
-
-                class _FakeAPI:
-                    def set_allowed_origin(self, u: str) -> str:
-                        return u
-
                 menu_sync_mgr = MenuButtonSyncManager(recovery_retry_delays=())
-                synced_urls: list[str] = []
+                synced_named: list[str] = []
 
-                async def _record_sync(_app: object, _cfg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
-                    synced_urls.append(str(webapp_url or ""))
+                async def _record_named(_app: object, _cfg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
+                    synced_named.append(str(webapp_url or ""))
                     return True, "enabled_bot_api"
 
-                async def _on_ready(public_url: str) -> None:
+                async def _on_named_ready(public_url: str) -> None:
                     await apply_tunnel_webapp_url_and_sync_menu(
                         types.SimpleNamespace(),
-                        cfg,
+                        cfg_named,
                         _FakeAPI(),
                         public_url,
                         recovery_manager=menu_sync_mgr,
                         verify_retry_delays=(),
                     )
 
-                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_record_sync):
-                    if not should_defer_startup_menu_sync(cfg, webapp_api_present=True, webapp_tls_enabled=False):
-                        await _record_sync(types.SimpleNamespace(), cfg, webapp_url=named_url)
-                    self.assertEqual(synced_urls, [])
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_record_named):
+                    deferred_n, ok_n, reason_n = await run_startup_menu_sync_if_needed(
+                        types.SimpleNamespace(),
+                        cfg_named,
+                        webapp_api_present=True,
+                        webapp_tls_enabled=False,
+                    )
+                    self.assertTrue(deferred_n)
+                    self.assertFalse(ok_n)
+                    self.assertEqual(reason_n, "deferred_cloudflared")
+                    self.assertEqual(synced_named, [])
 
                     healthy = False
 
                     async def _health_gate(_u: str) -> tuple[bool, str]:
                         return (True, "ok_health") if healthy else (False, "health_http_502")
 
-                    mgr = WebAppTunnelManager(
-                        cfg,
+                    mgr_n = WebAppTunnelManager(
+                        cfg_named,
                         dns_wait_timeout_sec=0.15,
                         health_wait_timeout_sec=0.15,
                         probe_interval_sec=0.02,
@@ -1463,19 +1493,101 @@ class TestWebAppDeployPhase5(unittest.TestCase):
                         readiness_max_retries=2,
                     )
                     with (
-                        patch.object(mgr, "_check_dns_ready", return_value=True),
-                        patch.object(mgr, "_check_public_health", side_effect=_health_gate),
+                        patch.object(mgr_n, "_check_dns_ready", return_value=True),
+                        patch.object(mgr_n, "_check_public_health", side_effect=_health_gate),
                     ):
-                        self.assertTrue(await mgr.start("http://127.0.0.1:30035", on_url_ready=_on_ready))
+                        self.assertTrue(await mgr_n.start("http://127.0.0.1:30035", on_url_ready=_on_named_ready))
                         await asyncio.sleep(0.2)
-                        self.assertEqual(synced_urls, [])
-                        self.assertEqual(mgr.state, "preparing")
+                        self.assertEqual(synced_named, [])
+                        self.assertEqual(mgr_n.state, "preparing")
                         healthy = True
-                        self.assertEqual(await mgr.wait_for_url(timeout_sec=2.0), named_url)
-                    self.assertEqual(mgr.state, "ready")
-                    self.assertEqual(synced_urls, [named_url])
+                        self.assertEqual(await mgr_n.wait_for_url(timeout_sec=2.0), named_url)
+                    self.assertEqual(mgr_n.state, "ready")
+                    self.assertEqual(synced_named, [named_url])
                     await menu_sync_mgr.cancel()
-                    await mgr.stop()
+                    await mgr_n.stop()
+
+                # 3c) Quick Tunnel (sin token) con WEBAPP_URL antigua preconfigurada: difiere y sincroniza solo la nueva URL trycloudflare validada
+                fake_quick_bin = tmp_path / "cloudflared_quick_boot"
+                fake_quick_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, time\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF | https://fresh-quick-77.trycloudflare.com |', flush=True)\n"
+                    "print('INF Registered tunnel connection connIndex=0', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                fake_quick_bin.chmod(fake_quick_bin.stat().st_mode | stat.S_IXUSR)
+
+                stale_url = "https://stale-prev.trycloudflare.com/webapp"
+                fresh_url = "https://fresh-quick-77.trycloudflare.com/webapp"
+                cfg_quick = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_enabled=True,
+                    webapp_cloudflared_enabled=True,
+                    webapp_cloudflared_bin=str(fake_quick_bin),
+                    webapp_cloudflared_token="",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url=stale_url,
+                    bot_token=TEST_TOKEN,
+                )
+                quick_sync_mgr = MenuButtonSyncManager(recovery_retry_delays=())
+                synced_quick: list[str] = []
+
+                async def _record_quick(_app: object, _cfg: object, *, webapp_url: str | None = None, **_kw: object) -> tuple[bool, str]:
+                    synced_quick.append(str(webapp_url or ""))
+                    return True, "enabled_bot_api"
+
+                async def _on_quick_ready(public_url: str) -> None:
+                    await apply_tunnel_webapp_url_and_sync_menu(
+                        types.SimpleNamespace(),
+                        cfg_quick,
+                        _FakeAPI(),
+                        public_url,
+                        recovery_manager=quick_sync_mgr,
+                        verify_retry_delays=(),
+                    )
+
+                with patch("core.webapp_telegram.sync_telegram_menu_button", side_effect=_record_quick):
+                    deferred_q, _, _ = await run_startup_menu_sync_if_needed(
+                        types.SimpleNamespace(),
+                        cfg_quick,
+                        webapp_api_present=True,
+                        webapp_tls_enabled=False,
+                    )
+                    self.assertTrue(deferred_q)
+                    self.assertEqual(synced_quick, [])
+
+                    q_healthy = False
+
+                    async def _q_health(_u: str) -> tuple[bool, str]:
+                        return (True, "ok_health") if q_healthy else (False, "health_http_530")
+
+                    mgr_q = WebAppTunnelManager(
+                        cfg_quick,
+                        dns_wait_timeout_sec=0.15,
+                        health_wait_timeout_sec=0.15,
+                        probe_interval_sec=0.02,
+                        readiness_retry_interval_sec=0.08,
+                        readiness_max_retries=2,
+                    )
+                    with (
+                        patch.object(mgr_q, "_check_dns_ready", return_value=True),
+                        patch.object(mgr_q, "_check_public_health", side_effect=_q_health),
+                    ):
+                        self.assertTrue(await mgr_q.start("http://127.0.0.1:30035", on_url_ready=_on_quick_ready))
+                        await asyncio.sleep(0.2)
+                        self.assertEqual(synced_quick, [])
+                        self.assertNotIn(stale_url, synced_quick)
+                        q_healthy = True
+                        self.assertEqual(await mgr_q.wait_for_url(timeout_sec=2.0), "https://fresh-quick-77.trycloudflare.com")
+                    self.assertEqual(synced_quick, [fresh_url])
+                    self.assertEqual(cfg_quick.webapp_url, fresh_url)
+                    await quick_sync_mgr.cancel()
+                    await mgr_q.stop()
 
         asyncio.run(_run())
 

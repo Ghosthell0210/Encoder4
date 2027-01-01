@@ -767,19 +767,41 @@ def should_defer_startup_menu_sync(
 ) -> bool:
     """Indica si el arranque debe diferir sync_telegram_menu_button hasta on_url_ready de cloudflared.
 
-    Difiere cuando la Mini App está activa con cloudflared sin TLS directo y:
-    - falta WEBAPP_URL (Quick Tunnel dinámico), o
-    - hay WEBAPP_CLOUDFLARED_TOKEN (túnel nombrado cuya URL configurada aún no pasó DNS/healthcheck).
+    Difiere siempre que la Mini App esté activa con cloudflared habilitado y sin TLS directo,
+    independientemente de WEBAPP_URL y WEBAPP_CLOUDFLARED_TOKEN:
+    - con token: túnel nombrado pendiente de DNS + healthcheck público.
+    - sin token: Quick Tunnel dinámico cuya URL trycloudflare se obtiene en stdout (incluso si había WEBAPP_URL previa).
     """
     if not webapp_api_present or webapp_tls_enabled:
         return False
     if not bool(getattr(config, "webapp_enabled", False)):
         return False
-    if not bool(getattr(config, "webapp_cloudflared_enabled", False)):
-        return False
-    has_url = bool(str(getattr(config, "webapp_url", "") or "").strip())
-    has_token = bool(str(getattr(config, "webapp_cloudflared_token", "") or "").strip())
-    return (not has_url) or has_token
+    return bool(getattr(config, "webapp_cloudflared_enabled", False))
+
+
+async def run_startup_menu_sync_if_needed(
+    app: Any,
+    config: Any,
+    *,
+    webapp_api_present: bool,
+    webapp_tls_enabled: bool,
+) -> tuple[bool, bool, str]:
+    """Ejecuta la compuerta de arranque del botón de menú y devuelve (diferido, ok, motivo)."""
+    if should_defer_startup_menu_sync(
+        config,
+        webapp_api_present=webapp_api_present,
+        webapp_tls_enabled=webapp_tls_enabled,
+    ):
+        return True, False, "deferred_cloudflared"
+    try:
+        menu_ok, menu_reason = await sync_telegram_menu_button(app, config)
+        return False, menu_ok, menu_reason
+    except asyncio.CancelledError:
+        raise
+    except Exception as menu_exc:
+        reason = _sanitize_error_text(str(menu_exc), str(getattr(config, "bot_token", "") or ""))
+        logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", reason)
+        return False, False, reason
 
 
 async def apply_tunnel_webapp_url_and_sync_menu(

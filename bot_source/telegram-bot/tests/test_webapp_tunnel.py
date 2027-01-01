@@ -736,6 +736,68 @@ class TestWebAppTunnelAndStandaloneServer(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_unverified_recovers_without_restarting_process(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "cloudflared_recover"
+                fake_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, time\n"
+                    "stop = False\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))\n"
+                    "print('INF Connected to named tunnel', flush=True)\n"
+                    "while not stop:\n"
+                    "    time.sleep(0.05)\n",
+                    encoding="utf-8",
+                )
+                fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+                cfg = types.SimpleNamespace(
+                    bin_dir=tmp_path,
+                    webapp_cloudflared_bin=str(fake_bin),
+                    webapp_cloudflared_token="TOK_REC",
+                    webapp_cloudflared_protocol="http2",
+                    webapp_url="https://recover.example.com/webapp",
+                )
+                healthy = False
+                ready_calls: list[str] = []
+
+                async def _on_ready(u: str) -> None:
+                    ready_calls.append(u)
+
+                async def _hc(_u: str) -> tuple[bool, str]:
+                    return (True, "ok_health") if healthy else (False, "health_http_502")
+
+                mgr = WebAppTunnelManager(
+                    cfg,
+                    dns_wait_timeout_sec=0.06,
+                    health_wait_timeout_sec=0.06,
+                    probe_interval_sec=0.02,
+                    readiness_retry_interval_sec=0.05,
+                    readiness_max_retries=0,
+                    unverified_recheck_interval_sec=0.06,
+                )
+                with (
+                    patch.object(mgr, "_check_dns_ready", return_value=True),
+                    patch.object(mgr, "_check_public_health", side_effect=_hc),
+                ):
+                    self.assertTrue(await mgr.start("http://127.0.0.1:30035", on_url_ready=_on_ready))
+                    deadline = asyncio.get_running_loop().time() + 1.5
+                    while mgr.state != "unverified" and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.02)
+                    self.assertEqual(mgr.state, "unverified")
+                    self.assertEqual(ready_calls, [])
+                    self.assertEqual(mgr.restart_count, 0)
+                    healthy = True
+                    self.assertEqual(await mgr.wait_for_url(timeout_sec=1.5), "https://recover.example.com/webapp")
+                self.assertEqual(mgr.state, "ready")
+                self.assertEqual(mgr.last_error, "")
+                self.assertEqual(mgr.restart_count, 0)
+                self.assertEqual(ready_calls, ["https://recover.example.com/webapp"])
+                await mgr.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

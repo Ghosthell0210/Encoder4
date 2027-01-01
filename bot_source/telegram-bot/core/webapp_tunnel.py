@@ -202,6 +202,7 @@ class WebAppTunnelManager:
         probe_interval_sec: float = 0.5,
         readiness_retry_interval_sec: float = 10.0,
         readiness_max_retries: int = 3,
+        unverified_recheck_interval_sec: float = 60.0,
         restart_backoff_base_sec: float = 5.0,
         restart_backoff_max_sec: float = 45.0,
         skip_readiness_for_tests: bool = False,
@@ -222,6 +223,7 @@ class WebAppTunnelManager:
         self._skip_readiness_for_tests = bool(skip_readiness_for_tests)
         raw_dns = float(dns_wait_timeout_sec)
         raw_health = float(health_wait_timeout_sec)
+        raw_recheck = float(unverified_recheck_interval_sec)
         if not self._skip_readiness_for_tests:
             if raw_dns <= 0:
                 logger.warning("dns_wait_timeout_sec<=0 ignorado sin skip_readiness_for_tests=True; usando 0.5s mínimo.")
@@ -229,12 +231,15 @@ class WebAppTunnelManager:
             if raw_health <= 0:
                 logger.warning("health_wait_timeout_sec<=0 ignorado sin skip_readiness_for_tests=True; usando 0.5s mínimo.")
                 raw_health = 0.5
+            if raw_recheck <= 0:
+                raw_recheck = 60.0
         self._dns_wait_timeout_sec = max(0.0, raw_dns)
         self._health_wait_timeout_sec = max(0.0, raw_health)
         self._health_probe_timeout_sec = max(0.5, float(health_probe_timeout_sec))
         self._probe_interval_sec = max(0.02, float(probe_interval_sec))
         self._readiness_retry_interval_sec = max(0.05, float(readiness_retry_interval_sec))
         self._readiness_max_retries = max(0, int(readiness_max_retries))
+        self._unverified_recheck_interval_sec = max(0.05, raw_recheck)
         self._restart_backoff_base_sec = max(0.05, float(restart_backoff_base_sec))
         self._restart_backoff_max_sec = max(self._restart_backoff_base_sec, float(restart_backoff_max_sec))
 
@@ -407,11 +412,30 @@ class WebAppTunnelManager:
         )
         logger.warning(
             "Túnel %s (%s) pasó a estado='unverified': proceso vivo, endpoint no verificado tras %d intentos "
-            "(reintentos agotados); no se publica como operativo.",
+            "(reintentos agotados); reevaluando cada %.1fs sin reiniciar el proceso.",
             url_found,
             mode_tag,
             max_attempts,
+            self._unverified_recheck_interval_sec,
         )
+        while not self._stopping and self._proc is proc and proc.returncode is None:
+            await asyncio.sleep(self._unverified_recheck_interval_sec)
+            if self._stopping or self._proc is not proc or proc.returncode is not None:
+                return
+            ok = await self._wait_until_url_reachable(proc, url_found)
+            if self._stopping or self._proc is not proc or proc.returncode is not None:
+                return
+            if ok:
+                self._state = "ready"
+                self._last_error = ""
+                self._url_ready.set()
+                logger.info("Túnel HTTPS Mini App listo (%s, recuperado desde unverified): %s", mode_tag, display_url)
+                if on_url_ready is not None:
+                    try:
+                        await on_url_ready(url_found)
+                    except Exception as cb_exc:
+                        logger.warning("Error en callback on_url_ready (%s): %s", mode_tag, redact_secrets(str(cb_exc)))
+                return
 
     async def _spawn_once(
         self,

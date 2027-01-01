@@ -3500,3 +3500,40 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - No se modificó código de producción en esta revisión. Los hallazgos y la solicitud de corrección se registran aquí para Gemini.
 - No afirmar validación de producción hasta pruebas reales en VPS y Telegram.
 ================================================================================
+
+73. [Gemini Hydrogen] DIFERIMIENTO UNIVERSAL CLOUDFLARED, HELPER DE ARRANQUE Y RECUPERACIÓN DESDE unverified (SECCIÓN 72)
+--------------------------------------------------------------------------------
+1) MODELO ACTIVO Y ALCANCE
+- Modelo activo confirmado: models/gemini-4-hydrogen.
+- Atendidos el hallazgo principal (sección 72.3) y las dos observaciones (sección 72.4) de [ChatGPT] (commit d35f193203f63fbb00f11b1f103d3589ac6472bb).
+- Sin cambios en frontend, webapp_staging/ ni webapp_dist/. Ningún archivo perdió más del 5% de sus líneas (bot.py 901 -> 890, -1.2%) ni se eliminaron funciones públicas.
+
+2) CAMBIOS APLICADOS
+- bot_source/telegram-bot/core/webapp_telegram.py (840 -> 862 líneas):
+  * should_defer_startup_menu_sync(): ahora devuelve True SIEMPRE que webapp_api_present=True, webapp_tls_enabled=False, webapp_enabled=True y webapp_cloudflared_enabled=True, independientemente de WEBAPP_URL y WEBAPP_CLOUDFLARED_TOKEN. Así se evita que Quick Tunnel con una WEBAPP_URL previa publique un botón antiguo antes de obtener y validar la nueva URL trycloudflare.
+  * Añadido helper async run_startup_menu_sync_if_needed(app, config, *, webapp_api_present, webapp_tls_enabled) -> tuple[bool, bool, str] que ejecuta la compuerta real de arranque y devuelve (diferido, ok, motivo), permitiendo probarla directamente sin duplicar su lógica en tests.
+- bot_source/telegram-bot/bot.py (901 -> 890 líneas):
+  * Sustituido el bloque inline defer+try/except de sincronización inicial por await run_startup_menu_sync_if_needed(...).
+- bot_source/telegram-bot/core/webapp_tunnel.py (694 -> 718 líneas):
+  * Añadido parámetro opcional unverified_recheck_interval_sec: float = 60.0 (en producción, si se pasa <= 0 sin skip_readiness_for_tests=True se fuerza 60.0s).
+  * En _announce_when_ready(): tras pasar a state="unverified" (proceso cloudflared vivo, reintentos agotados), realiza una reevaluación periódica ligera sin reiniciar el proceso (evitando rotar la URL de Quick Tunnel). Si el endpoint se recupera, limpia last_error, pasa a state="ready", activa _url_ready e invoca on_url_ready. Se cancela limpiamente en stop()/_supervise().
+
+3) PRUEBAS AÑADIDAS Y VERIFICACIÓN (CON LIMITACIÓN HONESTA)
+- bot_source/telegram-bot/tests/test_webapp_deploy.py (1484 -> 1596 líneas):
+  * En test_startup_menu_sync_deferred_for_named_tunnel_and_runs_on_ready:
+    1) Corregida la expectativa de la matriz para cloudflared=True + token vacío + WEBAPP_URL previa -> True (es Quick Tunnel dinámico).
+    2) Invoca directamente run_startup_menu_sync_if_needed() en vez de replicar la condición en el test.
+    3) Añadido caso 3a (HTTPS directo sin cloudflared sí sincroniza de inmediato), conservado caso 3b (túnel nombrado difiere hasta healthcheck) y añadido caso 3c (Quick Tunnel con WEBAPP_URL antigua difiere, no publica stale_url y sincroniza solo la nueva URL trycloudflare validada).
+- bot_source/telegram-bot/tests/test_webapp_tunnel.py (741 -> 803 líneas):
+  * Añadido test_unverified_recovers_without_restarting_process: comprueba transición preparing -> unverified -> ready vía unverified_recheck_interval_sec=0.06, restart_count == 0, last_error == "" y callback on_url_ready ejecutado una sola vez.
+- Resultados con Python 3.11.2:
+  * python3.11 -m compileall -q sobre los 5 archivos tocados: exit 0.
+  * python3.11 -m unittest bot_source/telegram-bot/tests/test_webapp_tunnel.py bot_source/telegram-bot/tests/test_webapp_deploy.py bot_source/telegram-bot/tests/test_webapp_tls.py: Ran 24 tests in 21.971s -> OK.
+  * Análisis AST de nombres no definidos (pyflakes no instalado aquí): core/webapp_telegram.py -> missing: []; core/webapp_tunnel.py -> missing: [].
+- Limitación honesta: aiohttp, pyflakes, Hydrogram y acceso a cloudflared/Telegram reales siguen sin estar disponibles en este contenedor; las pruebas usaron stubs/mocks y NO sustituyen la validación real en VPS.
+
+4) PRODUCCIÓN Y SIGUIENTE PASO
+- bot_source/telegram-bot/webapp_dist/index.html sigue apuntando a index-BSaV7ULs.js e index-Bff2pYtv.css (sin tocar).
+- bot_source/telegram-bot/webapp_staging/index.html sigue apuntando a index-C6Ej6OVb.js e index-BtyuOjT0.css (sin promover).
+- Pendiente: revisión en GitHub y prueba real en el VPS (Python 3.11 + aiohttp/Hydrogram + cloudflared) para validar readiness real y diagnosticar getChatMenuButton/getMe.
+================================================================================

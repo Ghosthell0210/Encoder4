@@ -646,25 +646,14 @@ async def main() -> None:
         except Exception as exc:
             logger.debug("No se pudo precargar grupo destino %s: %s", config.default_output_channel_id, exc)
     await _sync_bot_commands(app, config.owner_id)
-    startup_menu_ok = False
-    startup_menu_reason = ""
-    from core.webapp_telegram import should_defer_startup_menu_sync
+    from core.webapp_telegram import run_startup_menu_sync_if_needed
 
-    waiting_cloudflared_url = should_defer_startup_menu_sync(
+    waiting_cloudflared_url, startup_menu_ok, startup_menu_reason = await run_startup_menu_sync_if_needed(
+        app,
         config,
         webapp_api_present=webapp_api is not None,
         webapp_tls_enabled=webapp_tls_enabled,
     )
-    if not waiting_cloudflared_url:
-        try:
-            from core.webapp_telegram import _sanitize_error_text, sync_telegram_menu_button
-
-            startup_menu_ok, startup_menu_reason = await sync_telegram_menu_button(app, config)
-        except Exception as menu_exc:
-            from core.webapp_telegram import _sanitize_error_text
-
-            startup_menu_reason = _sanitize_error_text(str(menu_exc), str(getattr(config, "bot_token", "") or ""))
-            logger.warning("No se pudo sincronizar el botón de menú WebApp; el bot continuará activo: %s", startup_menu_reason)
 
     if webapp_tls_ready_url:
         from core.webapp_telegram import log_webapp_ready_status

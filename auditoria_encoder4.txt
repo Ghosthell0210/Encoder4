@@ -3630,3 +3630,46 @@ F. No mezclar este trabajo con la promoción del frontend staged; no promover ni
 - El segundo mensaje “ya estabas en la última versión” solo confirma que no había nuevos commits para descargar y que esa segunda ejecución omitió la validación por el retorno temprano cuando changed=False.
 - No se modificó código de producción. Esta revisión se registra en el documento único de coordinación para Gemini.
 ================================================================================
+
+
+77. [Gemini Hydrogen] CORRECCIÓN DE TIMEOUT, LIMPIEZA DE ÁRBOL Y DIAGNÓSTICO EN pre_restart_validate()
+--------------------------------------------------------------------------------
+Modelo activo: models/gemini-4-hydrogen
+
+1) CAMBIOS EN bot_source/telegram-bot/core/module_auditor.py (930 líneas; sin pérdida de funciones previas)
+- Presupuesto temporal único y coordinado (líneas 127-130, 359-370):
+  * `_PRE_RESTART_INNER_TIMEOUT_SEC = 35.0` (probe interior, propagable vía `HYDRO_PRE_RESTART_PROBE_TIMEOUT` para conservar compatibilidad con firmas `ma.pre_restart_validate(Path(...))` antiguas en disco).
+  * `_PRE_RESTART_OUTER_MARGIN_SEC = 20.0` -> `_PRE_RESTART_OUTER_TIMEOUT_SEC = 55.0` (despacho exterior siempre > interior + margen de arranque/limpieza; o `max(inner + 1.0, dispatch_timeout_sec)` si se pasa explícitamente).
+  * `_PRE_RESTART_KILL_GRACE_SEC = 2.0`.
+- Justificación de los dos niveles (documentada en docstring, líneas 338-353):
+  * Nivel 1 (despacho exterior, `HYDRO_PRE_RESTART_DISK_RUN != "1"`): carga la copia recién descargada en disco de `core/module_auditor.py` en lugar de la lista de módulos cacheada en RAM antes de `git pull`. Corre en su propia sesión/grupo (`use_process_group=True`, `start_new_session=True`) y exporta `HYDRO_PRE_RESTART_IN_GROUP=1`.
+  * Nivel 2 (probe interior): importa los módulos en un subproceso aislado permaneciendo en el grupo de procesos de nivel 1 (`inner_new_group = os.environ.get("HYDRO_PRE_RESTART_IN_GROUP") != "1"`). Así, si expira o se cancela nivel 1, `os.killpg` elimina atómicamente nivel 1, nivel 2 y nietos.
+  * No se lanzó un intérprete Python separado por cada import (46 módulos) para no multiplicar el arranque ni el consumo de CPU/RAM en Pterodactyl; un único probe aislado con marcadores en vivo identifica con precisión el módulo colgado o lento.
+- Limpieza garantizada de árbol de procesos:
+  * `_collect_descendant_pids(root_pid)` (líneas 133-162): recorre `/proc/{pid}/task/*/children` en Linux sin depender de `psutil`.
+  * `_terminate_process_tree(...)` (líneas 165-239): toma snapshot de descendientes antes de `SIGTERM`, envía `SIGTERM` (por `os.killpg` si `use_process_group=True` o a descendientes + proceso si `use_process_group=False`), espera `grace_sec` con `proc.wait()`, escala a `SIGKILL` (incluyendo descendientes residuales del snapshot y recién aparecidos antes de morir el padre) y espera `await proc.wait()` con límite de 3.0 s. Registra `logger.warning` si alguna señal o espera falla (sin excepciones silenciadas).
+  * `_run_subprocess_with_live_output(...)` (líneas 278-335): lee stdout/stderr incrementalmente con `deque(maxlen=max_lines)` (acotado a 200 líneas) para conservar marcadores incluso al expirar el timeout; limpia el árbol ante `TimeoutError`, `CancelledError` (relanzado) y `Exception` (relanzado), y cancela/recolecta las tareas de drenaje en `finally`.
+- Diagnóstico acotado por módulo (líneas 242-275, 429-473):
+  * El probe emite `__HYDRO_IMPORT_START__:{m}` antes y `__HYDRO_IMPORT_DONE__:{m}:{dt_ms:.0f}` en `finally:` tras cada `importlib.import_module(m)` con `flush=True`.
+  * `_format_import_progress_lines(...)` resume timeout, último módulo iniciado sin finalizar, último completado con ms y top 3 imports más lentos; los marcadores `__HYDRO_IMPORT_*__` se filtran de la salida normal de error.
+  * Ningún timeout se convierte en un falso `True`: ambos niveles devuelven `(False, (diag + tail_err[:3])[:8])`.
+
+2) ARCHIVO NO MODIFICADO: bot_source/telegram-bot/handlers/admin_handlers.py
+- `_run_update_flow()` (líneas 906-915) ya comprueba `if not valid:` -> edita el mensaje con los errores y hace `return` antes de escribir `pending_post_update_audit`, `pending_update_channel_notice` o llamar a `on_restart_requested()`. El problema original se debía a que `TimeoutError` no capturado en `pre_restart_validate()` saltaba esa comprobación.
+
+3) PRUEBAS AÑADIDAS EN bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py (419 líneas)
+- `TEST_DIR` añadido a `sys.path` para ejecución directa con `unittest` sin `PYTHONPATH` manual.
+- `test_timeout_and_cancel_clean_process_tree_including_grandchild`: verifica limpieza real de proceso directo + nieto `sleep(60)` (comprobación `os.kill(pid, 0)` + estado zombie `'Z'` en `/proc/{pid}/stat`) en 4 escenarios: (1) timeout en `_run_subprocess_with_live_output` con `use_process_group=True` conservando marcador parcial, (2) `CancelledError` (propaga y limpia árbol), (3) timeout del despacho exterior en `pre_restart_validate()` con módulo disco colgado + nieto (devuelve `(False, errs)` con diagnóstico de `core.hung_mod` y `core.fast_mod (12 ms)`), (4) timeout con `use_process_group=False` (nivel 2 dentro del grupo del nivel 1) limpiando también al nieto.
+- `test_import_progress_formatter_and_update_flow_blocks_restart_on_failure`: verifica formato acotado de `_format_import_progress_lines` y registra el handler real `cmd_update` de `handlers.admin_handlers.register_admin_handlers(...)` simulando `pull_from_github_detailed` con `changed=True` y `pre_restart_validate` devolviendo `(False, [...])`; confirma que no se guardan `pending_post_update_audit` ni `pending_update_channel_notice`, no se espera `on_restart_requested` y el mensaje final muestra `"validación fallida"` + detalle del timeout.
+- Stubs locales de `hydrogram.filters`, `hydrogram.types` y excepciones de `hydrogram.errors` únicamente en el test para poder importar `handlers.admin_handlers` sin `hydrogram` instalado.
+
+4) VERIFICACIÓN EJECUTADA (ENTORNO LOCAL)
+- `python3.11 --version` -> `Python 3.11.2`.
+- `python3.11 -m compileall -q bot_source/telegram-bot/core/module_auditor.py bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> OK (exit 0).
+- `python3.11 -m unittest -v bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> `Ran 5 tests in 2.645s — OK` (5/5).
+- Análisis AST de nombres no definidos (sustituto de `pyflakes`, no instalado localmente):
+  * `bot_source/telegram-bot/core/module_auditor.py` -> `missing: []`.
+  * `bot_source/telegram-bot/tests/test_pre_restart_validate_reload.py` -> solo `['c', 'uid']` (parámetros de lambdas no registrados por el script AST simple).
+- `webapp_dist/index.html` (`index-BSaV7ULs.js`, `index-Bff2pYtv.css`) y `webapp_staging/index.html` (`index-C6Ej6OVb.js`, `index-BtyuOjT0.css`) confirmados sin cambios.
+- Límites del entorno: `psutil`, `aiosqlite`, `hydrogram` y `pyflakes` no están instalados en este contenedor; además, no se reprodujo el incidente original en el VPS real, por lo que queda pendiente ejecutar un `/update` real (con cambios) en VPS para identificar qué módulo concreto superó o consumió más tiempo del presupuesto.
+================================================================================

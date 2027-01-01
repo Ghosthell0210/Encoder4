@@ -7,9 +7,11 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -122,12 +124,250 @@ def compile_check_bot_files(base_dir: Path) -> tuple[bool, list[str]]:
     return len(errors) == 0, errors
 
 
-async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
-    """Valida sintaxis e importación limpia en subproceso antes de reiniciar tras /update."""
+_PRE_RESTART_INNER_TIMEOUT_SEC = 35.0
+_PRE_RESTART_OUTER_MARGIN_SEC = 20.0
+_PRE_RESTART_OUTER_TIMEOUT_SEC = _PRE_RESTART_INNER_TIMEOUT_SEC + _PRE_RESTART_OUTER_MARGIN_SEC
+_PRE_RESTART_KILL_GRACE_SEC = 2.0
+
+
+def _collect_descendant_pids(root_pid: int) -> list[int]:
+    """Obtiene PIDs descendientes en Linux vía /proc sin depender de psutil."""
+    descendants: list[int] = []
+    seen: set[int] = {root_pid}
+    stack: list[int] = [root_pid]
+    while stack:
+        pid = stack.pop()
+        task_dir = Path(f"/proc/{pid}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            entries = list(task_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            children_file = entry / "children"
+            try:
+                raw = children_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            for tok in raw.split():
+                try:
+                    cpid = int(tok)
+                except ValueError:
+                    continue
+                if cpid not in seen:
+                    seen.add(cpid)
+                    descendants.append(cpid)
+                    stack.append(cpid)
+    return descendants
+
+
+async def _terminate_process_tree(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace_sec: float = _PRE_RESTART_KILL_GRACE_SEC,
+    use_process_group: bool = True,
+) -> None:
+    """Termina el subproceso (su grupo o sus descendientes) esperando su cierre sin dejar huérfanos."""
+    if proc.returncode is not None:
+        return
+
+    def _signal_group_or_proc(sig: int) -> None:
+        if use_process_group and os.name == "posix":
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except (PermissionError, OSError) as exc:
+                logger.warning("No se pudo enviar señal %s al grupo de procesos (pid=%s): %s", sig, proc.pid, exc)
+        if os.name == "posix":
+            # Cuando corre dentro del grupo del padre (nivel 2), señala primero a los nietos
+            # para evitar huérfanos si el nivel 2 expira antes que el despacho exterior.
+            for dpid in reversed(_collect_descendant_pids(proc.pid)):
+                try:
+                    os.kill(dpid, sig)
+                except ProcessLookupError:
+                    continue
+                except OSError as exc:
+                    logger.warning("No se pudo enviar señal %s al descendiente pid=%s: %s", sig, dpid, exc)
+        try:
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            logger.warning("No se pudo enviar señal %s al proceso pid=%s: %s", sig, proc.pid, exc)
+
+    descendant_snapshot: list[int] = (
+        _collect_descendant_pids(proc.pid) if (not use_process_group and os.name == "posix") else []
+    )
+    _signal_group_or_proc(signal.SIGTERM)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=max(0.2, float(grace_sec)))
+        if not use_process_group and os.name == "posix":
+            for dpid in reversed(descendant_snapshot):
+                try:
+                    os.kill(dpid, signal.SIGKILL)
+                except ProcessLookupError:
+                    continue
+                except OSError as exc:
+                    logger.warning("No se pudo matar descendiente residual pid=%s: %s", dpid, exc)
+        return
+    except TimeoutError:
+        pass
+
+    if not use_process_group and os.name == "posix":
+        for dpid in _collect_descendant_pids(proc.pid):
+            if dpid not in descendant_snapshot:
+                descendant_snapshot.append(dpid)
+    _signal_group_or_proc(signal.SIGKILL)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except TimeoutError:
+        logger.warning("Subproceso de validación (pid=%s) no terminó tras SIGKILL.", proc.pid)
+    if not use_process_group and os.name == "posix":
+        for dpid in reversed(descendant_snapshot):
+            try:
+                os.kill(dpid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                logger.warning("No se pudo matar descendiente residual pid=%s: %s", dpid, exc)
+
+
+def _format_import_progress_lines(stdout_lines: list[str], *, timed_out: bool, timeout_sec: float) -> list[str]:
+    """Resume el progreso y latencias de imports usando marcadores __HYDRO_IMPORT_*__ (salida acotada)."""
+    last_started = ""
+    last_done = ""
+    last_done_ms = 0.0
+    completed: list[tuple[float, str]] = []
+    for raw in stdout_lines:
+        ln = raw.strip()
+        if ln.startswith("__HYDRO_IMPORT_START__:"):
+            last_started = ln.split(":", 1)[1].strip()
+        elif ln.startswith("__HYDRO_IMPORT_DONE__:"):
+            parts = ln.split(":", 2)
+            if len(parts) == 3:
+                mod_name = parts[1].strip()
+                try:
+                    ms = float(parts[2].strip())
+                except ValueError:
+                    ms = 0.0
+                last_done = mod_name
+                last_done_ms = ms
+                completed.append((ms, mod_name))
+
+    summary: list[str] = []
+    if timed_out:
+        summary.append(f"Timeout en validación de imports ({timeout_sec:.0f}s).")
+    if last_started and last_started != last_done:
+        summary.append(f"Último módulo iniciado sin finalizar: {last_started}")
+    if last_done:
+        summary.append(f"Último módulo completado: {last_done} ({last_done_ms:.0f} ms)")
+    if completed:
+        slowest = sorted(completed, key=lambda item: item[0], reverse=True)[:3]
+        slow_txt = ", ".join(f"{name} ({ms:.0f}ms)" for ms, name in slowest)
+        summary.append(f"Imports más lentos: {slow_txt}")
+    return summary
+
+
+async def _run_subprocess_with_live_output(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout_sec: float,
+    max_lines: int = 200,
+    kill_grace_sec: float = _PRE_RESTART_KILL_GRACE_SEC,
+    use_process_group: bool = True,
+) -> tuple[bool, int | None, list[str], list[str]]:
+    """Ejecuta un subproceso aislado capturando stdout/stderr incrementalmente y limpiando su árbol al vencer timeout."""
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if env is not None:
+        kwargs["env"] = env
+    if use_process_group and os.name == "posix":
+        kwargs["start_new_session"] = True
+
+    proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+    stdout_buf: deque[str] = deque(maxlen=max_lines)
+    stderr_buf: deque[str] = deque(maxlen=max_lines)
+
+    async def _drain(stream: asyncio.StreamReader | None, buf: deque[str]) -> None:
+        if stream is None:
+            return
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            buf.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+
+    drain_out = asyncio.create_task(_drain(proc.stdout, stdout_buf))
+    drain_err = asyncio.create_task(_drain(proc.stderr, stderr_buf))
+    timed_out = False
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=max(0.2, float(timeout_sec)))
+        await asyncio.wait_for(asyncio.gather(drain_out, drain_err), timeout=2.0)
+    except TimeoutError:
+        timed_out = True
+        logger.warning("Subproceso de validación (pid=%s) excedió %.1fs; terminando árbol de procesos.", proc.pid, timeout_sec)
+        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+    except asyncio.CancelledError:
+        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+        raise
+    except Exception as exc:
+        logger.warning("Error ejecutando subproceso de validación (pid=%s): %s", proc.pid, exc)
+        await _terminate_process_tree(proc, grace_sec=kill_grace_sec, use_process_group=use_process_group)
+        raise
+    finally:
+        for task in (drain_out, drain_err):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(drain_out, drain_err, return_exceptions=True)
+
+    return timed_out, proc.returncode, list(stdout_buf), list(stderr_buf)
+
+
+async def pre_restart_validate(
+    base_dir: Path,
+    *,
+    probe_timeout_sec: float = _PRE_RESTART_INNER_TIMEOUT_SEC,
+    dispatch_timeout_sec: float | None = None,
+) -> tuple[bool, list[str]]:
+    """Valida sintaxis e importación limpia en subproceso antes de reiniciar tras /update.
+
+    Usa dos niveles coordinados cuando HYDRO_PRE_RESTART_DISK_RUN != 1:
+    1) Despacho exterior: importa la copia actualizada en disco de core/module_auditor.py
+       (no la lista de módulos cacheada en RAM antes de git pull).
+    2) Probe interior: importa los módulos en un segundo subproceso aislado emitiendo marcadores
+       de inicio/fin y duración por módulo.
+    Ambos niveles corren en su propia sesión/grupo de procesos y limpian el árbol entero ante
+    TimeoutError, CancelledError o errores inesperados.
+    """
     base_path = Path(base_dir).resolve()
     ok_syntax, syntax_errors = await asyncio.to_thread(compile_check_bot_files, base_path)
     if not ok_syntax:
         return False, syntax_errors
+
+    inner_timeout = max(0.5, float(probe_timeout_sec))
+    env_inner = os.environ.get("HYDRO_PRE_RESTART_PROBE_TIMEOUT", "").strip()
+    if env_inner:
+        try:
+            inner_timeout = max(0.5, float(env_inner))
+        except ValueError:
+            logger.warning("HYDRO_PRE_RESTART_PROBE_TIMEOUT inválido (%r); usando %.1fs.", env_inner, inner_timeout)
+    outer_timeout = (
+        max(inner_timeout + 1.0, float(dispatch_timeout_sec))
+        if dispatch_timeout_sec is not None
+        else max(inner_timeout + _PRE_RESTART_OUTER_MARGIN_SEC, _PRE_RESTART_OUTER_TIMEOUT_SEC)
+    )
 
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     local_site = str(base_path / ".local" / "lib" / py_ver / "site-packages")
@@ -156,18 +396,23 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         )
         child_env = dict(os.environ)
         child_env["HYDRO_PRE_RESTART_DISK_RUN"] = "1"
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            dispatch_script,
-            cwd=str(base_path),
+        child_env["HYDRO_PRE_RESTART_IN_GROUP"] = "1"
+        child_env["HYDRO_PRE_RESTART_PROBE_TIMEOUT"] = f"{inner_timeout:.3f}"
+        timed_out, rc, out_lines, err_lines = await _run_subprocess_with_live_output(
+            [sys.executable, "-c", dispatch_script],
+            cwd=base_path,
             env=child_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            timeout_sec=outer_timeout,
+            use_process_group=True,
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
-        out_txt = out.decode("utf-8", errors="replace")
-        for ln in reversed(out_txt.splitlines()):
+        if timed_out:
+            diag = _format_import_progress_lines(out_lines, timed_out=True, timeout_sec=outer_timeout)
+            if not diag:
+                diag = [f"Timeout en validación previa al reinicio ({outer_timeout:.0f}s)."]
+            tail_err = [ln.strip() for ln in err_lines if ln.strip()][-3:]
+            return False, (diag + tail_err)[:8]
+
+        for ln in reversed(out_lines):
             if ln.startswith("__HYDRO_PRE_RESTART_RESULT__:"):
                 try:
                     payload = json.loads(ln.split(":", 1)[1])
@@ -175,14 +420,15 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
                 except Exception as exc:
                     logger.warning("Error parseando resultado JSON de pre_restart_validate en disco: %s", exc)
                     break
-        if proc.returncode == 0:
+        if rc == 0:
             return True, []
-        combined = (out_txt + "\n" + err.decode("utf-8", errors="replace")).strip()
-        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-        return False, (lines[-8:] if lines else ["Error desconocido validando módulos actualizados."])
+        visible_out = [ln for ln in out_lines if not ln.startswith("__HYDRO_IMPORT_")]
+        combined_lines = [ln.strip() for ln in (visible_out + err_lines) if ln.strip()]
+        return False, (combined_lines[-8:] if combined_lines else ["Error desconocido validando módulos actualizados."])
 
     probe_script = (
         f"{site_preamble}"
+        "import time\n"
         "modules = [\n"
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.remux_planner', 'core.archive_tools', 'core.low_disk_extract',\n"
@@ -195,29 +441,36 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "]\n"
         "errs = []\n"
         "for m in modules:\n"
+        "  t0 = time.monotonic()\n"
+        "  print(f'__HYDRO_IMPORT_START__:{m}', flush=True)\n"
         "  try:\n"
         "    importlib.import_module(m)\n"
         "  except Exception as e:\n"
         "    errs.append(f'{m}: {type(e).__name__}: {e}')\n"
+        "  finally:\n"
+        "    dt_ms = (time.monotonic() - t0) * 1000.0\n"
+        "    print(f'__HYDRO_IMPORT_DONE__:{m}:{dt_ms:.0f}', flush=True)\n"
         "if errs:\n"
-        "  print('\\n'.join(errs))\n"
+        "  print('\\n'.join(errs), flush=True)\n"
         "  sys.exit(1)\n"
     )
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        probe_script,
-        cwd=str(base_path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    inner_new_group = os.environ.get("HYDRO_PRE_RESTART_IN_GROUP") != "1"
+    timed_out, rc, out_lines, err_lines = await _run_subprocess_with_live_output(
+        [sys.executable, "-c", probe_script],
+        cwd=base_path,
+        timeout_sec=inner_timeout,
+        use_process_group=inner_new_group,
     )
-    out, err = await asyncio.wait_for(proc.communicate(), timeout=35)
-    if proc.returncode == 0:
+    if timed_out:
+        diag = _format_import_progress_lines(out_lines, timed_out=True, timeout_sec=inner_timeout)
+        tail_err = [ln.strip() for ln in err_lines if ln.strip()][-3:]
+        return False, (diag + tail_err)[:8]
+    if rc == 0:
         return True, []
 
-    combined = (out.decode("utf-8", errors="replace") + "\n" + err.decode("utf-8", errors="replace")).strip()
-    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    return False, (lines[-8:] if lines else ["Error desconocido validando módulos actualizados."])
+    visible_out = [ln for ln in out_lines if not ln.startswith("__HYDRO_IMPORT_")]
+    combined_lines = [ln.strip() for ln in (visible_out + err_lines) if ln.strip()]
+    return False, (combined_lines[-8:] if combined_lines else ["Error desconocido validando módulos actualizados."])
 
 
 def collect_antiflood_snapshot(config: BotConfig, queue_mgr: Any | None = None) -> dict[str, Any]:

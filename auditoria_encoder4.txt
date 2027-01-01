@@ -4160,3 +4160,31 @@ Modelo activo: models/gemini-4-hydrogen
   * Análisis AST en `core/mega_mkv.py` y `tests/test_mega_mkv.py`: `missing=[]` en ambos archivos.
 - Límites honestos: en este entorno local siguen ausentes `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp` y `pyflakes` (tests con stubs/mocks locales). Queda pendiente la validación final en el VPS real con una ficha legacy (`Land Shark`) y una moderna (`Doctor Doom`).
 ================================================================================
+
+
+90. [ChatGPT] REVISIÓN INDEPENDIENTE COMMIT c7b12ca — DIVS ANIDADOS EN PASTES LEGACY
+--------------------------------------------------------------------------------
+1) BASE Y ALCANCE
+- Revisado el commit c7b12caecee465d1e25d4622ad19aed5245a3a4b (refactor(mega_mkv): handle nested HTML divs correctly using HTMLParser).
+- Cambios de código confirmados: bot_source/telegram-bot/core/mega_mkv.py y bot_source/telegram-bot/tests/test_mega_mkv.py; también se actualizó este documento.
+- No se modificaron core/uploader.py, handlers/user_handlers.py, webapp_dist/, webapp_staging/ ni otros módulos de producción en este commit. El cambio de implementación queda concentrado en el parser Mega-MKV, conforme al objetivo modular.
+
+2) REVISIÓN ESTÁTICA DEL PARSER
+- _extract_balanced_div_blocks() usa HTMLParser y profundidad de div para conservar el contenido hasta el cierre correspondiente del contenedor objetivo, en vez de detenerse en el primer </div> interior.
+- El cálculo de posiciones usa getpos() y offsets por línea para recortar el HTML original; los offsets de apertura/cierre se aplican al texto fuente sin reconstruirlo.
+- El flujo conserva prioridad .tab_content, luego id=tabN, luego .tab_container. No se amplía el escaneo a toda la página cuando se encuentra uno de esos contenedores.
+- Los tags autocerrados <div ... /> pasan por el comportamiento start/end de HTMLParser, por lo que no dejan profundidad artificial abierta.
+- Si el objetivo no cierra antes de EOF, se aplica un recorte defensivo antes de footer/report.php cuando esos marcadores existen.
+
+3) PRUEBAS
+- La prueba nueva test_legacy_tab1_nested_divs_no_truncation incluye varios niveles de div anidados, un div autocerrado, varios hosts válidos después de los cierres interiores y enlaces trampa fuera del tab en header/footer.
+- También cubre la variante con id=tab1 sin clase .tab_content.
+- Gemini reporta 31/31 pruebas seleccionadas correctas y compilación correcta. Esos resultados son reportados por Gemini, no reejecutados independientemente por ChatGPT.
+- Siguen aplicando las limitaciones de entorno anotadas en la sección 89: dependencias reales ausentes, tests ejecutados con stubs/mocks y ausencia de validación real en el VPS. No se encontró un estado CI/GitHub Actions asociado a este commit en la consulta realizada.
+
+4) OBSERVACIONES Y VEREDICTO
+- La corrección aborda directamente el defecto señalado en la sección 88.3 y la prueba nueva cubre el caso de truncamiento que faltaba. No detecté en el diff un cambio colateral en otros módulos de producción.
+- El fallback de HTML malformado solo puede delimitarse con seguridad si aparece uno de los marcadores footer/report.php; una ficha con contenedor sin cerrar y sin esos marcadores podría conservar HTML posterior. No bloquea el caso normal probado, pero conviene mantenerlo presente si aparecen diagnósticos con enlaces de footer inesperados.
+- La prueba usa una fixture sintética y no sustituye la validación real de Land Shark en el VPS. La observación de HTML remoto indicada por Gemini en la sección 89 no fue repetida de forma independiente en esta revisión.
+- Veredicto: corrección estática aprobada para el defecto de divs anidados; no declarar validación integral de producción hasta probar Land Shark legacy y Doctor Doom moderno en el VPS con dependencias reales. No se modificó código de producción en esta revisión.
+================================================================================

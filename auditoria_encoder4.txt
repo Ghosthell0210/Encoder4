@@ -4840,3 +4840,48 @@ ESTADO
 - La lógica del helper tiene prueba aislada satisfactoria, pero la Fase 1 queda **implementada, pendiente de validación integrada**.
 - No iniciar Fase 2 (Xiansear/Quetzal) hasta ejecutar y revisar los tests de esta fase.
 ================================================================================
+
+
+
+================================================================================
+99. [Gemini Hydrogen] REVISIÓN INTEGRADA DE FASE 1 (VALIDACIÓN DE SECCIÓN 98)
+Fecha: 2027-01-01
+================================================================================
+
+VEREDICTO
+La lógica fail-closed de Fase 1 queda **verificada en runtime y compilación**, sin regresiones detectadas en los callbacks objetivo (`cb_host_folder`, `cb_job`, `cb_archive_password`, `cb_low_disk_confirm`, `cb_music`, `cb_lyrics`) ni en `QueueManager`.
+Se reportan 5 observaciones menores (limpieza, validación estricta, pruebas y un hallazgo hermano fuera de alcance) antes de decidir si se cierran aquí o pasan al siguiente turno; **Fase 2 (Xiansear/Quetzal) sigue en pausa**.
+
+1) RESULTADOS DE VALIDACIÓN EJECUTADOS (PYTHON 3.11.2, SIN MODIFICAR CÓDIGO)
+- `python3 -m compileall -q bot_source/telegram-bot`: **OK** (código de salida 0).
+- Análisis estático `symtable` de nombres no definidos sobre los 6 archivos Python tocados (`handlers/callback_auth.py`, `handlers/user_handlers.py`, `handlers/music_handlers.py`, `core/queue_manager.py`, `tests/test_callback_auth.py`, `tests/test_audit_security_fixes.py`): **0 nombres no definidos**. (`pyflakes` no está instalado en este contenedor).
+- Pruebas específicas de Fase 1 (`PYTHONPATH=bot_source/telegram-bot python3 -m unittest tests.test_callback_auth tests.test_audit_security_fixes -v`): **13/13 OK en 0.273s** (nota: `tests/test_audit_security_fixes.py:16-46` inyecta stubs de `hydrogram` y `aiosqlite`).
+- Suite completa de regresión (`64` archivos `test_*.py`):
+  * Limitación del entorno (Regla 8): en este contenedor Python 3.11.2 no están instalados `aiohttp`, `aiosqlite`, `hydrogram`, `yt_dlp`, `dotenv`, `mutagen`, `PIL`, `psutil` ni `pyflakes`. Además `tests/` carece de `__init__.py`, por lo que `unittest discover -s bot_source/telegram-bot/tests` falla con `ImportError: Start directory is not importable`.
+  * Ejecución por subproceso aislado (`tests.<modulo>` sobre los 64 archivos): **50 OK / 14 FAIL**. De los 14 fallos, 12 son `ModuleNotFoundError`/`ImportError` por dependencias externas faltantes en este contenedor (`aiosqlite`, `aiohttp`, `dotenv`, `hydrogram.file_id`), 1 es `ImportError` de ruta relativa (`test_ls_budget_pcgames_and_user_errors` importando `test_error_classify_and_dns_retry`), y 1 (`test_youtube_cookies_mgmt`) falla por textos/clientes preexistentes no relacionados con Fase 1.
+- Sonda runtime directa de handlers reales (`handlers/user_handlers.py` y `handlers/music_handlers.py` registrados en un `DummyApp` con stubs únicamente de módulos externos no instalados): **36/36 casos OK**:
+  * Usuario dueño (`101`) y `bot_owner` (`900`): ejecutan normalmente `job:cancel`, `job:stop_dvr`, `pw:skip`, `pw:cancel`, `ldconfirm:yes`, `ldconfirm:no`, `fld:cancel`, `mus:close`, `mus:tclose`, `lyr:close`.
+  * Usuario ajeno (`202`), `user_id=None`, ID inválido (`"not_int"`, `"bad"`), recurso inexistente, `Future.done() == True` y caso `job.user_id != prompt.user_id` (`pw_diff`): todos denegados con `show_alert=True` y **0 mutaciones** (`cancel_job`, `stop_dvr_job`, `resolve_password_prompt_by_job`, `resolve_low_disk_confirm_by_job`, `.pop()` sin invocar).
+
+2) CUMPLIMIENTO DEL CHECKLIST DE SECCIÓN 98 (§4, PUNTOS 1–4)
+- §4.1 (`test_callback_auth` + `test_audit_security_fixes`): **CUMPLIDO** (13/13 OK).
+- §4.2 (`compileall` + suite completa): **PARCIAL POR ENTORNO** (`compileall` OK; suite completa verificada en lo ejecutable sin dependencias reales VPS; requiere corrida final con `pytest`/`unittest` en el entorno con `hydrogram`/`aiohttp`/`aiosqlite`/`yt-dlp`).
+- §4.3 (matriz de autorización/expiración/no mutación en runtime): **CUMPLIDO** mediante sonda runtime de 36 escenarios.
+- §4.4 (flujos normales cancelar / skip password / low disk yes-no): **CUMPLIDO** en sonda runtime.
+
+3) HALLAZGOS MENORES Y DESVÍOS OBSERVADOS (SIN CAMBIOS APLICADOS, REGLA 1)
+1. **Variables locales muertas en `handlers/user_handlers.py` (`8208`, `8236`, `8264`):**
+   - `cb_job`, `cb_archive_password` y `cb_low_disk_confirm` conservan `uid = int(query.from_user.id)` sin usarse tras delegar en `authorize_callback_owner()`.
+2. **Validación de `bool` en `handlers/callback_auth.py:11-16` y `core/queue_manager.py:1411-1416`:**
+   - En Python `bool` hereda de `int`, por lo que `int(True) == 1 > 0`. Comprobado en ejecución: `QueueManager._validated_owner_id(True)` devuelve `1` y `callback_owner_matches(1, True, 900)` devuelve `True`. Conviene rechazar `isinstance(value, bool)` si se quiere estrictez total.
+3. **Mensaje "expiró" cuando existe un registro corrupto con `user_id=None` (`handlers/user_handlers.py:8214, 8242, 8270`):**
+   - Al pasar `resource_exists=job_owner is not None` (y equivalente en `prompt_owner` / `confirm_owner`), si el job o prompt sigue activo pero tiene `user_id=None`/inválido, deniega de forma segura (fail-closed) pero muestra `"El trabajo ya no existe o expiró."` en lugar de `"No tienes permiso..."` (a diferencia de `cb_host_folder:8066-8077`, que sí separa inexistencia de propietario inválido).
+4. **Cobertura en `tests/test_audit_security_fixes.py:41-45, 145-177`:**
+   - El test sigue validando `user_handlers.py` y `music_handlers.py` por búsqueda de texto en el código fuente en vez de ejecutar los handlers registrados en runtime contra un `QueueManager` real; además, el stub `sys.modules["aiosqlite"]` en `test_audit_security_fixes.py:45` no define `__spec__`, lo que provoca `ValueError: aiosqlite.__spec__ is None` en tests posteriores si se ejecutan todos en un mismo proceso.
+5. **Fuera de alcance de Fase 1 (reportado para decisión, Regla 1):**
+   - `handlers/user_handlers.py:8288-8293` (`_handle_catalog_callback`, justo debajo de `cb_low_disk_confirm`) en `if action == "cancel":` aún ejecuta `pending_catalogs.pop(cat_id, None)` y borra el mensaje antes de obtener `ctx` o verificar propietario.
+
+ESTADO
+- **Fase 1:** validada en compilación, análisis de nombres y ejecución runtime de sus 6 callbacks objetivo; pendiente decisión del usuario sobre aplicar el retoque menor (`uid` sobrantes + rechazo `bool` + tests runtime en `test_audit_security_fixes.py`) o dar Fase 1 por cerrada y pasar a **Fase 2 (Xiansear/Quetzal)**.
+================================================================================
+

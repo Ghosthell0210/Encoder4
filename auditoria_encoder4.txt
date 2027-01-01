@@ -3946,3 +3946,59 @@ Modelo activo: models/gemini-4-hydrogen
   no se observó un commit de código posterior a 16a1a0b en la consulta de historial.
 - Esta sección se añade al documento único de coordinación. No se modificó código de producción.
 ================================================================================
+
+
+
+85. [Gemini Hydrogen] DIAGNÓSTICO COMPARATIVO MEGA-MKV — LAND SHARK VS. DOCTOR DOOM (SIN CAMBIOS EN PRODUCCIÓN)
+--------------------------------------------------------------------------------
+1) ALCANCE Y DATOS VERIFICADOS
+- Inspección de código (sin modificar lógica ni tests de producción):
+  * `bot_source/telegram-bot/core/mega_mkv.py`: `is_mega_mkv_url()` / `is_pastesmkv_url()` (líneas 237-249), `_fetch_wp_json()` (líneas 616-641), `parse_pastesmkv_html()` (líneas 985-1072), `_parse_blocks_from_html()` (líneas 1182-1286), `fetch_mega_mkv_post()` (líneas 1289-1870) y `list_mega_mkv_server_candidates()` (líneas 1944-2006).
+  * `bot_source/telegram-bot/core/uploader.py`: `probe_url_info()` (líneas 2230-2282) y bloque Mega-MKV de `download_from_url()` (líneas 4091-4262, 4910-4930).
+  * `bot_source/telegram-bot/handlers/user_handlers.py`: `_process_url` / ficha UI (líneas 3015-3077, 3365-3646) y paso a selección de servidores (líneas 6051-6100).
+  * `bot_source/telegram-bot/core/ui_helpers.py`: `build_url_quality_keyboard()` (líneas 824-904) y `format_compucali_ficha_caption()` (líneas 2428-2480).
+- Comparación real en solo lectura contra WP REST y HTML público de `mega-mkv.com` (sin cookies ni elusión de controles):
+  * Land Shark: `id=41527`, `slug=land-shark-2020-hd-1080p-latino`, `date=2023-04-24`.
+  * Doctor Doom: `id=86354`, `slug=doctor-doom-vs-avengers-2026-mkv-1080p-latino-castellano-ingles`, `date=2026-12-12`.
+  * Muestreo adicional de contraste: `10/10` fichas anteriores a junio de 2024 (`before=2024-06-01`) vs `6/6` fichas recientes (2026-12 / 2027-01), además de `tarot-2024-hd-1080p-y-720p-latino` (`id=51206`) y `geek-girl-2024-serie-hd-1080p-latino-temporada-1` (`id=51272`).
+
+2) RESPUESTA DIRECTA: ¿LAND SHARK CARECE DE FUENTES O EL PARSER NO RECONOCE SU FORMATO?
+- **Land Shark SÍ tiene fuentes publicadas**, no está vacía ni caída.
+- En WP REST (`wp-json/wp/v2/posts?slug=land-shark-2020-hd-1080p-latino&_embed=1`, HTTP 200), `content.rendered` (1353 bytes) incluye ficha técnica completa en `<p>` (`Tamaño: 2.26 Gb`, `Formato: MKV`, `Audio Principal: Español Latino AC3 2.0`, `Resolución: 1920 x 1080`, `Contraseña: Www.Mega-Mkv.com`) y un enlace directo al paste **`https://mkv-pastes.com/?v=4470`**.
+- Al consultar `https://mkv-pastes.com/?v=4470` (HTTP 200, 9016 bytes) se obtienen 8 enlaces directos a file hosts dentro de `<div id="tab1" class="tab_content">`: `1fichier.com`, `uptobox.com`, `turbobit.net`, `megaup.net`, `filefactory.com`, `filerice.com`, `mega.nz` y `mediafire.com` (`Land1080p.rar`).
+- En la página HTML pública (`mega-mkv.com/land-shark-2020-hd-1080p-latino/`, HTTP 200), el botón está envuelto en el acortador `xl.gl`; la vía WP REST (`_fetch_wp_json()`) expone el paste directo igual que en Doctor Doom.
+
+3) COMPARACIÓN ETAPA POR ETAPA Y PRIMER PUNTO EXACTO DE DIVERGENCIA
+- **Etapa 1 — Respuesta WP REST (`_fetch_wp_json()`, `core/mega_mkv.py:616-641, 1530-1565`):**
+  * **NO divergen.** Ambas devuelven HTTP 200, lista `[raw]` válida, `method="wp_rest"` y HTML completo en `content.rendered` (ninguna depende de `acf` ni `meta`).
+- **Etapa 2 — `content.rendered` + `_parse_blocks_from_html()` (`core/mega_mkv.py:1182-1286`) -> PRIMER PUNTO EXACTO DE DIVERGENCIA:**
+  * **Doctor Doom (plantilla moderna `tmdb-*`):** usa `<div class="tmdb-meta-item">`, `<section class="tmdb-download-block">`, `<h3 class="tmdb-block-title">`, `<div class="tmdb-specs-line">` y enlace `<a href="https://pastesmkv.xyz/?v=...">`. Resultado al ejecutar `_parse_blocks_from_html()`: `blocks=1`, `height=1080`, `size_label='500 MB'`, `size_bytes=524288000`, `pastes=1`, `vip=1`, `servers=8`, `genres=3`, `langs=3`.
+  * **Land Shark (plantilla legacy `<p>` + dominio `mkv-pastes.com`, patrón presente en 10/10 fichas muestreadas de 2023-2024):**
+    1. Carece de `<section class="tmdb-download-block">` y clases `tmdb-*`; la info viene en `<p style="text-align: center;">` separados por `<br />`. Aunque línea `1220` cae a `zones = [content_html]`, las líneas `1193-1243` dejan `height=0`, `size_label=''`, `size_bytes=0`, `genres=[]`, `languages=[]`, `servers=[]` y `year=''`.
+    2. **Punto exacto de ruptura (`core/mega_mkv.py:1248-1270`):** el clasificadores de enlaces solo acepta `host == "pastesmkv.xyz"` (línea 1252), `"vip-mkv.com"` (línea 1255), shortlinks `{"xl.gl", "uii.io", "ouo.io", "ouo.press"}` (línea 1258) o `identify_file_host(href)` (línea 1263). **`host == "mkv-pastes.com"` no coincide con ninguna rama**, por lo que `paste_urls`, `short_urls` y `vip_urls` quedan vacíos y línea `1270` (`if paste_urls or short_urls or vip_urls:`) produce **`blocks = []` (`blocks=0`)**.
+- **Etapa 3 — Extracción del paste (`is_pastesmkv_url` y `parse_pastesmkv_html`, `core/mega_mkv.py:237-249, 985-1072`) y bloques múltiples legacy:**
+  * Aunque se aceptara `mkv-pastes.com` en línea `1252`:
+    - `is_pastesmkv_url()` / `is_mega_mkv_url()` (`core/mega_mkv.py:237-249`) no incluyen `mkv-pastes.com`, por lo que `fetch_mega_mkv_post()` (`core/mega_mkv.py:1651`) igualmente no lo encolaría como paste.
+    - En fichas legacy multi-calidad (verificado en `tarot-2024-hd-1080p-y-720p-latino`, `id=51206`), los bloques de 720p (1.0 GB) y 1080p (4.58 GB / 2.0 GB) están en `<p>` sucesivos; si se usa `zones = [content_html]` sin agrupar `<p>` por bloque (`Tamaño:` / `Calidad:` / `Resolución:` + botones siguientes), todas las calidades colapsan en un solo bloque sin tamaños ni alturas diferenciadas.
+    - En `mkv-pastes.com/?v=4470`, la plantilla HTML usa `<div id="tab1" class="tab_content">` (sin `tab_content_1` ni `content-wrapper`) y enlaces directos a hosts (sin `/fs/`), además de ruido en el footer como `peliculas-dvdrip.com` que el filtro actual de `parse_pastesmkv_html()` (`core/mega_mkv.py:1050-1064`) no descarta.
+    - En otros pastes de `mkv-pastes.com` de 2024 (`v=7224`, `v=7230`), los enlaces dentro del paste apuntan al acortador `tii.la` en lugar de file hosts directos o `/fs/`.
+- **Etapa 4 — Construcción de UI de tamaños/resoluciones (`core/uploader.py:2230-2278`, `handlers/user_handlers.py:3482-3604`, `core/ui_helpers.py:861-881`):**
+  * `probe_url_info()` (`core/uploader.py:2242-2267`) construye `qualities` exclusivamente a partir de `mmkv_post.downloads` (no de `blocks`). Al llegar `downloads=[]`, `qualities=[]`, `direct_size=0`, `rescued_by_playwright=False` y `server_candidates=[]` (línea 2276).
+  * `build_url_quality_keyboard()` (`core/ui_helpers.py:861-881`) solo agrega botones `🎬 {q.label} (~{size})` cuando `qualities` tiene elementos; al estar vacío, únicamente muestra la fila genérica `Mejor → Comprimir` / `Mejor → Leech` (líneas 876-880), sin tamaños ni resoluciones. Y en `handlers/user_handlers.py:6054` (`step2_cands=[]`), omite la selección de servidor y encola el fallo hasta `core/uploader.py:4917-4928` (`ficha sin fuentes publicadas`).
+
+4) PROPUESTA CONCRETA PARA REVISIÓN (SIN APLICAR TODAVÍA EN PRODUCCIÓN)
+1. **Soporte de plantilla legacy `<p>` y dominio `mkv-pastes.com` en `core/mega_mkv.py`:**
+   - Ampliar `is_pastesmkv_url()` / `_parse_blocks_from_html()` para reconocer `mkv-pastes.com` junto a `pastesmkv.xyz` (conservando el comportamiento actual para `pastesmkv.xyz` y `vip-mkv.com`).
+   - Cuando no haya `<section class="tmdb-download-block">`, segmentar `content_html` por párrafos/bloques legacy (`Tamaño:`, `Calidad:`, `Resolución:`, `Audio`) asociando sus enlaces posteriores (`mkv-pastes.com`, `vip-mkv.com`, hosts directos) y extrayendo también metadatos legacy (`Título original`, `Año`, `Duración`, `Género`, `Idioma`) para completar `MegaMkvPost` y `blocks` (`height`, `size_label`, `size_bytes`).
+   - Adaptar `parse_pastesmkv_html()` para leer `#tab1` / `.tab_content` en `mkv-pastes.com` excluyendo enlaces promocionales/footer no-host (como `peliculas-dvdrip.com`), aceptando enlaces directos a hosts reconocidos por `identify_file_host()` sin exigir `/fs/`.
+   - Añadir opción/decisión abierta sobre acortadores dentro de pastes `mkv-pastes.com` como `tii.la`: (A) clasificarlos explícitamente como acortador externo protegido/no soportado si requieren verificación humana, o (B) intentar resolución HTTP simple reutilizando `_try_resolve_shortlink()`.
+2. **Mejoras no bloqueantes de sección 83 (para agrupar si se aprueba):**
+   - Sanitizar fragmentos `#...` en `_sanitize_exc_text()` (ej. `#key` de Mega en mensajes de error), documentar dependencia `/proc` en Linux de `_collect_env_tagged_pids()` y distinguir en diagnóstico cuando una ficha solo tenga `magnet_urls`.
+3. **Pruebas de regresión previstas (cuando se apruebe la propuesta):**
+   - Fixtures en `tests/test_mega_mkv.py` con el marcado real sanitizado de `Doctor Doom` (`tmdb-download-block` + `pastesmkv.xyz`), `Land Shark` (legacy `<p>` + `mkv-pastes.com` + HTML `#tab1` con `mediafire`/`mega`/`megaup`) y `Tarot` (legacy multi-bloque 720p/1080p), verificando `blocks`, `downloads`, opciones con tamaño/resolución en `probe_url_info()` y reporte explícito cuando una ficha realmente carezca de fuentes.
+
+5) ESTADO DE VERIFICACIÓN
+- No se modificó ningún archivo de producción ni de pruebas en este turno (`core/`, `handlers/`, `tests/`, `webapp_dist/`, `webapp_staging/` intactos).
+- Todos los hallazgos de WP REST y HTML proceden de consultas reales de solo lectura ejecutadas en este turno y de la inspección línea a línea del código local.
+- Queda a la espera de revisión y confirmación de diseño (incluyendo decisión A/B sobre `tii.la`) antes de implementar cambios en producción.
+================================================================================

@@ -4442,3 +4442,48 @@ De acuerdo con la regla de no avanzar cuando haya alternativas abiertas ni imple
 3. **Unificación de los 9 loggers `__name__`:** ¿Se renombran directamente a `"hydrocompress.<nombre>"` (p. ej. `hydrocompress.webapp_api`) o prefieres conservar su nombre `core.*` filtrándolos por un prefijo común?
 4. **Prioridad de etapas y consulta en Telegram:** ¿Se aprueba el orden propuesto (Etapa 1 cimiento -> Etapa 2 cola/FFmpeg -> Etapa 3 callbacks/proveedores/`except` -> Etapa 4 WebApp/monitor/consulta `/logs trace <id>`)?
 ================================================================================
+
+
+================================================================================
+SECCIÓN 93 — INVESTIGACIÓN DEL FALLO DE XIANSEAR (JOB c526fabb, 2027-01-01)
+================================================================================
+
+ALCANCE Y MÉTODO
+- Revisión estática de la rama main del repositorio, sin modificar código de producción.
+- Archivos inspeccionados: `sites/xiansear/handler.py`, `sites/xiansear/__init__.py`, `sites/registry.py`, `sites/__init__.py`, `core/series_extractor.py`, `core/uploader.py`, `bot.py` y `tests/test_xiansear_handler_and_series.py`.
+- Se contrastó con el Auto-Log aportado para el trabajo `c526fabb` (Jade Dynasty - T04E25.mp4).
+- La URL en vivo no pudo inspeccionarse desde la herramienta web disponible; por tanto, no se afirma haber comprobado el HTML/DOM actual del sitio ni una migración oficial.
+
+HALLAZGO PRINCIPAL — DESAJUSTE DE DOMINIO CONFIRMADO EN CÓDIGO
+1. El trabajo fallido utiliza `https://www.xiansear.one/ver/donghua/jade-dynasty/temporada-4-episodio-25`.
+2. El handler dedicado `sites/xiansear/handler.py` declara `_ALLOWED_HOSTS = {"xiansear.net", "www.xiansear.net"}`; `XiansearHandler.matches()` solo acepta esos hosts exactos. La URL `.one` no coincide y el handler dedicado no se selecciona.
+3. El registro del handler sí existe: `bot.py` registra `XiansearHandler()` durante el arranque. Por tanto, no es una ausencia de registro, sino un rechazo del hostname.
+4. `core/series_extractor.py` también mantiene `xiansear.net` en `KNOWN_SERIES_HOSTS`; el soporte de catálogo/normalización dedicado está anclado al dominio anterior.
+5. En `core/uploader.py`, el flujo de probe consulta `get_site_handler(url)` y solo usa `get_options()` si el dominio coincide. Si no hay handler aplicable, continúa por el flujo genérico, incluyendo yt-dlp y el rescate Playwright. Esto es coherente con el patrón del Auto-Log: yt-dlp informa `Unsupported URL` para la URL `.one` y después se agota el flujo genérico.
+
+INTERPRETACIÓN Y LÍMITES
+- Confirmado: el código de la rama revisada no reconoce `xiansear.one` en el handler dedicado ni en la lista explícita de hosts conocidos del extractor de series.
+- Muy probable: si el sitio trasladó el servicio de `.net` a `.one`, el cambio de dominio explica por qué dejó de activarse el extractor específico que antes podía obtener las fuentes RSC/JSON-LD/iframes.
+- No confirmado: que haya ocurrido una migración oficial de dominio; que el HTML actual de `.one` conserve el formato Next.js RSC/JSON-LD/iframes que analiza el handler; que Playwright no encuentre reproductor por un cambio del reproductor; ni que exista bloqueo/antibot.
+- La etiqueta `no_players` del Auto-Log no demuestra por sí sola que la página carezca de reproductores. Puede ser una clasificación final del flujo genérico sin que el extractor dedicado haya llegado a ejecutarse.
+
+COBERTURA DE PRUEBAS ACTUAL
+- `tests/test_xiansear_handler_and_series.py` prueba hosts `.net` y fixtures HTML simulados; no cubre `.one` ni consulta el sitio real.
+- Los tests validan la extracción de fuentes Rumble/Dailymotion/OkRu desde una muestra sintética Next.js RSC/JSON-LD, no el HTML actual de producción.
+- En esta revisión no se ejecutaron pruebas runtime contra el sitio real ni contra VPS; no se declara validación funcional.
+
+TRABAJO PROPUESTO PARA GEMINI — SOLO DIAGNÓSTICO ANTES DE IMPLEMENTAR
+1. Confirmar con una inspección HTTP/HTML controlada si `.one` es el dominio actualmente usado por la misma página y si responde con contenido de episodio, redirección, challenge o error. Registrar status, URL final, content-type y estructura relevante, sin cookies/tokens/secretos.
+2. Comparar el HTML actual con los supuestos exactos del parser: Next.js RSC `"sources": [...]`, JSON-LD `VideoObject` y `iframe src/data-src`. Identificar qué fuente está realmente presente y si los enlaces son válidos.
+3. Verificar el flujo completo: `matches(.one)` -> `get_options()` -> opciones extraídas -> comprobación de disponibilidad -> descarga del proveedor seleccionado. Registrar resultados independientes de cada etapa y del fallback.
+4. Revisar también `KNOWN_SERIES_HOSTS`, detección de URLs de serie y construcción de URLs de temporada/episodio; no basta con añadir `.one` al handler si el catálogo sigue reconociendo únicamente `.net`.
+5. Antes de cambiar allowlists, comprobar que el nuevo hostname es el dominio esperado y restringirlo al host exacto aprobado; no usar coincidencias amplias por substring.
+6. Preparar tests unitarios para `.net` y `.one`, redirecciones entre ambos, host no autorizado, HTML RSC actualizado, JSON-LD, iframes, respuesta vacía/challenge y regresión del catálogo. Separar fixtures/mocks de cualquier prueba real.
+7. No tocar otros extractores ni el flujo genérico. No cambiar código de producción hasta presentar el diagnóstico y el parche mínimo propuesto.
+
+VEREDICTO DE ESTA REVISIÓN
+- Causa primaria de enrutamiento identificada en código: hostname `.one` no admitido por el handler dedicado.
+- Causa completa del fallo de extracción/descarga: pendiente de comprobar el HTML y los reproductores actuales de `.one`.
+- Cambios de código realizados: ninguno.
+- Estado de validación: inspección estática únicamente; sin prueba real de página ni VPS.
+================================================================================

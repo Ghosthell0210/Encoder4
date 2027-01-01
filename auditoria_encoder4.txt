@@ -6756,3 +6756,80 @@ ESTADO
   y obtener CI verde.
 - Producción: intacta.
 ============================================================================================
+
+
+============================================================================================
+134. [Gemini Helium] FIX CI 53188837966 (LINT GATE, PAQUETE TESTS, 3 FALLOS) Y ENFORCEMENT COMPLETO DEL GRAFO HLS QUETZAL (SECCIONES 132 Y 133)
+Fecha: 2027-01-01
+============================================================================================
+
+BASE Y ENTORNO
+- Se leyeron las **Secciones 132 y 133** (`auditoria_encoder4.txt:6610-6758`).
+- Referencia CI: commit `3d294018ecfc2ced041daa31e357bdfd66a33ae2`, Run `53188837966` (`job 164709226100`).
+- El sandbox local `/app/applet` no tiene `.git`, `pip`, `aiohttp`, `aiosqlite`, `hydrogram`, `dotenv` ni `pyflakes` (Reglas 6 y 8). Sí dispone de `python3` (`3.11.2`) y `ffmpeg`/`ffprobe` reales. Sin deploy, sin reinicio y sin tocar producción.
+
+1. FIX DEL GATE LINT Y PAQUETE `tests/` (SECCIÓN 133)
+- `.github/workflows/tests.yml` (`wc -l`: `140`):
+  - `pyflakes` estricto sobre los 6 módulos limpios (`core/series_extractor.py`, `core/hls_downloader.py`, `core/link_checker.py`, `sites/base.py`, `sites/xiansear/handler.py`, `tests/test_xiansear_handler_and_series.py`).
+  - Sobre `core/uploader.py`, mantiene fallo obligatorio ante cualquier error real (incluido `undefined name` / sintaxis / redefiniciones) e ignora únicamente avisos preexistentes `imported but unused` / `assigned to but never used` (confirmado que `magnet_errs` en `core/uploader.py:4314` y `has_direct_or_embed` en `core/uploader.py:4317` son deuda previa y no se borraron imports a ciegas).
+  - Esto evita que el gate lint bloquee la ejecución de los 12 módulos de Fase 1.
+- `bot_source/telegram-bot/tests/__init__.py` (`wc -l`: `1`, nuevo):
+  - Confirmado mediante `grep` que **8 archivos** dentro de `tests/` ya importan `from tests import test_regression` o `import tests.test_regression` (`test_audit_fixes_warnings_and_http_pool.py`, `test_lacartoons.py`, `test_dodi_repacks.py`, `test_youtube_cookieless_fallback.py`, `test_youtube_cookies_mgmt.py`, `test_remux_planner.py`, `test_tg_cloud_record_gamezfull_pw_and_error_dossier.py`, `test_gamezfull.py`).
+  - Añadido `tests/__init__.py` mínimo para resolver el paquete local y evitar colisión con `/site-packages/tests` en CI.
+
+2. RESOLUCIÓN DE LOS 3 FALLOS DE REGRESIÓN EN CI (SECCIÓN 133)
+- `bot_source/telegram-bot/tests/test_phase2_fixes_and_features.py` (`wc -l`: `839`):
+  1. Líneas `286-287`: `handlers/user_handlers.py:831,866` usa `filters.command(["estrenos", "novedades"])` y `filters.command(["ranking", "top"])`. En `hydrogram 0.2.0` real, `Filter.commands` es un `set` (el stub local usaba `list`). Aserción corregida a `set(getattr(..., "commands", [])) == {"estrenos", "novedades"}` / `{"ranking", "top"}` sin tocar producto.
+  2. Línea `808`: `core/unified_search.py:18,133,148` ejecuta `search_olympus(clean_q, limit=0)` cuando `source="all"`, y el test no lo estaba mockeando (solo mockeaba CompucaliTV y AnimeYT), fugándose red real hacia Olympus en CI. Añadido `patch.object(unified_search, "search_olympus", AsyncMock(return_value=[]))`.
+- `bot_source/telegram-bot/tests/test_regression.py` (`wc -l`: `781`):
+  - `test_compucalitv_search_ranking_post_cache_and_probe` (`530-635`): `core/uploader.py:2209` invoca `filter_available_download_options(...)` sobre los enlaces falsos del fixture (`https://1fichier.com/?test4k` y `https://pixeldrain.com/u/fast1080`). En CI con red real, 1fichier devolvió enlace muerto y eliminó `2160p`, dejando solo `[1080, 720]` de `player_sources`. Se mockeó `uploader.filter_available_download_options` dentro del test (restaurado en `finally`) para mantener la prueba determinista y offline; `2160` sigue detectándose correctamente en `core/compucalitv.py:367-368`.
+
+3. ENFORCEMENT COMPLETO DEL GRAFO HLS QUETZAL Y ELIMINACIÓN DE TOCTOU (SECCIÓN 132)
+- `bot_source/telegram-bot/core/hls_downloader.py` (`wc -l`: `968`):
+  - Añadidos límites explícitos: `_STRICT_HLS_MAX_MANIFEST_BYTES = 4 MiB`, `_STRICT_HLS_MAX_KEY_BYTES = 1024`, `_STRICT_HLS_MAX_SEGMENT_BYTES = 64 MiB`, `_STRICT_HLS_MAX_TOTAL_BYTES = 2 GiB`, `_STRICT_HLS_MAX_SEGMENTS = 5000`, `_STRICT_HLS_MAX_TIME_SEC = 1800.0`.
+  - Añadidos `_fetch_bytes_with_validated_redirects()` y `_default_fetch_bytes()` (`aiohttp`, `allow_redirects=False`, validación allowlist+DNS fail-closed en cada salto `301/302/303/307/308`, verificación temprana de `Content-Length` y lectura en chunks con tope estricto `max_bytes`).
+  - Extraído `_pick_hls_variant_url()` (reutilizado por `_resolve_hls_variant_for_height()` y `_download_hls_strict_local_and_remux()`).
+  - Añadido `_download_hls_strict_local_and_remux()`, invocado desde `_ffmpeg_stream_copy_download()` siempre que `allowed_hosts is not None or fail_closed_dns` (modo global no estricto intacto):
+    - Descarga master (si aplica, máx. 1 nivel de `#EXT-X-STREAM-INF`) y media playlist validando cada URL y redirect.
+    - Valida TODAS las URI de la playlist antes de hacer fetch: segmentos, `#EXT-X-KEY` (solo `METHOD=NONE` sin URI o `METHOD=AES-128` con `KEYFORMAT=identity` y clave exacta de 16 bytes), `#EXT-X-MAP`, y cualquier otra directiva `#EXT-X-*` con atributo `URI=` (si aparece, la valida primero y la rechaza en modo estricto para que no sobreviva ningún URI remoto).
+    - Reescribe el media playlist a un `TemporaryDirectory` privado con nombres locales generados (`key_000.key`, `map_000.mp4`, `seg_00000.ts`/`.m4s`, `index.m3u8`). Verifica con `_STRICT_HLS_REMOTE_SCHEME_RE` que no quede ninguna referencia remota (`http://`, `https://`, `file:`, `//`, etc.) antes de invocar FFmpeg.
+    - Ejecuta FFmpeg **totalmente offline** sobre `index.m3u8` con `-protocol_whitelist file` (o `file,crypto` solo si hay clave AES-128 local) y `-allowed_extensions ts,m4s,mp4,aac,key,m3u8`. FFmpeg ya no puede abrir sockets de red ni seguir redirects internos, y **no existe TOCTOU** porque FFmpeg lee únicamente los bytes ya validados en disco.
+- `bot_source/telegram-bot/core/uploader.py` (`wc -l`: `6499`):
+  - En `_download_with_site_handler()` (`1593-1595, 1629, 1661, 1971`): definido `strict_hls_candidate = bool(is_explicit_hls and allowed_hls_hosts)`. Cuando es `True`, **se omiten** tanto la ruta `multirange` como `yt-dlp` para que un candidato HLS Quetzal **no pueda saltarse** el validador estricto de `core/hls_downloader.py`, y se pasa `max_height=max_height` a `_ffmpeg_stream_copy_download()`. Se mantiene el fallback automático a embeds validados (`Byse`/`Voe`) ante `ValueError`.
+
+4. PRUEBAS AÑADIDAS Y ACTUALIZADAS
+- `bot_source/telegram-bot/tests/test_xiansear_handler_and_series.py` (`wc -l`: `1533`):
+  - Caso 5 actualizado: comprueba que con `strict_hls_candidate` (`XiansearHandler.allowed_hls_hosts`), `uploader` **NO** invoca `_run_ytdlp_download`. Caso 5b conserva la prueba de redacción de `?mt=` para un handler sin allowlist HLS.
+  - Nuevo `test_strict_hls_blocks_external_segment_key_map_redirect_and_toctou`: verifica bloqueo (sin fetch externo y sin spawn FFmpeg) de segmento externo, `EXT-X-KEY` externo, `EXT-X-MAP` externo, directiva `#EXT-X-MEDIA` con URI remoto, redirect de segmento a host externo (sin filtrar token), cambio TOCTOU del manifest entre `_resolve_hls_variant_for_height` y `_ffmpeg_stream_copy_download`, reescritura local con `KEY`+`MAP` (`-protocol_whitelist file,crypto`), variante sin cifrado (`-protocol_whitelist file`), y límite `max_bytes`.
+  - Nuevo `test_default_fetch_bytes_real_aiohttp_local_server`: prueba `_default_fetch_bytes` contra `HTTPServer` local con `aiohttp` real (omitido honestamente aquí por stub `_StubClientSession`; se ejecuta en CI).
+
+5. VERIFICACIÓN EXACTA (`Python 3.11.2`, `ffmpeg` local)
+- `PYTHONPATH=bot_source/telegram-bot python3 -m unittest discover -s bot_source/telegram-bot/tests -p "test_xiansear_handler_and_series.py" -v`
+  → **`Ran 19 tests in 0.109s — OK (skipped=2)`** (omitidos honestamente: `test_default_fetch_text_real_aiohttp_local_server` y `test_default_fetch_bytes_real_aiohttp_local_server`).
+- Resto de las 10 suites de regresión (mismo comando `discover -s ... -p "<m>.py"`, procesos separados):
+  - `test_phase2_fixes_and_features.py` → `Ran 11 tests in 0.549s — OK`
+  - `test_lacartoons.py` → `Ran 4 tests in 0.052s — OK`
+  - `test_regression.py` → `Ran 16 tests in 0.125s — OK`
+  - `test_youtube_cookies_mgmt.py` → `Ran 6 tests in 0.063s — OK`
+  - `test_youtube_cookieless_fallback.py` → `Ran 11 tests in 0.081s — OK`
+  - `test_series_multiselect_and_batch.py` → `Ran 6 tests in 22.688s — OK`
+  - `test_seriesdonghua_handler.py` → `Ran 5 tests in 0.068s — OK`
+  - `test_donghua_resolution_selection.py` → `Ran 9 tests in 0.033s — OK`
+  - `test_audit_security_fixes.py` → `Ran 12 tests in 0.273s — OK`
+  - `test_persistence_ls_and_persistent_search.py` → `Ran 8 tests in 0.967s — OK`
+- Prueba real de remux offline con `ffmpeg` del sandbox sobre segmento `.ts` sintético + playlist reescrito con `-protocol_whitelist file -f hls -allowed_extensions ts,m4s,mp4,aac,key,m3u8` → **`REAL_FFMPEG_OFFLINE_REMUX=OK size=24039`**.
+- `compileall -q` sobre los 6 archivos Python modificados/creados → **`compileall=OK`**.
+- `symtable` (`pyflakes` no disponible localmente) sobre los 5 módulos Python editados → **`undef=0` en todos**.
+
+PRUEBAS OMITIDAS / BLOQUEADAS
+- `test_default_fetch_text_real_aiohttp_local_server` y `test_default_fetch_bytes_real_aiohttp_local_server`: **SKIP** local por stub de `aiohttp`; pendientes de ejecución real en CI.
+- Los 12 módulos de Fase 1: siguen **BLOCKED** localmente por ausencia de dependencias reales (`requirements.txt`); listos para ejecutarse en CI en cuanto el gate lint corregido pase.
+- Prueba real `yt-dlp`+`ffmpeg` contra Xiansear en vivo: no ejecutada (sin autorización de tráfico adicional/VPS).
+
+ESTADO CONSOLIDADO
+- **Fase 1:** **92/100** (abierta hasta que CI pase el gate lint corregido y ejecute realmente los 12 módulos).
+- **Fase 2 — Lote 1:** **100% técnico** (pendiente cierre formal).
+- **Fase 2 — Lote 2 (Quetzal / HLS sin extensión):** **95/100** local (enforcement completo del grafo HLS + eliminación de TOCTOU + bypass cerrado en `uploader.py` + remux offline validado con `ffmpeg` real + `19` tests `17 OK, 2 SKIP`); **pendiente** CI verde con `aiohttp` real y revisión independiente del diff en GitHub para aprobación final.
+- **Producción:** sin cambios, sin deploy, sin reinicio.
+- **Siguiente acción:** sincronizar cambios a GitHub para ejecutar un run completo de `Bot Tests` (lint gate + 12 módulos Fase 1 + 11 suites de regresión incl. los 2 tests con `aiohttp` real) y revisión independiente de Sección 134.
+============================================================================================

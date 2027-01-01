@@ -1026,6 +1026,7 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
             is_hls: bool = False,
             allowed_hosts=None,
             fail_closed_dns: bool = False,
+            max_height=None,
         ):
             seen_ff.append((u, is_hls, allowed_hosts, fail_closed_dns))
             out_path.write_bytes(b"ok")
@@ -1056,7 +1057,41 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         self.assertEqual(seen_resolve, [(master_url, True, self.handler.allowed_hls_hosts, True)])
         self.assertEqual(seen_ff, [(master_url, True, self.handler.allowed_hls_hosts, True)])
 
-        # 5) Si yt-dlp falla y devuelve URL con ?mt=..., el warning redacta el token
+        # 5) Con strict_hls_candidate (allowed_hls_hosts), uploader NO entrega el HLS Quetzal a yt-dlp
+        ytdlp_called_urls: list[str] = []
+
+        async def _fake_ytdlp_track(_yt, url, *_a, **_kw):
+            ytdlp_called_urls.append(url)
+            return 1, None, f"ERROR: [generic] HTTP Error 403 at {url}"
+
+        with (
+            mock.patch.object(uploader, "ensure_ytdlp", return_value=Path("/fake/yt-dlp")),
+            mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp_track),
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "_resolve_hls_variant_for_height", side_effect=_fake_resolve),
+            mock.patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=_fake_ff),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            asyncio.run(
+                uploader._download_with_site_handler(
+                    site_handler=self.handler,
+                    site_opts=q_opts,
+                    dest_dir=Path(td),
+                    bin_dir=Path(td),
+                    cancel_event=asyncio.Event(),
+                    max_height=720,
+                    filename_hint="jd_ep25.mp4",
+                    extra_headers={},
+                    on_progress=None,
+                    audio_lang=None,
+                )
+            )
+        self.assertEqual(ytdlp_called_urls, [])
+
+        # 5b) Si yt-dlp falla en un handler sin allowlist HLS y devuelve URL con ?mt=..., redacta el token
+        class _NonStrictHandler:
+            site_name = "generic_test"
+
         async def _fake_ytdlp_fail(*_a, **_kw):
             return 1, None, f"ERROR: [generic] HTTP Error 403 at {master_url}"
 
@@ -1071,7 +1106,7 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
         ):
             asyncio.run(
                 uploader._download_with_site_handler(
-                    site_handler=self.handler,
+                    site_handler=_NonStrictHandler(),
                     site_opts=q_opts,
                     dest_dir=Path(td),
                     bin_dir=Path(td),
@@ -1158,6 +1193,340 @@ class TestXiansearQuetzalLote2(unittest.TestCase):
             asyncio.run(link_checker.check_link_availability(regular))
             self.assertEqual(probe_calls, 3)
         link_checker._CHECK_CACHE.clear()
+
+
+    def test_strict_hls_blocks_external_segment_key_map_redirect_and_toctou(self) -> None:
+        from core import hls_downloader
+
+        allowed = frozenset({"www.xiansear.one", "xiansear.one"})
+        media_url = f"https://www.xiansear.one/api/quetzal/m3u8?t={_SYNTH_T}"
+
+        class _FakeProc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"", b""
+
+            def terminate(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        # Helper para verificar bloqueos sin peticiones externas ni spawn de FFmpeg
+        def _run_blocked_manifest(manifest_text: str) -> None:
+            fetched_urls: list[str] = []
+            spawn_mock = mock.AsyncMock()
+
+            async def _fetch_bytes(u: str, _hdrs: dict[str, str], _max_b: int) -> bytes:
+                fetched_urls.append(u)
+                if u == media_url:
+                    return manifest_text.encode("utf-8")
+                return b"\x00" * 16
+
+            with (
+                mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+                mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        hls_downloader._ffmpeg_stream_copy_download(
+                            media_url,
+                            Path(td) / "out.mp4",
+                            {},
+                            asyncio.Event(),
+                            create_subprocess_exec_fn=spawn_mock,
+                            is_hls=True,
+                            allowed_hosts=allowed,
+                            fail_closed_dns=True,
+                            fetch_bytes_fn=_fetch_bytes,
+                        )
+                    )
+            self.assertEqual(fetched_urls, [media_url])
+            spawn_mock.assert_not_called()
+
+        # 1) Segmento externo
+        _run_blocked_manifest(
+            "#EXTM3U\n#EXT-X-VERSION:6\n#EXTINF:4.0,\nhttps://evil.example/seg1.ts\n#EXT-X-ENDLIST\n"
+        )
+        # 2) KEY AES-128 externa
+        _run_blocked_manifest(
+            '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://evil.example/k.key"\n'
+            f"#EXTINF:4.0,\n/api/quetzal/seg?t={_SYNTH_T}\n#EXT-X-ENDLIST\n"
+        )
+        # 3) EXT-X-MAP externo
+        _run_blocked_manifest(
+            '#EXTM3U\n#EXT-X-MAP:URI="https://evil.example/init.mp4"\n'
+            f"#EXTINF:4.0,\n/api/quetzal/seg?t={_SYNTH_T}\n#EXT-X-ENDLIST\n"
+        )
+        # 4) Directiva no soportada con URI remoto
+        _run_blocked_manifest(
+            '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="https://www.xiansear.one/api/quetzal/audio.m3u8"\n'
+            f"#EXTINF:4.0,\n/api/quetzal/seg?t={_SYNTH_T}\n#EXT-X-ENDLIST\n"
+        )
+
+        # 5) Redirect de segmento a host externo (fail-closed y sin filtrar token)
+        seg_url = f"https://www.xiansear.one/api/quetzal/seg?t={_SYNTH_T}"
+
+        async def _req_seg_redir(u: str, _hdrs: dict[str, str], _max_b: int):
+            self.assertEqual(u, seg_url)
+            return 302, {"Location": f"https://evil.example/seg.ts?mt={_SYNTH_MT}"}, b""
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            with self.assertRaises(ValueError) as ctx_r:
+                asyncio.run(
+                    hls_downloader._fetch_bytes_with_validated_redirects(
+                        seg_url,
+                        {},
+                        request_once_fn=_req_seg_redir,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+        self.assertNotIn(_SYNTH_MT, str(ctx_r.exception))
+
+        # 6) TOCTOU: playlist limpio al resolver variante, cambiado con segmento externo al consumir
+        master_url = f"https://www.xiansear.one/api/quetzal/master?mt={_SYNTH_MT}"
+        clean_master = (
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n"
+            f"/api/quetzal/m3u8?t={_SYNTH_T}\n"
+        )
+        swapped_media = (
+            "#EXTM3U\n#EXTINF:4.0,\nhttps://evil.example/injected.ts\n#EXT-X-ENDLIST\n"
+        )
+        toctou_fetches: list[str] = []
+        toctou_spawn = mock.AsyncMock()
+
+        async def _fetch_swapped(u: str, _hdrs: dict[str, str], _max_b: int) -> bytes:
+            toctou_fetches.append(u)
+            return swapped_media.encode("utf-8")
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            picked = asyncio.run(
+                hls_downloader._resolve_hls_variant_for_height(
+                    master_url,
+                    {},
+                    720,
+                    fetch_text_fn=mock.AsyncMock(return_value=clean_master),
+                    is_hls=True,
+                    allowed_hosts=allowed,
+                    fail_closed_dns=True,
+                )
+            )
+            self.assertEqual(picked, media_url)
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    hls_downloader._ffmpeg_stream_copy_download(
+                        picked,
+                        Path(td) / "out.mp4",
+                        {},
+                        asyncio.Event(),
+                        create_subprocess_exec_fn=toctou_spawn,
+                        is_hls=True,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                        fetch_bytes_fn=_fetch_swapped,
+                    )
+                )
+        self.assertEqual(toctou_fetches, [media_url])
+        toctou_spawn.assert_not_called()
+
+        # 7) Playlist válido con KEY AES-128 y MAP: reescrito local sin URLs remotas y FFmpeg offline file,crypto
+        captured_cmd: list[str] = []
+        captured_playlist: list[str] = []
+        key_url = f"https://www.xiansear.one/api/quetzal/key?t={_SYNTH_T}"
+        map_url = f"https://www.xiansear.one/api/quetzal/init.mp4?t={_SYNTH_T}"
+        valid_manifest = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:7\n"
+            f'#EXT-X-KEY:METHOD=AES-128,URI="{key_url}"\n'
+            f'#EXT-X-MAP:URI="{map_url}"\n'
+            "#EXTINF:4.0,\n"
+            f"{seg_url}\n"
+            "#EXT-X-ENDLIST\n"
+        )
+
+        async def _fetch_valid(u: str, _hdrs: dict[str, str], _max_b: int) -> bytes:
+            if u == media_url:
+                return valid_manifest.encode("utf-8")
+            if u == key_url:
+                return b"\x01" * 16
+            if u == map_url:
+                return b"INITMAP"
+            if u == seg_url:
+                return b"SEGBYTES"
+            raise AssertionError(f"URL inesperada: {u}")
+
+        async def _spawn_capture(*cmd, **_kw):
+            captured_cmd.extend(cmd)
+            pl_path = Path(cmd[cmd.index("-i") + 1])
+            captured_playlist.append(pl_path.read_text(encoding="utf-8"))
+            Path(cmd[-1]).write_bytes(b"MP4OUT")
+            return _FakeProc()
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            res_p = asyncio.run(
+                hls_downloader._ffmpeg_stream_copy_download(
+                    media_url,
+                    Path(td) / "out.mp4",
+                    {},
+                    asyncio.Event(),
+                    create_subprocess_exec_fn=_spawn_capture,
+                    is_hls=True,
+                    allowed_hosts=allowed,
+                    fail_closed_dns=True,
+                    fetch_bytes_fn=_fetch_valid,
+                )
+            )
+            self.assertIsNotNone(res_p)
+            self.assertTrue(res_p.exists())
+        self.assertEqual(captured_cmd[captured_cmd.index("-protocol_whitelist") + 1], "file,crypto")
+        input_arg = captured_cmd[captured_cmd.index("-i") + 1]
+        self.assertTrue(input_arg.endswith("index.m3u8"))
+        self.assertNotIn("http://", input_arg)
+        self.assertNotIn("https://", input_arg)
+        rewritten_txt = captured_playlist[0]
+        self.assertNotIn("http://", rewritten_txt)
+        self.assertNotIn("https://", rewritten_txt)
+        self.assertIn('URI="key_000.key"', rewritten_txt)
+        self.assertIn('URI="map_000.mp4"', rewritten_txt)
+        self.assertIn("seg_00000.m4s", rewritten_txt)
+
+        # 8) Playlist válido sin cifrado usa protocol_whitelist solo "file"
+        plain_cmd: list[str] = []
+
+        async def _spawn_plain(*cmd, **_kw):
+            plain_cmd.extend(cmd)
+            Path(cmd[-1]).write_bytes(b"MP4PLAIN")
+            return _FakeProc()
+
+        async def _fetch_plain(u: str, _hdrs: dict[str, str], _max_b: int) -> bytes:
+            if u == media_url:
+                return f"#EXTM3U\n#EXTINF:4.0,\n{seg_url}\n#EXT-X-ENDLIST\n".encode("utf-8")
+            return b"SEGPLAIN"
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            res_plain = asyncio.run(
+                hls_downloader._ffmpeg_stream_copy_download(
+                    media_url,
+                    Path(td) / "plain.mp4",
+                    {},
+                    asyncio.Event(),
+                    create_subprocess_exec_fn=_spawn_plain,
+                    is_hls=True,
+                    allowed_hosts=allowed,
+                    fail_closed_dns=True,
+                    fetch_bytes_fn=_fetch_plain,
+                )
+            )
+            self.assertIsNotNone(res_plain)
+        self.assertEqual(plain_cmd[plain_cmd.index("-protocol_whitelist") + 1], "file")
+
+        # 9) Límite de tamaño de recurso excedido en _fetch_bytes_with_validated_redirects
+        async def _req_too_big(_u: str, _hdrs: dict[str, str], _max_b: int):
+            return 200, {}, b"X" * 100
+
+        with (
+            mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(hls_downloader, "is_safe_public_http_url", return_value=True),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    hls_downloader._fetch_bytes_with_validated_redirects(
+                        seg_url,
+                        {},
+                        request_once_fn=_req_too_big,
+                        max_bytes=50,
+                        allowed_hosts=allowed,
+                        fail_closed_dns=True,
+                    )
+                )
+
+    def test_default_fetch_bytes_real_aiohttp_local_server(self) -> None:
+        try:
+            import aiohttp
+        except ImportError:
+            self.skipTest("aiohttp real no instalado en este sandbox; se ejecuta en CI")
+        if getattr(aiohttp.ClientSession, "__name__", "") == "_StubClientSession":
+            self.skipTest("aiohttp real no instalado en este sandbox (stub activo); se ejecuta en CI")
+
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from core import hls_downloader
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/seg")
+                    self.end_headers()
+                    return
+                if self.path == "/seg":
+                    body = b"0123456789" * 10
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with mock.patch.object(hls_downloader, "_validate_external_url", side_effect=lambda u: u):
+                data = asyncio.run(
+                    hls_downloader._default_fetch_bytes(
+                        f"{base}/redir",
+                        {},
+                        max_bytes=200,
+                        allowed_hosts=frozenset({"127.0.0.1"}),
+                    )
+                )
+                self.assertEqual(len(data), 100)
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        hls_downloader._default_fetch_bytes(
+                            f"{base}/seg",
+                            {},
+                            max_bytes=50,
+                            allowed_hosts=frozenset({"127.0.0.1"}),
+                        )
+                    )
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        hls_downloader._default_fetch_bytes(
+                            f"{base}/redir",
+                            {},
+                            max_bytes=200,
+                            allowed_hosts=frozenset({"xiansear.one"}),
+                        )
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

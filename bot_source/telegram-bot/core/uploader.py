@@ -1591,6 +1591,8 @@ async def _download_with_site_handler(
             and ".m3u8" not in cand_url.lower()
         )
         is_explicit_hls = (getattr(opt, "stream_type", "") or "").strip().lower() == "hls"
+        allowed_hls_hosts = getattr(site_handler, "allowed_hls_hosts", None) if is_explicit_hls else None
+        strict_hls_candidate = bool(is_explicit_hls and allowed_hls_hosts)
         is_stream_path = is_explicit_hls or any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd"))
         is_embed = (not opt.is_direct_file) and (not is_stream_path)
         cand_cat = "other"
@@ -1626,7 +1628,7 @@ async def _download_with_site_handler(
                     cand_reason = str(exc) or type(exc).__name__
                     logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url_log, exc)
 
-        if not timed_out and not is_direct_cand:
+        if not timed_out and not is_direct_cand and not strict_hls_candidate:
             prog_cand = _extract_progressive_multirange_candidate(
                 probed_jsons.get(cand_url),
                 max_height,
@@ -1658,7 +1660,7 @@ async def _download_with_site_handler(
                         mr_exc,
                     )
 
-        if not timed_out and ytdlp_site:
+        if not timed_out and ytdlp_site and not strict_hls_candidate:
             rem = _remaining()
             if rem <= 0:
                 timed_out = True
@@ -1939,7 +1941,6 @@ async def _download_with_site_handler(
             if rem <= 0:
                 timed_out = True
             else:
-                allowed_hls_hosts = getattr(site_handler, "allowed_hls_hosts", None) if is_explicit_hls else None
                 try:
                     resolve_coro = (
                         _resolve_hls_variant_for_height(
@@ -1972,6 +1973,7 @@ async def _download_with_site_handler(
                                 is_hls=True,
                                 allowed_hosts=allowed_hls_hosts,
                                 fail_closed_dns=bool(allowed_hls_hosts),
+                                max_height=max_height,
                             )
                             if is_explicit_hls
                             else _ffmpeg_stream_copy_download(

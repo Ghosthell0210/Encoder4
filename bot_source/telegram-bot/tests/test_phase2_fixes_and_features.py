@@ -283,8 +283,8 @@ class TestPhase2CompucaliCatalogAndSaveFlow(unittest.IsolatedAsyncioTestCase):
             # Verify /estrenos & /ranking filters do not restrict to private chat only
             est_flt = next(flt for k, flt, fn in fake_app.handlers if k == "message" and fn.__name__ == "cmd_estrenos")
             rnk_flt = next(flt for k, flt, fn in fake_app.handlers if k == "message" and fn.__name__ == "cmd_ranking")
-            self.assertEqual(getattr(est_flt, "commands", []), ["estrenos", "novedades"])
-            self.assertEqual(getattr(rnk_flt, "commands", []), ["ranking", "top"])
+            self.assertEqual(set(getattr(est_flt, "commands", [])), {"estrenos", "novedades"})
+            self.assertEqual(set(getattr(rnk_flt, "commands", [])), {"ranking", "top"})
 
             sample_items = [
                 CompucaliCatalogItem(
@@ -806,6 +806,7 @@ class TestPhase2ThreeDonghuaWebSearch(unittest.IsolatedAsyncioTestCase):
             patch.object(donghua_search, "_fetch_text_http", side_effect=fake_donghua_http),
             patch.object(unified_search, "search_compucalitv", AsyncMock(return_value=[])),
             patch.object(unified_search, "search_animeyt", AsyncMock(return_value=[])),
+            patch.object(unified_search, "search_olympus", AsyncMock(return_value=[])),
         ):
             items = await unified_search.search_unified("Doupo Cangqiong", source="all", limit=30)
 

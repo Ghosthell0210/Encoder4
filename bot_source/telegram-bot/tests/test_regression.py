@@ -597,12 +597,17 @@ class TestRegression(unittest.TestCase):
                 }
             return {"error": False, "data": []}
 
+        async def _fake_filter_opts(opts, **_kw):
+            return list(opts), 0, []
+
         orig_fetch = compucalitv._fetch_api_json
         orig_validate = compucalitv._validate_external_url
         orig_up_validate = uploader._validate_external_url
+        orig_filter_opts = uploader.filter_available_download_options
         compucalitv._fetch_api_json = _fake_api
         compucalitv._validate_external_url = lambda u: u
         uploader._validate_external_url = lambda u: u
+        uploader.filter_available_download_options = _fake_filter_opts
         try:
             results = asyncio.run(compucalitv.search_compucalitv("el corazon de la bestia"))
             self.assertEqual(len(results), 2)
@@ -631,6 +636,7 @@ class TestRegression(unittest.TestCase):
             compucalitv._fetch_api_json = orig_fetch
             compucalitv._validate_external_url = orig_validate
             uploader._validate_external_url = orig_up_validate
+            uploader.filter_available_download_options = orig_filter_opts
             compucalitv.clear_compucalitv_cache()
 
     def test_compucali_search_keyboard_pagination_and_filters(self) -> None:

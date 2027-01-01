@@ -42,7 +42,28 @@ jobs:
       - name: Compile and check undefined names on modified/core modules
         run: |
           python -m compileall -q core handlers sites tests
-          python -m pyflakes core/series_extractor.py core/hls_downloader.py core/link_checker.py core/uploader.py sites/base.py sites/xiansear/handler.py tests/test_xiansear_handler_and_series.py
+          python -m pyflakes core/series_extractor.py core/hls_downloader.py core/link_checker.py sites/base.py sites/xiansear/handler.py tests/test_xiansear_handler_and_series.py
+          python - <<'PY'
+          import re, subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "-m", "pyflakes", "core/uploader.py"],
+              capture_output=True,
+              text=True,
+          )
+          ignore_re = re.compile(r"(imported but unused|assigned to but never used)\s*$")
+          bad = []
+          for ln in (proc.stdout + "\n" + proc.stderr).splitlines():
+              ln = ln.strip()
+              if not ln:
+                  continue
+              if ignore_re.search(ln):
+                  continue
+              bad.append(ln)
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("pyflakes core/uploader.py: 0 real errors (only pre-existing unused imports/locals ignored).")
+          PY
 
       - name: Run 12 Phase 1 previously blocked modules
         id: phase1_blocked

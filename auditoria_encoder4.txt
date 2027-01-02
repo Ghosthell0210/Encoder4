@@ -6950,3 +6950,80 @@ ESTADO TRAS RUN #3
 - Siguiente acción: Gemini debe corregir los ocho módulos fallidos y lanzar CI completo. No cambiar
   puntuación Fase 1 hasta 12/12 PASS y 11/11 PASS en el mismo estado de código validado.
 ============================================================================================
+
+
+============================================================================================
+136. [ChatGPT] BACKLOG DIFERIDO — MUESTRA DE VÍDEO EN CALIDAD ORIGINAL (SIN RECODIFICAR)
+Fecha: 2027-01-02
+============================================================================================
+
+ESTADO
+- Añadido a la cola de mejoras futuras; NO iniciar implementación ahora.
+- Prioridad: después del cierre de Fase 1 (12/12 módulos + 11/11 regresión + CI SUCCESS) y de
+  las tareas de seguridad ya comprometidas que no puedan posponerse.
+- No desplegar ni reiniciar producción por esta tarea sin autorización.
+
+OBJETIVO FUNCIONAL
+Añadir una segunda modalidad de muestra, diferenciada de la actual:
+1. «🎞️ Muestra 15s» actual: conserva el flujo de muestra que vuelve a codificar con las opciones
+   seleccionadas.
+2. Nueva modalidad: «🎬 Muestra original 15s» (nombre/UI final a revisar), que genera un fragmento
+   de 15 segundos intentando preservar los streams originales de vídeo y audio mediante stream copy
+   (FFmpeg -c copy), sin aplicar códec, CRF, filtros, cambio de resolución, watermark, normalización
+   ni recodificación.
+
+HALLAZGO DE BASE
+- En core/ffmpeg_engine.py, CompressionOptions.sample_sec activa una muestra de 15 s y el flujo
+  pasa por _codec_args() y _build_audio_args(): por tanto la muestra actual se recodifica.
+- En handlers/user_handlers.py, callback opt:sample:<job_id> establece opts.sample_sec = 15
+  y crea un CompressionJob de tipo compress.
+- En core/ui_helpers.py, build_compress_options_keyboard() expone actualmente «🎞️ Muestra 15s».
+- No confundir resolution="original" con calidad original: conservar resolución no evita la
+  recodificación ni la pérdida generacional.
+
+DISEÑO Y CRITERIOS DE ACEPTACIÓN
+- Añadir una acción separada y explícita en el panel de opciones; no cambiar silenciosamente el
+  comportamiento de la muestra actual.
+- Implementar un camino dedicado de recorte sin recodificación (-c copy) y mantener contenedor
+  compatible con los streams. No reutilizar el pipeline de compresión si introduce filtros/códec.
+- Documentar la precisión temporal: con stream copy, el corte puede ajustarse al keyframe anterior
+  o posterior y no siempre durar exactamente 15.000 s. No prometer precisión frame-exacta.
+- Mantener streams de audio/vídeo presentes en el origen; manejar correctamente archivos sin audio.
+- Si el contenedor de salida no admite los streams copiados, elegir contenedor compatible de forma
+  segura o informar claramente que no es posible preservar los streams sin recodificar. No hacer
+  fallback silencioso a recodificación.
+- No afirmar que la copia conserva calidad que ya estuviera degradada en el origen: solo evita
+  pérdida adicional por recodificación.
+- Mantener cancelación, cola, ownership/autorización, límites de recursos, limpieza de temporales,
+  entrega a Telegram y opción de guardar en /ls según el flujo actual.
+- Verificar que una muestra de 15 s no procesa ni codifica el vídeo completo innecesariamente.
+- Pruebas: vídeo con audio, vídeo sin audio, codecs/contenedores comunes, keyframes separados,
+  duración menor que 15 s, archivo inválido/corrupto, cancelación, límites y limpieza tras error.
+- Verificar con ffprobe que los codecs y parámetros esenciales de audio/vídeo de entrada y salida
+  coinciden en el modo original; comprobar duración real y documentar tolerancia por keyframes.
+- Regresión obligatoria: flujo actual «Muestra 15s» sigue funcionando y no cambia su semántica.
+
+PLANES DE CONTINGENCIA
+A. Si el corte -ss/-t con stream copy produce duración o inicio imprecisos, medir y documentar
+   comportamiento por keyframes; no convertirlo en recodificación para ocultar la limitación.
+B. Si el contenedor no soporta un stream, probar un contenedor alternativo compatible (p. ej. MKV)
+   y validar con ffprobe; si tampoco es viable, devolver error claro y conservar el original.
+C. Si FFmpeg falla en un formato concreto, capturar stderr, reproducir con fixture mínimo y aislar
+   el codec/contenedor; no debilitar validaciones ni afectar otros formatos.
+D. Si el archivo es menor de 15 s, copiar el contenido disponible y reflejar duración real.
+E. Si hay regresión en la muestra existente, revertir solo la integración nueva y mantener ambos
+   flujos aislados; ejecutar pruebas focalizadas y regresión completa.
+F. Si el fallo depende de una versión de FFmpeg, registrar ffmpeg -version, reproducir en CI y
+   elegir opciones compatibles; no cambiar producción ni dependencias globales sin justificación.
+G. Tras dos enfoques razonables fallidos, documentar evidencia, formatos afectados, impacto y
+   alternativa segura; continuar pruebas independientes sin bloquear todo el lote.
+
+REGLAS DE EJECUCIÓN FUTURA
+- Antes de implementar, inspeccionar el estado real de main, el callback actual, CompressionJob,
+  motor FFmpeg, entrega y tests; no basarse solo en esta descripción.
+- Preparar lote pequeño con plan B/C y pruebas de aceptación; implementar y probar sin deploy.
+- La función nueva debe quedar claramente diferenciada de «Muestra 15s» actual.
+- Actualizar este mismo documento con commit, archivos, comandos, pruebas exactas, resultados,
+  limitaciones y siguiente acción. No crear documento paralelo.
+
+============================================================================================

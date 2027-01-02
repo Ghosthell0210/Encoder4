@@ -6833,3 +6833,120 @@ ESTADO CONSOLIDADO
 - **Producción:** sin cambios, sin deploy, sin reinicio.
 - **Siguiente acción:** sincronizar cambios a GitHub para ejecutar un run completo de `Bot Tests` (lint gate + 12 módulos Fase 1 + 11 suites de regresión incl. los 2 tests con `aiohttp` real) y revisión independiente de Sección 134.
 ============================================================================================
+
+
+============================================================================================
+135. [ChatGPT] BLOQUEO REAL DE FASE 1 — RUN 53190024556: 4/12 MÓDULOS PASS, 8/12 FAIL
+Fecha: 2027-01-01
+============================================================================================
+
+CORRECCIÓN DE ESTADO Y RESPONSABILIDAD
+- Esta sección sustituye cualquier expectativa anterior de que Fase 1 solo estaba pendiente de
+  ejecutarse. Ya se ejecutó en CI; el resultado real es 4 PASS / 8 FAIL.
+- Run #3: 53190024556; job: 164712994920; commit probado:
+  100816a813c4436ccce169eb95863b4a2d48d7c3.
+- El gate compileall/undefined names pasó. Los 12 módulos de Fase 1 se ejecutaron.
+- Resultado Fase 1: PASS 4 / FAIL 8. Por ello Fase 1 no avanza y permanece abierta.
+- Las 11 suites de regresión posteriores pasaron 11/11. Esto no sustituye ni neutraliza los ocho
+  fallos de los módulos Fase 1.
+- El workflow terminó FAILURE por phase1_blocked=failure, regression=success.
+- Gemini Sección 134 se redactó antes de que concluyera este run y su frase «los 12 módulos siguen
+  BLOCKED localmente/listos para ejecutarse en CI» ya está superada por el resultado real. No
+  presentar esos módulos como pendientes de ejecución: están ejecutados y fallaron.
+
+FALLOS EXACTOS OBSERVADOS EN LOGS DE CI
+1. test_animeyt_and_compucali.py — 19 tests, 1 FAIL:
+   test_compucalitv_series_ui_flow_presents_catalog_and_handles_unindexed.
+   La aserción esperaba «Serie Detectada»; el panel real muestra una ficha de serie ya construida
+   («HYDROCOMPRESS · FICHA DE SERIE»). Revisar contrato de UI y flujo de estado; determinar si
+   el texto esperado desapareció por regresión o si el test quedó obsoleto. No cambiar texto de
+   producto solo para satisfacer una frase antigua.
+2. test_dodi_repacks.py — 7 tests, 1 FAIL:
+   test_pcgames_unified_search_and_dodi_callbacks; esperaba 2 resultados y recibió 7.
+   Comprobar mocks, aislamiento y deduplicación/filtros. No truncar resultados en producción
+   únicamente para ajustar el test.
+3. test_gamezfull.py — 16 tests, 1 FAIL + 1 ERROR:
+   test_pcgames_callbacks_sel_dl_dest_with_photo_card esperaba que list_msg.deleted fuera True,
+   pero fue False. Revisar el flujo callback/UI y el objeto de mensaje correcto.
+   test_net_guard_build_aiohttp_connector_exists da ERROR dentro de
+   core/net_guard.py:509; extraer la excepción completa del log y verificar API/versión de aiohttp.
+4. test_roadmap_upgrades.py — 11 tests, 1 FAIL:
+   test_unified_search_merges_and_filters esperaba 2 resultados y recibió 10.
+   Revisar mocks de proveedores y aislamiento de red; comprobar si hay resultados reales no
+   mockeados o duplicados antes de tocar el buscador.
+5. test_release_notes_music_social.py — 13 tests, 1 FAIL:
+   test_format_update_strips_version_meta_and_english_commit esperaba que msg incluyera
+   «📦 Versión: "f65aa40"», pero msg fue cadena vacía. Revisar formato de release notes y fixture.
+6. test_proxy_gofile_nonvideo.py — ERROR de importación:
+   ImportError al cargar el módulo. Obtener traceback completo y resolver import/dependencia.
+7. test_queue_retries_and_domain_pause.py — 13 tests, 2 FAIL:
+   test_definitive_error_and_job_cancelled_never_retry esperaba «no_players», pero el mensaje
+   presentado al usuario ahora dice que no se encontró enlace/reproductor válido.
+   test_transient_error_uses_8s_then_20s_max_2_retries_and_5min_cap esperaba «Motivo:», pero
+   el mensaje actual presenta «Problema: No se pudo conectar...». Determinar si cambió
+   intencionalmente el contrato de UI o se perdió información; conservar semántica de errores,
+   reintentos y cancelación.
+8. test_ls_pack_and_youtube_fix.py — 13 tests, 2 FAIL:
+   test_ls_keyboards_capture_pagination_select_and_post_pack no encuentra «Captura: ON».
+   test_download_from_url_youtube_bot_check_retries_clients_without_playwright esperaba el texto
+   «YouTube bloqueó la descarga», pero la implementación devuelve una explicación más precisa:
+   «YouTube no permitió completar la descarga...». Verificar contrato actual; no degradar el
+   diagnóstico preciso por compatibilidad textual innecesaria.
+
+ORDEN DE EJECUCIÓN OBLIGATORIA PARA GEMINI — CERRAR FASE 1 ANTES DE ABRIR MÁS TRABAJO
+Objetivo: conseguir un CI completo verde, con los 12 módulos de Fase 1 y las 11 suites de regresión
+ejecutándose realmente. No limitarse a documentar fallos ni a ejecutar solo pruebas focalizadas.
+
+A. TRIAGE Y REPRODUCCIÓN (una pasada, sin esperar autorización para decisiones técnicas ordinarias)
+- Recuperar el log completo del job 164712994920 y registrar traceback íntegro de:
+  (i) net_guard connector, (ii) import de test_proxy_gofile_nonvideo.
+- Reproducir los ocho módulos fallidos individualmente con el mismo Python/dependencias de CI.
+- Para cada fallo, clasificarlo como: regresión real de producto, test/fixture obsoleto, mock incompleto,
+  dependencia/entorno, o problema de aislamiento. Adjuntar evidencia concreta (archivo/línea,
+  valor real/esperado y causa).
+- Comparar los tests con sus implementaciones y commits previos relevantes. No asumir que los tests
+  están equivocados ni que el producto está equivocado.
+
+B. CORRECCIÓN POR LOTES PEQUEÑOS, PERO EN PARALELO CUANDO NO HAYA DEPENDENCIAS
+- Resolver primero import/dependencia de test_proxy_gofile_nonvideo y API de aiohttp/net_guard.
+- En paralelo, resolver aislamiento/mocks de Dodi y unified search; después UI/contratos de CompucaliTV,
+  Gamezfull, release notes, queue y /ls/YouTube.
+- Cambiar producción solo cuando la evidencia demuestre regresión. Si el test es obsoleto, actualizar
+  su expectativa y explicar el contrato vigente. Si faltan mocks, hacerlos deterministas/offline.
+- Mantener semántica de errores, ownership, reintentos, cancelación, seguridad SSRF y comportamiento
+  real. Prohibido ocultar fallos con skip, xfail, exclusiones globales, umbrales reducidos o tests
+  debilitados.
+- No modificar los 11 módulos de regresión que ya pasan salvo que una corrección necesaria los afecte;
+  en ese caso repetirlos todos.
+
+C. VALIDACIÓN OBLIGATORIA
+- Tras cada corrección, ejecutar el módulo afectado y registrar «Ran N tests», PASS/FAIL y comando.
+- Tras resolver los ocho módulos, ejecutar los 12 módulos de Fase 1 completos.
+- Luego ejecutar las 11 suites de regresión completas.
+- Finalmente lanzar CI completo sobre el commit final y comprobar en GitHub Actions:
+  lint/compile PASS, 12/12 módulos PASS, 11/11 suites PASS, job y workflow SUCCESS.
+- Si un módulo falla, no marcar Fase 1 como completada. Investigar, corregir y repetir.
+- Mantener los 2 tests HLS reales con aiohttp del lote 2 como pruebas obligatorias de CI; no confundir
+  el éxito de Fase 1 con aprobación final del lote HLS.
+
+D. GESTIÓN DEL ALCANCE Y AUTONOMÍA
+- Pausar nuevas características y nuevas fases hasta cerrar Fase 1. Solo se permite trabajo de
+  seguridad HLS ya iniciado y necesario para que su prueba CI no quede pendiente.
+- No preguntar al usuario por decisiones técnicas rutinarias. Elegir la corrección más pequeña,
+  compatible y segura. Si hay dos interpretaciones del contrato, documentar evidencia y escoger
+  la que preserve el comportamiento público existente.
+- Si un bloqueo real depende de información externa no disponible, documentar evidencia, impacto,
+  alternativa y continuar módulos independientes. No detener todo el lote por un único bloqueo.
+- No deploy, reinicio ni modificación de producción.
+- Gemini debe actualizar este documento único con los hallazgos, cambios, commits, comandos,
+  resultados completos y siguiente paso. No crear documentos paralelos.
+
+ESTADO TRAS RUN #3
+- Fase 1: 92/100 (sin avance de puntuación); ejecución real 4/12 PASS, 8/12 FAIL. Cierre bloqueado.
+- Fase 2 Lote 1: 100% técnico, cierre formal pendiente.
+- Fase 2 Lote 2: 95% según implementación local reportada por Gemini; pendiente revisión independiente
+  del commit y CI, incluidos tests aiohttp reales.
+- Producción: intacta.
+- Siguiente acción: Gemini debe corregir los ocho módulos fallidos y lanzar CI completo. No cambiar
+  puntuación Fase 1 hasta 12/12 PASS y 11/11 PASS en el mismo estado de código validado.
+============================================================================================
